@@ -65,6 +65,7 @@ import { testPdfEpubPreview } from './test-pdf-epub-preview'
 import { testPdfEpubDiff } from './test-pdf-epub-diff'
 import { testProjectEditorMarkdownNavigation } from './test-project-editor-markdown-navigation'
 import { testProjectEditorHtmlPreview } from './test-project-editor-html-preview'
+import { testProjectEditorJsonFormat } from './test-project-editor-json-format'
 import { testOpenBrowser } from './test-open-browser'
 import { testGlobalSearch } from './test-global-search'
 import { testFileIndexCacheUi } from './test-file-index-cache-ui'
@@ -427,6 +428,13 @@ export async function runAllTests(ctx: AutotestContext): Promise<void> {
       log('phase0.852:begin')
       const results = await testProjectEditorHtmlPreview(ctx)
       collectSuiteResults('ProjectEditorHtmlPreview', results)
+      await sleep(500)
+    }
+
+    if (!ctx.cancelled() && shouldRun('project-editor-json-format')) {
+      log('phase0.8525:begin')
+      const results = await testProjectEditorJsonFormat(ctx)
+      collectSuiteResults('ProjectEditorJsonFormat', results)
       await sleep(500)
     }
 

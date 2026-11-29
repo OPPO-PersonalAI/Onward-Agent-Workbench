@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../i18n/useI18n'
 import { trackFeatureUse } from '../../../telemetry/track-feature-use'
 import type { OutlineItem } from './types'
@@ -12,12 +12,16 @@ import { countSymbols } from './outlineParser'
 import { alignElementCenter } from '../utils/scrollCenter'
 import type { OutlineTruncation } from './outlineTruncation'
 import {
+  OUTLINE_BASE_PADDING_LEFT,
   OUTLINE_VIRTUALIZE_THRESHOLD,
-  OUTLINE_VIRTUAL_ROW_HEIGHT,
-  computeOutlineWindow,
-  centerScrollTopForIndex,
+  buildOutlineRowLayout,
+  centerScrollTopForVariableIndex,
+  computeOutlineIndentPx,
+  computeVariableOutlineWindow,
+  estimateOutlineRowHeight,
   flattenVisibleOutline,
-  outlineItemKey
+  outlineItemKey,
+  type OutlineRowLayout
 } from './outlineVirtualization'
 import { perfTrace } from '../../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../../utils/perf-trace-names'
@@ -173,6 +177,45 @@ function buildSlugMap(allHeadings: OutlineItem[]): Map<OutlineItem, string> {
   return map
 }
 
+interface OutlineVirtualRowProps {
+  rowIndex: number
+  rowKey: string
+  top: number
+  registerNode: (rowIndex: number, key: string, node: HTMLDivElement | null) => void
+  children: React.ReactNode
+}
+
+const OutlineVirtualRow = memo(function OutlineVirtualRow({
+  rowIndex,
+  rowKey,
+  top,
+  registerNode,
+  children,
+}: OutlineVirtualRowProps) {
+  const rowRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    const node = rowRef.current
+    if (!node) return
+    registerNode(rowIndex, rowKey, node)
+    return () => {
+      registerNode(rowIndex, rowKey, null)
+    }
+  }, [rowIndex, rowKey, registerNode])
+
+  return (
+    <div
+      ref={rowRef}
+      className="outline-panel-virtual-row"
+      data-outline-row-key={rowKey}
+      data-outline-row-index={rowIndex}
+      style={{ top }}
+    >
+      {children}
+    </div>
+  )
+})
+
 function OutlinePanelImpl({
   symbols,
   activeItem,
@@ -197,6 +240,7 @@ function OutlinePanelImpl({
   const filterInputRef = useRef<HTMLInputElement>(null)
   const activeRef = useRef<HTMLDivElement>(null)
   const treeRef = useRef<HTMLDivElement>(null)
+  const fontProbeRef = useRef<HTMLDivElement>(null)
   const initialScrollAppliedRef = useRef(false)
   const suppressActiveRevealUntilRef = useRef<number>(
     typeof initialScrollTop === 'number' ? Number.POSITIVE_INFINITY : 0
@@ -218,8 +262,8 @@ function OutlinePanelImpl({
     [symbols, normalizedFilter]
   )
 
-  // Windowed rendering for pathological outlines (e.g. Monaco's HTML symbol
-  // provider emits one symbol per DOM element — 40k+ for a large HTML file).
+  // Variable-height windowed rendering for large outlines (e.g. JSON, HTML,
+  // or long code/Markdown documents > OUTLINE_VIRTUALIZE_THRESHOLD rows).
   // Small outlines keep the fully-materialised recursive DOM path untouched.
   const flatRows = useMemo(
     () => flattenVisibleOutline(filteredSymbols, collapsed),
@@ -228,24 +272,239 @@ function OutlinePanelImpl({
   const isVirtualized = flatRows.length > OUTLINE_VIRTUALIZE_THRESHOLD
   const [virtualScrollTop, setVirtualScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(0)
+  const [treeWidth, setTreeWidth] = useState(0)
+  const [resolvedFontSize, setResolvedFontSize] = useState(14)
+  const [heightVersion, setHeightVersion] = useState(0)
   const isVirtualizedRef = useRef(isVirtualized)
   isVirtualizedRef.current = isVirtualized
+
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const virtualRowNodesRef = useRef<Map<number, { key: string; node: HTMLDivElement }>>(new Map())
+  const rowResizeObserverRef = useRef<ResizeObserver | null>(null)
+  const lastLayoutMetricsRef = useRef<{ width: number; fontSize: number } | null>(null)
+  const rowLayoutRef = useRef<OutlineRowLayout>({ offsets: [0], totalHeight: 0 })
+  const flatRowIndexByKeyRef = useRef<Map<string, number>>(new Map())
+  const estimatedRowHeightRef = useRef<number>(estimateOutlineRowHeight(14))
+
+  const estimatedRowHeight = useMemo(
+    () => estimateOutlineRowHeight(resolvedFontSize),
+    [resolvedFontSize]
+  )
+  estimatedRowHeightRef.current = estimatedRowHeight
+
+  const rowLayout = useMemo<OutlineRowLayout>(() => {
+    if (!isVirtualized) return { offsets: [0], totalHeight: 0 }
+    // Read heightVersion so prefix-sum offsets refresh after measurements or resets.
+    void heightVersion
+    return buildOutlineRowLayout(flatRows, measuredHeightsRef.current, estimatedRowHeight)
+  }, [isVirtualized, flatRows, estimatedRowHeight, heightVersion])
+  rowLayoutRef.current = rowLayout
+
+  const flatRowIndexByKey = useMemo(() => {
+    if (!isVirtualized) return new Map<string, number>()
+    const map = new Map<string, number>()
+    for (let i = 0; i < flatRows.length; i += 1) {
+      map.set(flatRows[i].key, i)
+    }
+    return map
+  }, [isVirtualized, flatRows])
+  flatRowIndexByKeyRef.current = flatRowIndexByKey
+
+  const rowWindow = useMemo(() => {
+    if (!isVirtualized) return { startIndex: 0, endIndex: 0, totalHeight: 0 }
+    return computeVariableOutlineWindow(
+      virtualScrollTop,
+      viewportHeight || 600,
+      rowLayout.offsets
+    )
+  }, [isVirtualized, virtualScrollTop, viewportHeight, rowLayout.offsets])
+
+  const applyMeasuredHeights = useCallback((updates: ReadonlyArray<{ key: string; height: number }>) => {
+    if (updates.length === 0) return
+    const measured = measuredHeightsRef.current
+    const indexMap = flatRowIndexByKeyRef.current
+    const tree = treeRef.current
+    const fallbackHeight = estimatedRowHeightRef.current
+    const now = performance.now()
+    const initialRestorePending =
+      !initialScrollAppliedRef.current &&
+      typeof initialScrollTargetRef.current === 'number' &&
+      initialScrollTargetRef.current > 0
+    const canAdjustAnchor = Boolean(
+      tree &&
+      tree.scrollTop > 0 &&
+      !initialRestorePending &&
+      now >= programmaticScrollUntilRef.current
+    )
+    const firstVisibleIndex = canAdjustAnchor && tree
+      ? computeVariableOutlineWindow(tree.scrollTop, 1, rowLayoutRef.current.offsets, 0).startIndex
+      : -1
+
+    let changed = false
+    let scrollAnchorDelta = 0
+    for (const { key, height } of updates) {
+      const rounded = Math.ceil(height)
+      if (!Number.isFinite(rounded) || rounded <= 0) continue
+      const prev = measured.get(key)
+      if (prev !== undefined && Math.abs(rounded - prev) < 1) continue
+      const baseline = prev ?? fallbackHeight
+      measured.set(key, rounded)
+      changed = true
+      if (canAdjustAnchor) {
+        const rowIndex = indexMap.get(key)
+        if (rowIndex !== undefined && rowIndex < firstVisibleIndex) {
+          scrollAnchorDelta += rounded - baseline
+        }
+      }
+    }
+
+    if (!changed) return
+    if (canAdjustAnchor && tree && scrollAnchorDelta !== 0) {
+      const nextScrollTop = Math.max(0, tree.scrollTop + scrollAnchorDelta)
+      programmaticScrollUntilRef.current = Math.max(programmaticScrollUntilRef.current, now + 80)
+      tree.scrollTop = nextScrollTop
+      setVirtualScrollTop(nextScrollTop)
+    }
+    setHeightVersion((v) => v + 1)
+  }, [])
+
+  const registerVirtualRowNode = useCallback(
+    (rowIndex: number, key: string, node: HTMLDivElement | null) => {
+      const nodes = virtualRowNodesRef.current
+      const observer = rowResizeObserverRef.current
+      if (node) {
+        const previous = nodes.get(rowIndex)
+        if (previous && previous.node !== node) {
+          observer?.unobserve(previous.node)
+        }
+        nodes.set(rowIndex, { key, node })
+        observer?.observe(node)
+      } else {
+        const existing = nodes.get(rowIndex)
+        if (existing) {
+          observer?.unobserve(existing.node)
+          nodes.delete(rowIndex)
+        }
+      }
+    },
+    []
+  )
+
+  const hasFilePath = Boolean(filePath)
+  useLayoutEffect(() => {
+    if (!hasFilePath) return
+    const tree = treeRef.current
+    if (!tree) return
+
+    const syncTreeMetrics = () => {
+      const nextWidth = tree.clientWidth
+      const nextHeight = tree.clientHeight
+      // Ignore hidden / soft-closed dimensions so SubpageSubtreeFreeze does not
+      // clear measured row heights or trigger background layout churn.
+      if (nextWidth <= 0 || nextHeight <= 0) return
+
+      const parsedFont = parseFloat(getComputedStyle(tree).fontSize)
+      const nextFontSize = Number.isFinite(parsedFont) && parsedFont > 0 ? parsedFont : 14
+      const prevMetrics = lastLayoutMetricsRef.current
+
+      if (prevMetrics !== null) {
+        const widthChanged = Math.abs(nextWidth - prevMetrics.width) >= 1
+        const fontChanged = Math.abs(nextFontSize - prevMetrics.fontSize) >= 0.5
+        if ((widthChanged || fontChanged) && measuredHeightsRef.current.size > 0) {
+          measuredHeightsRef.current.clear()
+          const reason = widthChanged && fontChanged
+            ? 'width-and-font'
+            : widthChanged
+              ? 'width'
+              : 'font-size'
+          perfTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_OUTLINE_HEIGHT_CACHE_RESET, {
+            ph: 'i',
+            reason,
+            width: Math.round(nextWidth),
+            fontSize: Number(nextFontSize.toFixed(1)),
+            rowCount: flatRowCountRef.current
+          })
+          setHeightVersion((v) => v + 1)
+        }
+      }
+
+      lastLayoutMetricsRef.current = { width: nextWidth, fontSize: nextFontSize }
+      setTreeWidth((prev) => (Math.abs(prev - nextWidth) >= 1 ? nextWidth : prev))
+      setViewportHeight((prev) => (Math.abs(prev - nextHeight) >= 1 ? nextHeight : prev))
+      setResolvedFontSize((prev) => (Math.abs(prev - nextFontSize) >= 0.5 ? nextFontSize : prev))
+    }
+
+    syncTreeMetrics()
+    const resizeObserver = new ResizeObserver(syncTreeMetrics)
+    resizeObserver.observe(tree)
+    const probe = fontProbeRef.current
+    if (probe) resizeObserver.observe(probe)
+    return () => {
+      resizeObserver.disconnect()
+    }
+  }, [hasFilePath])
 
   useEffect(() => {
     if (!isVirtualized) return
     const tree = treeRef.current
     if (!tree) return
     setVirtualScrollTop(tree.scrollTop)
-    setViewportHeight(tree.clientHeight)
     const handleVirtualScroll = () => setVirtualScrollTop(tree.scrollTop)
-    const resizeObserver = new ResizeObserver(() => setViewportHeight(tree.clientHeight))
     tree.addEventListener('scroll', handleVirtualScroll, { passive: true })
-    resizeObserver.observe(tree)
+
+    const rowObserver = new ResizeObserver((entries) => {
+      const updates: Array<{ key: string; height: number }> = []
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement
+        const key = el.dataset.outlineRowKey
+        if (!key) continue
+        const blockSize = entry.borderBoxSize?.[0]?.blockSize
+        const height = typeof blockSize === 'number' && blockSize > 0
+          ? blockSize
+          : el.getBoundingClientRect().height
+        if (height > 0) {
+          updates.push({ key, height })
+        }
+      }
+      applyMeasuredHeights(updates)
+    })
+    rowResizeObserverRef.current = rowObserver
+    for (const entry of virtualRowNodesRef.current.values()) {
+      rowObserver.observe(entry.node)
+    }
+
     return () => {
       tree.removeEventListener('scroll', handleVirtualScroll)
-      resizeObserver.disconnect()
+      rowObserver.disconnect()
+      if (rowResizeObserverRef.current === rowObserver) {
+        rowResizeObserverRef.current = null
+      }
     }
-  }, [isVirtualized, filePath])
+  }, [isVirtualized, filePath, applyMeasuredHeights])
+
+  // Synchronously measure newly mounted virtualized rows before paint so
+  // wrapped rows never flash overlapping positions on frame 1 or after resize.
+  useLayoutEffect(() => {
+    if (!isVirtualized) return
+    const nodes = virtualRowNodesRef.current
+    if (nodes.size === 0) return
+    const updates: Array<{ key: string; height: number }> = []
+    for (const entry of nodes.values()) {
+      const height = entry.node.getBoundingClientRect().height
+      if (height > 0) {
+        updates.push({ key: entry.key, height })
+      }
+    }
+    applyMeasuredHeights(updates)
+  }, [
+    isVirtualized,
+    rowWindow.startIndex,
+    rowWindow.endIndex,
+    treeWidth,
+    resolvedFontSize,
+    heightVersion,
+    applyMeasuredHeights
+  ])
 
   const lastVirtualizedModeRef = useRef<boolean | null>(null)
   useEffect(() => {
@@ -315,10 +574,13 @@ function OutlinePanelImpl({
   const flatRowCountRef = useRef(flatRows.length)
   flatRowCountRef.current = flatRows.length
 
-  // Reset filter on file switch
+  // Reset filter, collapsed state, and measured height cache on file switch
   useEffect(() => {
     setFilter('')
     setCollapsed(new Set())
+    measuredHeightsRef.current.clear()
+    setVirtualScrollTop(0)
+    setHeightVersion((v) => v + 1)
   }, [filePath])
 
   // Smooth-center active item into the middle band of the outline panel
@@ -376,10 +638,14 @@ function OutlinePanelImpl({
     diag.scrolled += 1
     diag.lastSkipReason = null
     if (virtualized) {
-      // The active row may be outside the rendered window; center it by row
-      // index math instead of via the (possibly unmounted) DOM node.
+      // The active row may be outside the rendered window; center it via
+      // variable-height prefix-sum offsets instead of an unmounted DOM node.
       tree.scrollTo({
-        top: centerScrollTopForIndex(activeFlatIndexRef.current, tree.clientHeight, flatRowCountRef.current),
+        top: centerScrollTopForVariableIndex(
+          activeFlatIndexRef.current,
+          tree.clientHeight,
+          rowLayoutRef.current.offsets
+        ),
         behavior: 'smooth'
       })
       return
@@ -567,13 +833,15 @@ function OutlinePanelImpl({
     (item: OutlineItem, key: string, hasChildren: boolean, isCollapsed: boolean) => {
       const isActive = isActiveOutlineItem(item)
       const icon = getIconInfo(item.kind)
-      const indent = item.depth * 16
+      const indent = computeOutlineIndentPx(item.depth, treeWidth, resolvedFontSize)
+      const fullTitle = item.detail ? `${item.name} — ${item.detail}` : item.name
 
       return (
         <div
           ref={isActive ? activeRef : undefined}
           className={`outline-panel-item ${isActive ? 'active' : ''}`}
-          style={{ paddingLeft: 10 + indent }}
+          style={{ paddingLeft: OUTLINE_BASE_PADDING_LEFT + indent }}
+          title={fullTitle}
           onClick={() => handleItemClick(item)}
         >
           {hasChildren ? (
@@ -589,14 +857,16 @@ function OutlinePanelImpl({
           <span className={`outline-panel-item-icon ${icon.className}`}>
             {icon.label}
           </span>
-          <span className="outline-panel-item-name">{item.name}</span>
-          {item.detail && (
-            <span className="outline-panel-item-detail">{item.detail}</span>
-          )}
+          <span className="outline-panel-item-content">
+            <span className="outline-panel-item-name">{item.name}</span>
+            {item.detail && (
+              <span className="outline-panel-item-detail">{item.detail}</span>
+            )}
+          </span>
         </div>
       )
     },
-    [isActiveOutlineItem, handleItemClick, toggleCollapse]
+    [isActiveOutlineItem, handleItemClick, toggleCollapse, treeWidth, resolvedFontSize]
   )
 
   const renderItem = useCallback(
@@ -687,34 +957,31 @@ function OutlinePanelImpl({
         </div>
       )}
       <div className={`outline-panel-tree${isVirtualized ? ' virtualized' : ''}`} ref={treeRef}>
+        <div className="outline-panel-font-probe" ref={fontProbeRef} aria-hidden="true" />
         {!isLoading && filteredSymbols.length === 0 ? (
           <div className="outline-panel-empty">
             {normalizedFilter ? t('outlinePanel.empty.noMatch') : t('outlinePanel.empty.noSymbols')}
           </div>
         ) : isVirtualized ? (
-          (() => {
-            const rowWindow = computeOutlineWindow(
-              virtualScrollTop,
-              viewportHeight || 600,
-              flatRows.length
-            )
-            return (
-              <div
-                className="outline-panel-virtual-spacer"
-                style={{ height: rowWindow.totalHeight }}
-              >
-                {flatRows.slice(rowWindow.startIndex, rowWindow.endIndex).map((row, i) => (
-                  <div
-                    key={row.key}
-                    className="outline-panel-virtual-row"
-                    style={{ top: (rowWindow.startIndex + i) * OUTLINE_VIRTUAL_ROW_HEIGHT }}
-                  >
-                    {renderRowInner(row.item, row.key, row.hasChildren, row.isCollapsed)}
-                  </div>
-                ))}
-              </div>
-            )
-          })()
+          <div
+            className="outline-panel-virtual-spacer"
+            style={{ height: rowWindow.totalHeight }}
+          >
+            {flatRows.slice(rowWindow.startIndex, rowWindow.endIndex).map((row, i) => {
+              const rowIndex = rowWindow.startIndex + i
+              return (
+                <OutlineVirtualRow
+                  key={`${row.key}@${rowIndex}`}
+                  rowIndex={rowIndex}
+                  rowKey={row.key}
+                  top={rowLayout.offsets[rowIndex]}
+                  registerNode={registerVirtualRowNode}
+                >
+                  {renderRowInner(row.item, row.key, row.hasChildren, row.isCollapsed)}
+                </OutlineVirtualRow>
+              )
+            })}
+          </div>
         ) : (
           filteredSymbols.map((item, i) => renderItem(item, '', i))
         )}

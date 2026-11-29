@@ -1,0 +1,23 @@
+{
+  "shortKey": "ok",
+  "extremely_long_json_property_key_without_spaces_for_outline_wrapping_verification": "https://example.com/extremely/long/scalar/detail/value/that/must/not/crush/the/symbol/name/or/overflow/vertically/into/adjacent/outline/rows",
+  "level1": {
+    "level2": {
+      "level3": {
+        "level4": {
+          "level5": {
+            "level6": {
+              "level7": {
+                "level8": {
+                  "level9": {
+                    "deeply_nested_tenth_level_property_name_that_must_stay_readable": "deep_scalar_detail_value_for_layout_check"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -409,9 +409,25 @@ test('PIFB-22: visible Leader snapshots follow accepted events, layout identity 
   assert.equal(h.leaderViews.at(-1), null)
 })
 
-test('PIFB-23: local preview owns selector release and retains the target without sending live input', async t => {
+test('PIFB-23: local preview supports default direct digits and held-selector release without sending live input', async t => {
   const h = harness(t)
-  const settings = { ...h.load(resolve(ROOT, 'src/utils/prompt-input.ts')).createDefaultPromptInputSettings(), leader: 'Control+X' }
+  const defaults = h.load(resolve(ROOT, 'src/utils/prompt-input.ts')).createDefaultPromptInputSettings()
+  assert.equal(defaults.targetModifier, null)
+  const directPreview = h.mount('PromptShortcutPreview', { settings: { ...defaults, leader: 'Control+X' }, disabled: false, onMatch: noop })
+  directPreview.tree.props.onFocus()
+  await Promise.resolve()
+  h.flush()
+  for (let trial = 0; trial < 5; trial++) {
+    h.previewKey('x', { code: 'KeyX', ctrlKey: true })
+    h.previewKey('3', { code: 'Digit3' })
+    assert.equal(directPreview.tree.props['data-target-id'], '3')
+    h.previewKey('q', { code: 'KeyQ' })
+    assert.equal(directPreview.tree.props['data-action-id'], 'queue')
+    assert.equal(h.timers.size, 0)
+  }
+  directPreview.close()
+
+  const settings = { ...defaults, leader: 'Control+X', targetModifier: 'Alt' }
   const preview = h.mount('PromptShortcutPreview', { settings, disabled: false, onMatch: noop })
   preview.tree.props.onFocus()
   await Promise.resolve()

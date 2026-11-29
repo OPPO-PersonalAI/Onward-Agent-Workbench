@@ -309,6 +309,11 @@ export const PERF_TRACE_EVENT = {
   // when the platform delivers zero native FS events. Breadcrumb for "Cmd+P
   // missed a file I just created in-app".
   MAIN_PROJECT_TREE_WATCH_INAPP_MUTATION: 'main:project-tree-watch.inapp-mutation',
+  // Active-file watch lifecycle & reconciliation (4-layer cross-platform
+  // watcher: shared root @parcel/watcher + visibility-gated stat probe +
+  // focus/reopen reconcile + content-aware save echo). Payload:
+  // { outcome, trigger?, ext?, contentLen?, reason? }.
+  MAIN_FILE_WATCH_EVENT: 'main:file-watch.event',
 
   // ───────── Workers — app-state ─────────
   WORKER_APP_STATE_LATENCY: 'main:app-state-worker-latency',
@@ -1377,10 +1382,59 @@ export const PERF_TRACE_EVENT = {
   // is missing deep symbols" reports and for sizing pathological documents.
   RENDERER_PROJECT_EDITOR_OUTLINE_TRUNCATED: 'renderer:project-editor.outline-truncated',
   // Renderer: the outline row count crossed OUTLINE_VIRTUALIZE_THRESHOLD and
-  // the panel switched to fixed-row windowed rendering (ph=i, deduped per
-  // mount+mode). Payload: { rowCount, virtualized }. Proves in a user trace
-  // whether a giant outline was windowed or fully materialised.
+  // the panel switched to variable-height windowed rendering (ph=i, deduped
+  // per mount+mode). Payload: { rowCount, virtualized }. Proves in a user
+  // trace whether a giant outline was windowed or fully materialised.
   RENDERER_PROJECT_EDITOR_OUTLINE_VIRTUALIZATION: 'renderer:project-editor.outline-virtualization-mode',
+  // Renderer: measured virtual-row heights in OutlinePanel were cleared
+  // because the pane width or --project-editor-font-size changed (ph=i,
+  // emitted only when cached heights actually reset — never per row).
+  // Payload: { reason, width, fontSize, rowCount }. Breadcrumb for "outline
+  // rows overlapped or jumped after resize / font-size change".
+  RENDERER_PROJECT_EDITOR_OUTLINE_HEIGHT_CACHE_RESET: 'renderer:project-editor.outline-height-cache-reset',
+
+  // ───────── Project Editor JSON formatting tool (non-destructive view + apply) ─────────
+  // Renderer: user toggled read-only JSON Formatted View on/off (ph=i,
+  // diagnostic tier). Payload: { mode, trigger, kind, bytes, lineCount? }.
+  RENDERER_PROJECT_EDITOR_JSON_FORMAT_TOGGLE: 'renderer:project-editor.json-format.toggle',
+  // Renderer: user applied formatted JSON into the editable Monaco buffer as
+  // a single undoable edit (ph=i, diagnostic tier). Payload: { trigger, kind,
+  // inputBytes, outputBytes, lineCount, changed }.
+  RENDERER_PROJECT_EDITOR_JSON_FORMAT_APPLY: 'renderer:project-editor.json-format.apply',
+  // Renderer: JSON formatting was rejected or failed (syntax-error, empty,
+  // too-large, timeout, worker-error) and the raw buffer was kept untouched
+  // (ph=i, diagnostic tier). Payload: { reason, kind, bytes, errorLine?, errorColumn? }.
+  RENDERER_PROJECT_EDITOR_JSON_FORMAT_FAILED: 'renderer:project-editor.json-format.failed',
+  // Renderer: an in-flight JSON format worker reply arrived after the user
+  // switched files or re-toggled, so the stale reply was discarded (ph=i,
+  // diagnostic tier). Payload: { requestId, latestRequestId, reason }.
+  RENDERER_PROJECT_EDITOR_JSON_FORMAT_STALE_DROPPED: 'renderer:project-editor.json-format.stale-dropped',
+  // Worker: jsonFormatWorker finished formatting a JSON/JSONC/JSONL payload
+  // off the renderer thread (ph=X via durationMs, diagnostic tier). Payload:
+  // { kind, inputBytes, outputBytes, lineCount, durationMs, ok, changed?, errorCode? }.
+  WORKER_JSON_FORMAT_COMPLETE: 'worker.json-format:format-complete',
+
+  // ───────── Project Editor Markdown preview sync & external reload ─────────
+  // Renderer: external file change (watcher / focus / retained-reopen /
+  // manual-refresh) reconciled into the active Project Editor buffer and
+  // preview (ph=i, diagnostic tier). Payload:
+  // { source, outcome, wasDirty, contentLen }.
+  RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC: 'renderer:project-editor.external-file-sync',
+  // Renderer: user clicked the top-right Markdown Preview Refresh button
+  // (visible in both Split and Preview-only modes) (ph=i, diagnostic tier).
+  // Payload: { diskChecked, diskChanged, wasDirty, forcedRender, editorVisible, durationMs }.
+  RENDERER_PROJECT_EDITOR_MD_PREVIEW_REFRESH: 'renderer:project-editor.md-preview-refresh',
+  // Renderer: captureMarkdownSessionCache skipped capturing a snapshot because
+  // render work was in flight or renderedContent provenance lagged fileContent
+  // (prevents poisoning cache with { content: V2, renderedHtml: html(V1) })
+  // (ph=i, diagnostic tier). Payload:
+  // { reason, captureReason, contentLen, renderedContentLen, inFlight }.
+  RENDERER_PROJECT_EDITOR_MD_CACHE_CAPTURE_SKIPPED: 'renderer:project-editor.md-cache-capture-skipped',
+  // Renderer: stale-preview watchdog reconciled a non-empty Markdown preview
+  // whose renderedContent provenance lagged fileContent after work settled
+  // (ph=i, diagnostic tier). Payload:
+  // { filePath, reason, contentLen, renderedContentLen }.
+  RENDERER_PROJECT_EDITOR_MD_STALE_RECONCILED: 'renderer:project-editor.md-stale-reconciled',
   // Renderer: a soft-closed subpage panel's React subtree entered/left the
   // frozen state (element-identity bailout while hidden) (ph=i). Payload:
   // { panel: 'editor' | 'diff' | 'history', frozen }. Breadcrumb for "hidden

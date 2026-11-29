@@ -283,10 +283,10 @@ export function PromptInputSettings({ revealRequest = 0 }: { revealRequest?: num
           setDraft(current => ({ ...current, targetModifier: normalizePromptTargetModifier(event.target.value) }))
           traceEdit('target-modifier')
         }}>
+          <option value="">{t('promptInput.selector.direct')}</option>
           <option value="Alt">{t(platform === 'darwin' ? 'promptInput.selector.option' : 'promptInput.selector.alt')}</option>
           <option value="Control">{t('promptInput.selector.control')}</option>
           <option value="Shift">{t('promptInput.selector.shift')}</option>
-          <option value="">{t('promptInput.selector.direct')}</option>
         </select>
       </label>
       <p className="prompt-input-hint" data-testid="prompt-input-target-hint">{draft.targetModifier

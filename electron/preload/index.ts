@@ -958,7 +958,7 @@ export interface ProjectAPI {
   searchCancel: () => Promise<{ success: boolean }>
   onSearchResult: (callback: (searchId: string, matches: ProjectSearchMatch[]) => void) => () => void
   onSearchDone: (callback: (stats: ProjectSearchStats) => void) => () => void
-  watchFile: (root: string, path: string) => Promise<{ success: boolean; error?: string }>
+  watchFile: (root: string, path: string, options?: { initialContent?: string }) => Promise<{ success: boolean; error?: string }>
   unwatchFile: (root: string, path: string) => Promise<{ success: boolean }>
   onFileChanged: (callback: (fullPath: string, changeType: 'changed' | 'deleted', content?: string) => void) => () => void
   watchImageFiles: (root: string, paths: string[]) => Promise<{ success: boolean }>
@@ -2238,8 +2238,8 @@ const projectAPI: ProjectAPI = {
     }
   },
 
-  watchFile: (root: string, path: string) => {
-    return ipcRenderer.invoke(IPC.PROJECT_WATCH_FILE, root, path)
+  watchFile: (root: string, path: string, options?: { initialContent?: string }) => {
+    return ipcRenderer.invoke(IPC.PROJECT_WATCH_FILE, root, path, options)
   },
 
   unwatchFile: (root: string, path: string) => {

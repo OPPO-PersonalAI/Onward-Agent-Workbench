@@ -340,6 +340,12 @@
   border-color: var(--accent);
 }
 
+.project-editor-action-btn.active {
+  color: var(--text-1);
+  border-color: var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 18%, var(--bg-1));
+}
+
 .project-editor-action-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -1411,11 +1417,121 @@ body.project-editor-preview-resizing * {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .project-editor-preview-toggle {
   padding: 4px 10px;
   font-size: var(--font-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-editor-json-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  background-color: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
+  color: var(--text-1);
+  font-size: var(--font-xs);
+  flex-shrink: 0;
+}
+
+.project-editor-json-banner.is-formatted-info {
+  border-bottom-color: var(--border);
+  background-color: color-mix(in srgb, var(--accent) 8%, var(--bg-2));
+}
+
+.project-editor-json-banner.is-error {
+  border-bottom-color: rgba(239, 68, 68, 0.45);
+  background-color: rgba(239, 68, 68, 0.12);
+}
+
+.project-editor-json-banner.is-warning {
+  border-bottom-color: rgba(245, 158, 11, 0.45);
+  background-color: rgba(245, 158, 11, 0.12);
+}
+
+.project-editor-external-conflict-banner {
+  flex-wrap: wrap;
+}
+
+.project-editor-json-banner-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+  line-height: 1.4;
+}
+
+.project-editor-json-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.project-editor-json-banner-btn {
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-1);
+  color: var(--text-2);
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.project-editor-json-banner-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+.project-editor-json-banner-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.project-editor-json-banner-btn.primary {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: #0b0f14;
+}
+
+.project-editor-json-banner-btn.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.project-editor-json-banner-btn.ghost {
+  background-color: transparent;
+  color: var(--text-3);
+}
+
+.project-editor-json-banner-btn.ghost:hover:not(:disabled) {
+  color: var(--text-1);
+}
+
+.project-editor-json-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text-1);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-editor-json-formatted-host {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .project-editor-split {
@@ -2303,7 +2419,7 @@ body.project-editor-preview-resizing .project-editor-preview-resizer::after {
 }
 
 .project-editor-dialog {
-  width: 320px;
+  width: min(380px, calc(100vw - 48px));
   background-color: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -2344,6 +2460,7 @@ body.project-editor-preview-resizing .project-editor-preview-resizer::after {
 .project-editor-dialog-message {
   color: var(--text-2);
   font-size: var(--font-sm);
+  line-height: 1.45;
 }
 
 .project-editor-dialog-input {
@@ -2357,6 +2474,7 @@ body.project-editor-preview-resizing .project-editor-preview-resizer::after {
 .project-editor-dialog-actions {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
 }

@@ -1,0 +1,13 @@
+{
+  "service": "onward-workbench",
+  "version": "2.1.0",
+  "enabled": true,
+  "description": "This file is already properly formatted with standard two-space indentation and should not trigger the minified JSON banner.",
+  "endpoints": [
+    {
+      "name": "health",
+      "method": "GET",
+      "path": "/api/health"
+    }
+  ]
+}

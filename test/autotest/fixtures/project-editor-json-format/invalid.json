@@ -1,0 +1,5 @@
+{
+  "validKey": true,
+  "brokenLine": [1, 2, 3,,
+  "after": "unreachable"
+}

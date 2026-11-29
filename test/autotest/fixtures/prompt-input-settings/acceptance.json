@@ -39,6 +39,8 @@
       "globalActionConflict": "Action keys cannot use the global Wake / Hide shortcut.",
       "hiddenActionConflict": "Conflicts with \"Prompt action shortcut\"",
       "selectorConflict": "The target selector + 1–8 conflicts with the Leader, an action key or Wake/Hide. Change the selector or the conflicting shortcut.",
+      "selectorDirect": "Digits directly",
+      "selectorDirectHint": "Leader → 3 → action key. Chooses Task 3 for this action; focus stays in place.",
       "leaderNotSet": "Click to record",
       "shortcutNotSet": "Not set",
       "clearShortcut": "Clear shortcut",
@@ -56,6 +58,8 @@
       "globalActionConflict": "动作键不能使用全局“唤醒 / 隐藏”快捷键。",
       "hiddenActionConflict": "与“Prompt 动作快捷键”冲突",
       "selectorConflict": "目标选择键 + 1–8 与 Leader、动作键或唤醒/隐藏快捷键冲突。请修改选择键或冲突的快捷键。",
+      "selectorDirect": "直接数字",
+      "selectorDirectHint": "Leader → 3 → 动作键。本次发送给任务 3，输入焦点保持原位。",
       "leaderNotSet": "点击录制",
       "shortcutNotSet": "未设置",
       "clearShortcut": "清除快捷键",
@@ -67,7 +71,7 @@
   },
   "defaults": {
     "leader": null,
-    "targetModifier": "Alt",
+    "targetModifier": null,
     "timeoutMs": 1500,
     "actions": [
       { "id": "sendAndExecute", "preset": "sendAndExecute", "name": "", "visible": true, "includePrompt": true, "terminalKey": "Enter", "target": "default", "shortcut": "Enter" },

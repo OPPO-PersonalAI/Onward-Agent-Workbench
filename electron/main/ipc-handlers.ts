@@ -83,7 +83,9 @@ import { browserViewManager } from './browser-view-manager'
 import { htmlPreviewProtocolManager } from './html-preview-protocol'
 import { FileWatchManager } from './file-watch-manager'
 import { ImageWatchManager } from './image-watch-manager'
+import { ProjectRootWatcherHub } from './project-root-watcher-hub'
 import { ProjectTreeWatchManager } from './project-tree-watch-manager'
+import { watcherService } from './watcher-service-client'
 import { gitDiffCacheInvalidator } from './git-diff-cache-invalidator'
 import {
   fetchFileContentWithCache,
@@ -108,6 +110,7 @@ import { traceStore } from './trace-store'
 
 let gitWatchManager: TerminalGitInfoBridge | null = null
 let ripgrepSearchManager: RipgrepSearchManager | null = null
+let projectRootWatcherHub: ProjectRootWatcherHub | null = null
 let fileWatchManager: FileWatchManager | null = null
 let imageWatchManager: ImageWatchManager | null = null
 let projectTreeWatchManager: ProjectTreeWatchManager | null = null
@@ -728,9 +731,15 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     // background precompute so rapid switching stops burning EDR git spawns.
     onCwdDetached: (cwd) => { repoPrewarmCoordinator.onCwdDetached(cwd) }
   })
-  fileWatchManager = new FileWatchManager(mainWindow)
+  projectRootWatcherHub = new ProjectRootWatcherHub(watcherService)
+  fileWatchManager = new FileWatchManager(mainWindow, {
+    watcherHub: projectRootWatcherHub,
+    trace: (payload) => {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_FILE_WATCH_EVENT, { ...payload })
+    }
+  })
   imageWatchManager = new ImageWatchManager(mainWindow)
-  projectTreeWatchManager = new ProjectTreeWatchManager(mainWindow)
+  projectTreeWatchManager = new ProjectTreeWatchManager(mainWindow, projectRootWatcherHub)
 
   // When the GitStateMirror authority reports a repo mutation we need to:
   //   (1) drop the cached diff inside the git-ipc-worker (where getGitDiff
@@ -2910,6 +2919,19 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   ipcMain.handle(IPC.PROJECT_READ_FILE, async (_, root: string, path: string, options: Parameters<typeof readProjectFile>[2]) => {
     const startedAt = performance.now()
     const result = await readProjectFile(root, path, options)
+    if (
+      result.success &&
+      fileWatchManager &&
+      !result.isBinary &&
+      !result.isImage &&
+      !result.isSqlite &&
+      typeof result.content === 'string'
+    ) {
+      const fullPath = resolveInRoot(resolve(root), path)
+      if (fullPath) {
+        fileWatchManager.syncKnownContent(fullPath, result.content)
+      }
+    }
     performanceTrace.record(PERF_TRACE_EVENT.MAIN_IPC_PROJECT_READ_FILE, {
       pathLen: path.length,
       ok: Boolean(result?.success),
@@ -2949,7 +2971,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     if (result.success && fileWatchManager) {
       fullPath = resolveInRoot(resolve(root), path)
       if (fullPath) {
-        fileWatchManager.suppressNext(fullPath)
+        fileWatchManager.recordSavedContent(fullPath, content)
       }
     }
     if (result.success) {
@@ -2959,14 +2981,21 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     return result
   })
 
-  ipcMain.handle(IPC.PROJECT_WATCH_FILE, async (_, root: string, path: string) => {
-    const fullPath = resolveInRoot(resolve(root), path)
-    if (!fullPath) {
-      return { success: false, error: 'Invalid path.' }
+  ipcMain.handle(
+    IPC.PROJECT_WATCH_FILE,
+    async (_, root: string, path: string, options?: { initialContent?: string }) => {
+      const resolvedRoot = resolve(root)
+      const fullPath = resolveInRoot(resolvedRoot, path)
+      if (!fullPath) {
+        return { success: false, error: 'Invalid path.' }
+      }
+      fileWatchManager?.watch(fullPath, {
+        rootPath: resolvedRoot,
+        initialContent: typeof options?.initialContent === 'string' ? options.initialContent : undefined
+      })
+      return { success: true }
     }
-    fileWatchManager?.watch(fullPath)
-    return { success: true }
-  })
+  )
 
   ipcMain.handle(IPC.PROJECT_UNWATCH_FILE, async (_, root: string, path: string) => {
     const fullPath = resolveInRoot(resolve(root), path)
@@ -3388,6 +3417,8 @@ export function abortBackgroundWorkForQuit(): { schedulerCancelled: number; gitQ
   imageWatchManager = null
   safeCleanupStep('project-tree-watch-manager', () => projectTreeWatchManager?.dispose())
   projectTreeWatchManager = null
+  safeCleanupStep('project-root-watcher-hub', () => projectRootWatcherHub?.dispose())
+  projectRootWatcherHub = null
   safeCleanupStep('git-diff-cache-invalidator', () => gitDiffCacheInvalidator.dispose())
   return { schedulerCancelled, gitQueuedCancelled }
 }

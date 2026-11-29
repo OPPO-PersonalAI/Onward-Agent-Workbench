@@ -4,10 +4,10 @@
  */
 
 import { existsSync } from 'fs'
-import { readdir, stat, realpath } from 'fs/promises'
+import { readdir, stat } from 'fs/promises'
 import { watcherService } from './watcher-service-client'
-import type { WatchSubscription, WatchEvent } from './watcher-rpc'
-import { isCurrentWatchSubscription, WatcherConnectionError } from './watcher-rpc'
+import type { WatchEvent } from './watcher-rpc'
+import { ProjectRootWatcherHub, type ProjectRootWatchHandle } from './project-root-watcher-hub'
 import type { BrowserWindow } from 'electron'
 import { join, normalize } from 'path'
 import { IPC } from '../shared/ipc-channels'
@@ -15,11 +15,20 @@ import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import { getIgnoredRelReason, isIgnoredRel } from './project-tree-watch-ignore'
 import type { ProjectTreeWatchIgnoreReason } from './project-tree-watch-ignore'
-import { parcelEventAction } from './project-tree-watch-classify'
+import {
+  BoundedKeyedTaskQueue,
+  parcelEventAction,
+  shouldSkipKnownFileUpdate
+} from './project-tree-watch-classify'
+
+interface PendingStatTask {
+  fullPath: string
+  abs: string
+  rel: string
+}
 
 interface TreeEntry {
-  subscribeGeneration: number
-  subscription: WatchSubscription | null
+  hubHandle: ProjectRootWatchHandle | null
   pendingAdded: Set<string>
   pendingRemoved: Set<string>
   pendingResync: boolean
@@ -27,6 +36,13 @@ interface TreeEntry {
   ignoredFlushTimer: NodeJS.Timeout | null
   ignoredEventCounts: Map<ProjectTreeWatchIgnoreReason, number>
   inflightWalks: number
+  // Bounded stat() queue so a large build-dir churn burst cannot flood libuv's
+  // 4-thread pool with thousands of simultaneous fs.promises.stat calls.
+  statTaskQueue: BoundedKeyedTaskQueue<PendingStatTask>
+  // Files already classified and reported to the renderer file index. Subsequent
+  // content-only `update` events on these paths are O(1) no-ops (no stat(), no
+  // IPC batch, no file-index invalidation). Cleared on removal or resync.
+  knownFiles: Set<string>
   // Directory paths whose contents we have already enumerated at least once.
   // macOS FSEvents delivers a parent-directory "changed" event for nearly
   // every child-file mutation; we must not re-walk the subtree each time,
@@ -41,6 +57,9 @@ const FLUSH_DEBOUNCE_MS = 180
 const IGNORED_SUMMARY_MS = 1000
 // Upper cap so a runaway rename loop cannot unbounded-queue events.
 const MAX_PENDING = 5000
+export const PROJECT_TREE_WATCH_MAX_STAT_CONCURRENCY = 8
+const MAX_STAT_QUEUE = 4000
+const MAX_KNOWN_FILES = 50_000
 
 // Ignore filter lives in `project-tree-watch-ignore.ts` so it can be
 // unit-tested without Electron's main-process imports.
@@ -71,9 +90,13 @@ function normalizeMutationRel(rel: string): string | null {
 export class ProjectTreeWatchManager {
   private entries = new Map<string, TreeEntry>()
   private readonly mainWindow: BrowserWindow
+  private readonly watcherHub: ProjectRootWatcherHub
+  private readonly ownsWatcherHub: boolean
 
-  constructor(mainWindow: BrowserWindow) {
+  constructor(mainWindow: BrowserWindow, watcherHub?: ProjectRootWatcherHub) {
     this.mainWindow = mainWindow
+    this.ownsWatcherHub = !watcherHub
+    this.watcherHub = watcherHub ?? new ProjectRootWatcherHub(watcherService)
   }
 
   start(cwd: string): void {
@@ -82,8 +105,7 @@ export class ProjectTreeWatchManager {
     if (!existsSync(fullPath)) return
 
     const entry: TreeEntry = {
-      subscribeGeneration: 0,
-      subscription: null,
+      hubHandle: null,
       pendingAdded: new Set(),
       pendingRemoved: new Set(),
       pendingResync: false,
@@ -91,93 +113,74 @@ export class ProjectTreeWatchManager {
       ignoredFlushTimer: null,
       ignoredEventCounts: new Map(),
       inflightWalks: 0,
+      statTaskQueue: new BoundedKeyedTaskQueue<PendingStatTask>({
+        maxConcurrency: PROJECT_TREE_WATCH_MAX_STAT_CONCURRENCY,
+        maxQueued: MAX_STAT_QUEUE,
+        worker: (task) => this.classifyAndQueuePath(task.fullPath, entry, task.abs, task.rel)
+      }),
+      knownFiles: new Set(),
       walkedDirs: new Set(),
       disposed: false,
       cwdForRenderer: toRendererCwd(cwd)
     }
     this.entries.set(fullPath, entry)
 
-    // @parcel/watcher subscribes to native recursive FS events — FSEvents on
-    // macOS, inotify on Linux, ReadDirectoryChangesW on Windows. This replaces
-    // Node's `fs.watch({recursive:true})`, which delivers ZERO events on macOS
-    // 15+ (a libuv FSEvents-bridge regression, nodejs/node#55592) and was the
-    // root cause of the file index never seeing external creates / renames.
-    // @parcel/watcher is already a production dependency and the same backend
-    // the git-state-mirror worker uses. subscribe() is async; start() stays
-    // fire-and-forget so callers keep their synchronous contract.
-    void this.subscribe(fullPath, entry)
-  }
-
-  private async subscribe(fullPath: string, entry: TreeEntry): Promise<void> {
-    const generation = ++entry.subscribeGeneration
-    const started = performance.now()
-    try {
-      // FSEvents reports physical paths. Keep the renderer's logical cwd, but
-      // subscribe/classify against the same physical root (including /var aliases).
-      const nativeRoot = await realpath(fullPath)
-      if (!isCurrentWatchSubscription(entry.disposed, generation, entry.subscribeGeneration)) {
-        performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, { outcome: 'disposed-before-subscribe' })
-        return
-      }
-      const subscription = await watcherService.subscribe(nativeRoot, (err, events) => {
-        if (!isCurrentWatchSubscription(entry.disposed, generation, entry.subscribeGeneration)) return
-        if (err) {
-          // The watcher faulted (overflow / backend error). We cannot trust the
-          // incremental state any more, so ask the renderer to discard its
-          // snapshot and rebuild on next use — mirrors the old fs.watch
-          // "filename === null" path.
-          entry.pendingResync = true
-          this.scheduleFlush(entry)
-          if (err instanceof WatcherConnectionError) {
-            performanceTrace.record(PERF_TRACE_EVENT.MAIN_WATCHER_SERVICE_LIFECYCLE, { phase: 'tree-resubscribe', generation })
-            const previous = entry.subscription
-            entry.subscription = null
-            void previous?.unsubscribe().catch(() => {})
-            void this.subscribe(fullPath, entry)
-          }
-          return
-        }
+    // Route the root @parcel/watcher subscription through the shared
+    // ProjectRootWatcherHub so ProjectTreeWatchManager and FileWatchManager
+    // share ONE native watch per project root (zero extra OS handles and zero
+    // Windows subdirectory folder locks).
+    entry.hubHandle = this.watcherHub.subscribe(fullPath, {
+      onEvents: ({ nativeRoot, events }) => {
+        if (entry.disposed) return
         for (const event of events) {
           this.handleEvent(nativeRoot, entry, event)
         }
-      })
-      if (!isCurrentWatchSubscription(entry.disposed, generation, entry.subscribeGeneration)) {
-        // stop() raced ahead of subscribe() resolving — tear the subscription
-        // down immediately so we don't leak a live watcher.
-        try {
-          await subscription.unsubscribe()
-        } catch {
-          // ignore
+      },
+      onError: () => {
+        if (entry.disposed) return
+        // The watcher faulted (overflow / backend error). Ask the renderer to
+        // discard its file-index snapshot and rebuild on next use.
+        entry.knownFiles.clear()
+        entry.pendingResync = true
+        this.scheduleFlush(entry)
+      },
+      onSubscribeOutcome: (info) => {
+        if (info.outcome === 'resubscribe') {
+          performanceTrace.record(PERF_TRACE_EVENT.MAIN_WATCHER_SERVICE_LIFECYCLE, {
+            phase: 'tree-resubscribe',
+            generation: info.generation ?? 0
+          })
+          return
+        }
+        if (info.outcome === 'disposed-before-subscribe') {
+          performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
+            outcome: 'disposed-before-subscribe'
+          })
+          return
+        }
+        if (info.outcome === 'disposed-race') {
+          performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
+            cwd: entry.cwdForRenderer,
+            outcome: 'disposed-race'
+          })
+          return
+        }
+        if (info.outcome === 'ok') {
+          performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
+            cwd: entry.cwdForRenderer,
+            outcome: 'ok',
+            canonicalized: Boolean(info.canonicalized),
+            durationMs: info.durationMs ?? 0
+          })
+          return
         }
         performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
           cwd: entry.cwdForRenderer,
-          outcome: 'disposed-race'
+          outcome: 'failed',
+          error: info.error ?? 'unknown'
         })
-        return
       }
-      entry.subscription = subscription
-      performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
-        cwd: entry.cwdForRenderer,
-        outcome: 'ok',
-        canonicalized: nativeRoot !== fullPath,
-        durationMs: performance.now() - started
-      })
-    } catch (error) {
-      if (!isCurrentWatchSubscription(entry.disposed, generation, entry.subscribeGeneration)) return
-      // Subscribe failed (path vanished, permission, backend unavailable). Fall
-      // back to in-app invalidation from UI-driven mutations, as before.
-      entry.subscription = null
-      performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
-        cwd: entry.cwdForRenderer,
-        outcome: 'failed',
-        error: String((error as Error)?.message ?? error).slice(0, 256)
-      })
-      performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_SUBSCRIBE, {
-        cwd: entry.cwdForRenderer,
-        outcome: 'failed',
-        error: String((error as Error)?.message ?? error).slice(0, 256)
-      })
-    }
+    })
   }
 
   stop(cwd: string): void {
@@ -185,6 +188,8 @@ export class ProjectTreeWatchManager {
     const entry = this.entries.get(fullPath)
     if (!entry) return
     entry.disposed = true
+    entry.statTaskQueue.dispose()
+    entry.knownFiles.clear()
     if (entry.flushTimer) {
       clearTimeout(entry.flushTimer)
       entry.flushTimer = null
@@ -193,12 +198,9 @@ export class ProjectTreeWatchManager {
       clearTimeout(entry.ignoredFlushTimer)
       entry.ignoredFlushTimer = null
     }
-    if (entry.subscription) {
-      const subscription = entry.subscription
-      entry.subscription = null
-      void subscription.unsubscribe().catch(() => {
-        // ignore — best-effort teardown
-      })
+    if (entry.hubHandle) {
+      entry.hubHandle.unsubscribe()
+      entry.hubHandle = null
     }
     this.entries.delete(fullPath)
   }
@@ -206,6 +208,9 @@ export class ProjectTreeWatchManager {
   dispose(): void {
     for (const cwd of [...this.entries.keys()]) {
       this.stop(cwd)
+    }
+    if (this.ownsWatcherHub) {
+      this.watcherHub.dispose()
     }
   }
 
@@ -230,8 +235,24 @@ export class ProjectTreeWatchManager {
       this.queueRemoval(entry, rel)
       return
     }
-    // create | update: the path exists; classify file vs directory via stat.
-    void this.classifyAndQueuePath(fullPath, entry, event.path, rel)
+    // Pure content update on a file already classified into the index: skip
+    // stat(), skip IPC batch, and avoid invalidating the cached file index.
+    if (shouldSkipKnownFileUpdate(event.type, rel, entry.knownFiles)) {
+      return
+    }
+    // create | update: the path exists; classify file vs directory via bounded stat queue.
+    const status = entry.statTaskQueue.enqueue(rel, { fullPath, abs: event.path, rel })
+    if (status === 'overflow') {
+      entry.knownFiles.clear()
+      entry.pendingResync = true
+      this.scheduleFlush(entry)
+    }
+  }
+
+  private recordKnownFile(entry: TreeEntry, rel: string): void {
+    if (entry.knownFiles.size < MAX_KNOWN_FILES) {
+      entry.knownFiles.add(rel)
+    }
   }
 
   private queueRemoval(entry: TreeEntry, rel: string): void {
@@ -242,9 +263,14 @@ export class ProjectTreeWatchManager {
     // recreation re-enumerates its contents.
     if (entry.pendingRemoved.size < MAX_PENDING) entry.pendingRemoved.add(rel)
     entry.pendingAdded.delete(rel)
+    entry.knownFiles.delete(rel)
+    const prefix = `${rel}/`
+    for (const file of entry.knownFiles) {
+      if (file.startsWith(prefix)) entry.knownFiles.delete(file)
+    }
     entry.walkedDirs.delete(rel)
     for (const dir of entry.walkedDirs) {
-      if (dir.startsWith(`${rel}/`)) entry.walkedDirs.delete(dir)
+      if (dir.startsWith(prefix)) entry.walkedDirs.delete(dir)
     }
     this.scheduleFlush(entry)
   }
@@ -300,6 +326,7 @@ export class ProjectTreeWatchManager {
     }
 
     if (kind === 'file') {
+      this.recordKnownFile(entry, rel)
       if (entry.pendingAdded.size < MAX_PENDING) entry.pendingAdded.add(rel)
       entry.pendingRemoved.delete(rel)
       this.scheduleFlush(entry)
@@ -346,6 +373,7 @@ export class ProjectTreeWatchManager {
           if (child.isDirectory()) {
             stack.push(childRel)
           } else if (child.isFile() || child.isSymbolicLink()) {
+            this.recordKnownFile(entry, childRel)
             if (entry.pendingAdded.size < MAX_PENDING) entry.pendingAdded.add(childRel)
           }
         }
@@ -429,7 +457,21 @@ export class ProjectTreeWatchManager {
     const cleanAdded = added.map(normalizeMutationRel).filter((p): p is string => p !== null)
     const cleanRemoved = removed.map(normalizeMutationRel).filter((p): p is string => p !== null)
     if (cleanAdded.length === 0 && cleanRemoved.length === 0) return
-    const cwdForRenderer = toRendererCwd(normalize(cwd))
+    const normalizedCwd = normalize(cwd)
+    const entry = this.entries.get(normalizedCwd)
+    if (entry && !entry.disposed) {
+      for (const rel of cleanRemoved) {
+        entry.knownFiles.delete(rel)
+        const prefix = `${rel}/`
+        for (const known of entry.knownFiles) {
+          if (known.startsWith(prefix)) entry.knownFiles.delete(known)
+        }
+      }
+      for (const rel of cleanAdded) {
+        this.recordKnownFile(entry, rel)
+      }
+    }
+    const cwdForRenderer = toRendererCwd(normalizedCwd)
     performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROJECT_TREE_WATCH_INAPP_MUTATION, {
       cwd: cwdForRenderer,
       added: cleanAdded.length,
