@@ -36,6 +36,8 @@ const ALLOWLIST = new Set([
   'test/autotest/fixtures/prompt-input-shortcuts/caret-draft.json',
   'test/autotest/fixtures/prompt-input-shortcuts/crowded-tabs.json',
   'test/autotest/fixtures/prompt-capture-stdin.cjs',
+  // Outline wrap fixture preserves mixed CJK + Latin heading test data.
+  'test/autotest/fixtures/outline-long-symbols.md',
   'test/autotest/prompt-input-shortcuts-driver.mjs',
   'test/autotest/test-git-state-mirror-quit-cdp.mjs',
   'src/autotest/test-prompt-sender.ts',

@@ -600,6 +600,7 @@ export interface ProjectEditorDebugApi {
   getSidebarMode?: () => 'files' | 'search'
   setSidebarMode?: (mode: 'files' | 'search') => void
   getEditorContent: () => string
+  isDirty?: () => boolean
   setEditorContent?: (content: string) => boolean
   getEditorLineCount: () => number
   getDialogState?: () => { type: 'confirm' | 'prompt'; title: string; message: string } | null
@@ -911,6 +912,33 @@ export interface ProjectEditorDebugApi {
     entries: Array<{ cwd: string; status: 'idle' | 'building' | 'ready'; fileCount: number }>
   }
   forceRefreshFileIndex?: () => Promise<boolean>
+  getJsonFormatState?: () => {
+    supported: boolean
+    kind: 'json' | 'jsonc' | 'jsonl' | null
+    canApply: boolean
+    isDirty: boolean
+    isFormattedView: boolean
+    isFormatting: boolean
+    minifiedBannerVisible: boolean
+    formattedContent: string
+    formattedLineCount: number
+    formattedCursorLine: number | null
+    error: {
+      code: string
+      detail?: string
+      line?: number
+      column?: number
+      inputBytes?: number
+      maxBytes?: number
+    } | null
+    staleDroppedCount: number
+    emittedTraceEvents: string[]
+  }
+  toggleJsonFormattedView?: (trigger?: 'toolbar' | 'banner' | 'shortcut' | 'context-menu' | 'debug') => void
+  applyFormattedJsonToFile?: (trigger?: 'toolbar' | 'banner' | 'context-menu' | 'debug') => Promise<boolean>
+  triggerEditorUndo?: () => boolean
+  setLocaleForAutotest?: (locale: 'en' | 'zh-CN') => void
+  getLocaleForAutotest?: () => 'en' | 'zh-CN'
 }
 
 export interface TerminalFocusDebugApi {

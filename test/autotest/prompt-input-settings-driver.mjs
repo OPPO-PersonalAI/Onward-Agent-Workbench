@@ -552,6 +552,12 @@ async function layoutTrial(h, trial, expected) {
       await h.page.keyboard.press('Escape')
     }
     await assertUi(h, expected)
+    const directOption = await h.page.getByTestId('prompt-input-target-modifier').evaluate(select => ({
+      firstValue: select.options[0]?.value ?? null,
+      firstLabel: select.options[0]?.textContent?.trim() ?? ''
+    }))
+    assert.deepEqual(directOption, { firstValue: '', firstLabel: h.acceptance.copy[language].selectorDirect },
+      `Direct-digits option is first and localized in ${language}`)
   }
   assert(labels.en.trim() && labels['zh-CN'].trim() && labels.en !== labels['zh-CN'], 'Save copy localizes in both supported languages')
   return { trial, widths: WIDTHS, languages: LANGUAGES, actions: expected.actions.length }
@@ -938,6 +944,22 @@ async function run(h) {
     assert.deepEqual(baseline.theme.overrides, h.legacy.theme.overrides)
     assert.equal(baseline.theme.imported[0].name, h.legacy.theme.imported[0].name)
     await assertUi(h, h.acceptance.defaults)
+    const selectorState = await h.page.getByTestId(UI.root).evaluate(root => {
+      const select = root.querySelector('[data-testid="prompt-input-target-modifier"]')
+      const hint = root.querySelector('[data-testid="prompt-input-target-hint"]')
+      return {
+        value: select?.value ?? null,
+        firstOptionValue: select?.options?.[0]?.value ?? null,
+        firstOptionLabel: select?.options?.[0]?.textContent?.trim() ?? '',
+        hintText: hint?.textContent?.trim() ?? ''
+      }
+    })
+    assert.deepEqual(selectorState, {
+      value: '',
+      firstOptionValue: '',
+      firstOptionLabel: h.acceptance.copy[h.language].selectorDirect,
+      hintText: h.acceptance.copy[h.language].selectorDirectHint
+    }, 'Target selector defaults to Digits directly as the first option with the direct-digit hint')
     return { sourceVersion: h.legacy.version, version: baseline.version, lineEndings: 'CRLF' }
   })
   await h.case('PIS-10-compact-disclosure-drag-color-cancel', async () => {

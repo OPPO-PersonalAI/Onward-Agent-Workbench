@@ -1,0 +1,4 @@
+{"seq":1,"event":"session.start","user":{"id":"u-01","role":"maintainer"},"metrics":{"latencyMs":12.5,"ok":true}}
+{"seq":2,"event":"editor.open","file":"minified.json","tags":["json","preview","worker"],"ok":true}
+{"seq":3,"event":"editor.format","mode":"formatted-view","lines":42,"dirty":false}
+{"seq":4,"event":"session.end","summary":{"errors":0,"warnings":0,"status":"clean"}}

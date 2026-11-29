@@ -25,7 +25,7 @@ export interface PromptInputAction {
 export type PromptTargetModifier = 'Alt' | 'Control' | 'Shift'
 export interface PromptInputSettings {
   leader: string | null
-  /** Missing/null preserves direct-digit targeting in existing profiles. */
+  /** Default null uses direct digits (1-8); optional modifier requires holding it with 1-8. */
   targetModifier?: PromptTargetModifier | null
   timeoutMs: number
   actions: PromptInputAction[]
@@ -91,7 +91,7 @@ export function createDefaultPromptInputSettings(): PromptInputSettings {
     ({ id, preset: id, name: '', visible: true, includePrompt, terminalKey, shortcut, target })
   return {
     leader: null,
-    targetModifier: 'Alt',
+    targetModifier: null,
     timeoutMs: 1500,
     actions: [
       action('sendAndExecute', true, 'Enter', 'Enter'),

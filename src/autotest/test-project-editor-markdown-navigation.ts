@@ -13,6 +13,9 @@ const OUTLINE_SCROLL_MIN_SYMBOLS = 40
 const IMAGE_FIXTURE_PATH = 'test/autotest/fixtures/markdown-image-preview.md'
 const CODE_WRAP_FIXTURE_PATH = 'test/autotest/fixtures/markdown-code-wrap.md'
 const CODE_OUTLINE_FIXTURE_PATH = 'test/autotest/fixtures/outline-fixture.py'
+const OUTLINE_LONG_MD_FIXTURE_PATH = 'test/autotest/fixtures/outline-long-symbols.md'
+const OUTLINE_LONG_JSON_FIXTURE_PATH = 'test/autotest/fixtures/outline-long-symbols.json'
+const OUTLINE_VIRTUALIZED_LONG_MD_FIXTURE_PATH = 'test/autotest/fixtures/outline-virtualized-long-symbols.md'
 const SVG_DATA_URL_PREFIX = 'data:image/svg+xml;base64,'
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,'
 const SVG_IMAGE_MARKER = 'markdown-preview-dot.svg'
@@ -793,6 +796,266 @@ export async function testProjectEditorMarkdownNavigation(ctx: AutotestContext):
       restoredScrollTop: Math.round(getApi()?.getOutlineScrollTop?.() ?? 0)
     })
   }
+
+  // ---- PMN-46..49: Outline long symbol wrapping, JSON detail stacking, deep indent cap, and variable-height virtualization ----
+  const measureOutlineRows = (selector: string) => {
+    const tree = document.querySelector<HTMLElement>('.outline-panel .outline-panel-tree')
+    if (!tree) return null
+    const items = Array.from(tree.querySelectorAll<HTMLElement>(selector))
+    const rects = items.map((el) => {
+      const rect = el.getBoundingClientRect()
+      const nameEl = el.querySelector<HTMLElement>('.outline-panel-item-name')
+      const detailEl = el.querySelector<HTMLElement>('.outline-panel-item-detail')
+      const iconEl = el.querySelector<HTMLElement>('.outline-panel-item-icon')
+      return {
+        el,
+        top: rect.top,
+        bottom: rect.bottom,
+        height: rect.height,
+        width: rect.width,
+        title: el.getAttribute('title') ?? '',
+        name: nameEl?.textContent?.trim() ?? '',
+        nameRect: nameEl ? nameEl.getBoundingClientRect() : null,
+        nameStyle: nameEl ? getComputedStyle(nameEl) : null,
+        detailRect: detailEl ? detailEl.getBoundingClientRect() : null,
+        detailStyle: detailEl ? getComputedStyle(detailEl) : null,
+        iconRect: iconEl ? iconEl.getBoundingClientRect() : null
+      }
+    }).sort((a, b) => a.top - b.top)
+    let maxOverlapPx = 0
+    for (let i = 0; i + 1 < rects.length; i += 1) {
+      const overlap = rects[i].bottom - rects[i + 1].top
+      if (overlap > maxOverlapPx) maxOverlapPx = overlap
+    }
+    return {
+      tree,
+      clientWidth: tree.clientWidth,
+      scrollWidth: tree.scrollWidth,
+      virtualized: tree.classList.contains('virtualized'),
+      rects,
+      maxOverlapPx
+    }
+  }
+
+  // PMN-46: Long Markdown headings (multi-word + unbroken identifier/URL + CJK) wrap cleanly with hanging indent.
+  api?.setOutlineVisible?.(true)
+  await getApi()?.openFileByPath?.(OUTLINE_LONG_MD_FIXTURE_PATH)
+  const longMdOutlineReady = await waitFor(
+    'pmn-outline-long-md-ready',
+    () => {
+      const current = getApi()
+      if (current?.getActiveFilePath?.() !== OUTLINE_LONG_MD_FIXTURE_PATH) return false
+      if (current?.isOutlineVisible?.() !== true) return false
+      const items = document.querySelectorAll('.outline-panel .outline-panel-item')
+      return items.length >= 7
+    },
+    12000,
+    100
+  )
+  await sleep(120)
+  const longMdMeasure = longMdOutlineReady ? measureOutlineRows('.outline-panel-item') : null
+  const shortHeadingRow = longMdMeasure?.rects.find((r) => r.name === 'Short Baseline Heading') ?? null
+  const longMultiWordRow = longMdMeasure?.rects.find((r) => r.name.startsWith('This Is An Extremely Long Markdown')) ?? null
+  const longUnbrokenRow = longMdMeasure?.rects.find((r) => r.name.startsWith('supercalifragilisticexpialidocious_')) ?? null
+  const longMdWrapOk = Boolean(
+    longMdOutlineReady &&
+    longMdMeasure &&
+    shortHeadingRow &&
+    longMultiWordRow &&
+    longUnbrokenRow &&
+    longMdMeasure.scrollWidth <= longMdMeasure.clientWidth + 1 &&
+    longMdMeasure.maxOverlapPx <= 0.5 &&
+    longMultiWordRow.height > shortHeadingRow.height + 8 &&
+    longUnbrokenRow.height > shortHeadingRow.height + 8 &&
+    longUnbrokenRow.nameStyle?.whiteSpace !== 'nowrap' &&
+    longUnbrokenRow.nameStyle?.overflowWrap === 'anywhere' &&
+    longMultiWordRow.nameRect &&
+    longMultiWordRow.iconRect &&
+    longMultiWordRow.nameRect.left >= longMultiWordRow.iconRect.right - 1 &&
+    longUnbrokenRow.title.includes(longUnbrokenRow.name)
+  )
+  record('PMN-46-outline-long-markdown-wraps-cleanly', longMdWrapOk, {
+    ready: longMdOutlineReady,
+    clientWidth: longMdMeasure?.clientWidth ?? null,
+    scrollWidth: longMdMeasure?.scrollWidth ?? null,
+    maxOverlapPx: longMdMeasure ? Number(longMdMeasure.maxOverlapPx.toFixed(2)) : null,
+    shortHeight: shortHeadingRow ? Math.round(shortHeadingRow.height) : null,
+    longMultiWordHeight: longMultiWordRow ? Math.round(longMultiWordRow.height) : null,
+    longUnbrokenHeight: longUnbrokenRow ? Math.round(longUnbrokenRow.height) : null,
+    overflowWrap: longUnbrokenRow?.nameStyle?.overflowWrap ?? null
+  })
+  if (cancelled()) return results
+
+  // PMN-47: JSON outline with long name + long scalar detail + 10-level deep nesting.
+  await getApi()?.openFileByPath?.(OUTLINE_LONG_JSON_FIXTURE_PATH)
+  const longJsonOutlineReady = await waitFor(
+    'pmn-outline-long-json-ready',
+    () => {
+      const current = getApi()
+      if (current?.getActiveFilePath?.() !== OUTLINE_LONG_JSON_FIXTURE_PATH) return false
+      if (current?.isOutlineVisible?.() !== true) return false
+      const items = document.querySelectorAll('.outline-panel .outline-panel-item')
+      return items.length >= 10
+    },
+    12000,
+    100
+  )
+  await sleep(150)
+  const longJsonMeasure = longJsonOutlineReady ? measureOutlineRows('.outline-panel-item') : null
+  const longKeyRow = longJsonMeasure?.rects.find((r) => r.name.includes('extremely_long_json_property_key')) ?? null
+  const deepKeyRow = longJsonMeasure?.rects.find((r) => r.name.includes('deeply_nested_tenth_level_property_name')) ?? null
+  const detailStackedOk = !longKeyRow?.detailRect || Boolean(
+    longKeyRow.nameRect &&
+    longKeyRow.detailRect.top >= longKeyRow.nameRect.bottom - 1 &&
+    longKeyRow.detailStyle?.whiteSpace === 'nowrap' &&
+    longKeyRow.detailStyle?.textOverflow === 'ellipsis' &&
+    longKeyRow.detailStyle?.overflow === 'hidden'
+  )
+  const longJsonOk = Boolean(
+    longJsonOutlineReady &&
+    longJsonMeasure &&
+    longKeyRow &&
+    deepKeyRow &&
+    longKeyRow.nameRect &&
+    deepKeyRow.nameRect &&
+    longJsonMeasure.scrollWidth <= longJsonMeasure.clientWidth + 1 &&
+    longJsonMeasure.maxOverlapPx <= 0.5 &&
+    longKeyRow.nameRect.width >= 80 &&
+    deepKeyRow.nameRect.width >= 80 &&
+    detailStackedOk
+  )
+  record('PMN-47-outline-json-detail-and-deep-indent-no-overlap', longJsonOk, {
+    ready: longJsonOutlineReady,
+    clientWidth: longJsonMeasure?.clientWidth ?? null,
+    scrollWidth: longJsonMeasure?.scrollWidth ?? null,
+    maxOverlapPx: longJsonMeasure ? Number(longJsonMeasure.maxOverlapPx.toFixed(2)) : null,
+    longKeyWidth: longKeyRow?.nameRect ? Math.round(longKeyRow.nameRect.width) : null,
+    longKeyHeight: longKeyRow ? Math.round(longKeyRow.height) : null,
+    deepKeyWidth: deepKeyRow?.nameRect ? Math.round(deepKeyRow.nameRect.width) : null,
+    hasDetail: Boolean(longKeyRow?.detailRect),
+    detailStackedOk
+  })
+  if (cancelled()) return results
+
+  // PMN-48: Virtualized (> 300 rows) outline wraps long headings cleanly with zero vertical overlap at top and mid-scroll.
+  await getApi()?.openFileByPath?.(OUTLINE_VIRTUALIZED_LONG_MD_FIXTURE_PATH)
+  const virtOutlineReady = await waitFor(
+    'pmn-outline-virtualized-ready',
+    () => {
+      const current = getApi()
+      if (current?.getActiveFilePath?.() !== OUTLINE_VIRTUALIZED_LONG_MD_FIXTURE_PATH) return false
+      if (current?.isOutlineVisible?.() !== true) return false
+      const tree = document.querySelector<HTMLElement>('.outline-panel .outline-panel-tree')
+      return Boolean(
+        tree?.classList.contains('virtualized') &&
+        (current?.getOutlineSymbolCount?.() ?? 0) > 300 &&
+        tree.querySelectorAll('.outline-panel-virtual-row').length > 0
+      )
+    },
+    12000,
+    100
+  )
+  await sleep(160)
+  const virtTopMeasure = virtOutlineReady ? measureOutlineRows('.outline-panel-virtual-row') : null
+  const topMinH = virtTopMeasure && virtTopMeasure.rects.length > 0
+    ? Math.min(...virtTopMeasure.rects.map((r) => r.height))
+    : 0
+  const topMaxH = virtTopMeasure && virtTopMeasure.rects.length > 0
+    ? Math.max(...virtTopMeasure.rects.map((r) => r.height))
+    : 0
+
+  if (virtOutlineReady) {
+    getApi()?.scrollOutlineToFraction?.(0.5)
+    await sleep(200)
+  }
+  const virtMidMeasure = virtOutlineReady ? measureOutlineRows('.outline-panel-virtual-row') : null
+  const midMinH = virtMidMeasure && virtMidMeasure.rects.length > 0
+    ? Math.min(...virtMidMeasure.rects.map((r) => r.height))
+    : 0
+  const midMaxH = virtMidMeasure && virtMidMeasure.rects.length > 0
+    ? Math.max(...virtMidMeasure.rects.map((r) => r.height))
+    : 0
+
+  const virtWrapOk = Boolean(
+    virtOutlineReady &&
+    virtTopMeasure &&
+    virtMidMeasure &&
+    virtTopMeasure.virtualized &&
+    virtTopMeasure.rects.length > 0 &&
+    virtTopMeasure.rects.length <= 120 &&
+    virtMidMeasure.rects.length > 0 &&
+    virtMidMeasure.rects.length <= 120 &&
+    virtTopMeasure.scrollWidth <= virtTopMeasure.clientWidth + 1 &&
+    virtMidMeasure.scrollWidth <= virtMidMeasure.clientWidth + 1 &&
+    virtTopMeasure.maxOverlapPx <= 0.5 &&
+    virtMidMeasure.maxOverlapPx <= 0.5 &&
+    topMaxH > topMinH + 8 &&
+    midMaxH > midMinH + 8
+  )
+  record('PMN-48-outline-virtualized-long-symbols-wrap-without-overlap', virtWrapOk, {
+    ready: virtOutlineReady,
+    symbolCount: getApi()?.getOutlineSymbolCount?.() ?? 0,
+    topMounted: virtTopMeasure?.rects.length ?? 0,
+    midMounted: virtMidMeasure?.rects.length ?? 0,
+    topOverlapPx: virtTopMeasure ? Number(virtTopMeasure.maxOverlapPx.toFixed(2)) : null,
+    midOverlapPx: virtMidMeasure ? Number(virtMidMeasure.maxOverlapPx.toFixed(2)) : null,
+    topHeightRange: [Math.round(topMinH), Math.round(topMaxH)],
+    midHeightRange: [Math.round(midMinH), Math.round(midMaxH)]
+  })
+  if (cancelled()) return results
+
+  // PMN-49: Increasing --project-editor-font-size on a virtualized outline invalidates cached row heights without overlap.
+  const modalEl = document.querySelector<HTMLElement>('.project-editor-modal')
+  const prevFontVar = modalEl ? modalEl.style.getPropertyValue('--project-editor-font-size') : ''
+  let fontResizeOk = false
+  let fontResizeDetail: Record<string, unknown> = {}
+  try {
+    if (virtOutlineReady && modalEl) {
+      modalEl.style.setProperty('--project-editor-font-size', '18px')
+      const fontApplied = await waitFor(
+        'pmn-outline-font-18px-relayout',
+        () => {
+          const item = document.querySelector<HTMLElement>('.outline-panel .outline-panel-item')
+          if (!item || getComputedStyle(item).fontSize !== '18px') return false
+          const m = measureOutlineRows('.outline-panel-virtual-row')
+          return Boolean(m && m.rects.length > 0 && m.maxOverlapPx <= 0.5)
+        },
+        4000,
+        80
+      )
+      const resizedMeasure = measureOutlineRows('.outline-panel-virtual-row')
+      const resizedItem = document.querySelector<HTMLElement>('.outline-panel .outline-panel-item')
+      fontResizeOk = Boolean(
+        fontApplied &&
+        resizedMeasure &&
+        resizedMeasure.rects.length > 0 &&
+        resizedMeasure.rects.length <= 120 &&
+        resizedMeasure.maxOverlapPx <= 0.5 &&
+        resizedMeasure.scrollWidth <= resizedMeasure.clientWidth + 1
+      )
+      fontResizeDetail = {
+        fontApplied,
+        computedFontSize: resizedItem ? getComputedStyle(resizedItem).fontSize : null,
+        mounted: resizedMeasure?.rects.length ?? 0,
+        maxOverlapPx: resizedMeasure ? Number(resizedMeasure.maxOverlapPx.toFixed(2)) : null,
+        clientWidth: resizedMeasure?.clientWidth ?? null,
+        scrollWidth: resizedMeasure?.scrollWidth ?? null
+      }
+    }
+  } finally {
+    if (modalEl) {
+      if (prevFontVar) {
+        modalEl.style.setProperty('--project-editor-font-size', prevFontVar)
+      } else {
+        modalEl.style.removeProperty('--project-editor-font-size')
+      }
+    }
+  }
+  record('PMN-49-outline-virtualized-font-size-change-recomputes-without-overlap', fontResizeOk, fontResizeDetail)
+  if (cancelled()) return results
+
+  await getApi()?.openFileByPath?.(SAMPLE_MARKDOWN_PATH)
+  await waitForMarkdownFile('pmn-restore-sample-before-final-check', SAMPLE_MARKDOWN_PATH, 'Deep Learning Math Foundations')
 
   api?.setPreviewSearchOpen?.(false)
   api?.setOutlineTarget?.('editor')

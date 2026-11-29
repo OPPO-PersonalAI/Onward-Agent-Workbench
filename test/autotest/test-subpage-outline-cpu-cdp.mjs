@@ -277,6 +277,60 @@ async function main() {
     const outlineDomRows = await cdp.evaluate(`document.querySelectorAll('.outline-panel-item').length`)
     record('SOC-04-outline-dom-windowed', outlineDomRows > 0 && outlineDomRows <= OUTLINE_DOM_ROW_LIMIT, { outlineDomRows, limit: OUTLINE_DOM_ROW_LIMIT })
 
+    // SOC-04b: variable-height virtualized rows allow wrapping with zero horizontal
+    // overflow and zero vertical overlap across top and scrolled windows.
+    const virtualWrapCheck = await cdp.evaluate(`(async () => {
+      const measure = () => {
+        const tree = document.querySelector('.outline-panel .outline-panel-tree')
+        if (!tree) return null
+        const rows = Array.from(tree.querySelectorAll('.outline-panel-virtual-row'))
+          .map((el) => {
+            const rect = el.getBoundingClientRect()
+            return { top: rect.top, bottom: rect.bottom, height: rect.height }
+          })
+          .sort((a, b) => a.top - b.top)
+        let maxOverlapPx = 0
+        for (let i = 0; i + 1 < rows.length; i += 1) {
+          const overlap = rows[i].bottom - rows[i + 1].top
+          if (overlap > maxOverlapPx) maxOverlapPx = overlap
+        }
+        const sampleName = tree.querySelector('.outline-panel-item-name')
+        const style = sampleName ? getComputedStyle(sampleName) : null
+        return {
+          virtualized: tree.classList.contains('virtualized'),
+          rowCount: rows.length,
+          clientWidth: tree.clientWidth,
+          scrollWidth: tree.scrollWidth,
+          maxOverlapPx: Number(maxOverlapPx.toFixed(2)),
+          whiteSpace: style ? style.whiteSpace : null,
+          overflowWrap: style ? style.overflowWrap : null
+        }
+      }
+      const topState = measure()
+      const tree = document.querySelector('.outline-panel .outline-panel-tree')
+      if (tree && tree.scrollHeight > tree.clientHeight) {
+        tree.scrollTop = Math.min(1200, Math.max(0, tree.scrollHeight - tree.clientHeight))
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      }
+      const scrolledState = measure()
+      if (tree) tree.scrollTop = 0
+      return { topState, scrolledState }
+    })()`)
+    const soc04bOk = Boolean(
+      virtualWrapCheck?.topState?.virtualized &&
+      virtualWrapCheck.topState.rowCount > 0 &&
+      virtualWrapCheck.topState.rowCount <= OUTLINE_DOM_ROW_LIMIT &&
+      virtualWrapCheck.topState.scrollWidth <= virtualWrapCheck.topState.clientWidth + 1 &&
+      virtualWrapCheck.topState.maxOverlapPx <= 0.5 &&
+      virtualWrapCheck.topState.whiteSpace !== 'nowrap' &&
+      virtualWrapCheck.topState.overflowWrap === 'anywhere' &&
+      virtualWrapCheck?.scrolledState?.rowCount > 0 &&
+      virtualWrapCheck.scrolledState.rowCount <= OUTLINE_DOM_ROW_LIMIT &&
+      virtualWrapCheck.scrolledState.scrollWidth <= virtualWrapCheck.scrolledState.clientWidth + 1 &&
+      virtualWrapCheck.scrolledState.maxOverlapPx <= 0.5
+    )
+    record('SOC-04b-virtualized-outline-wrap-and-no-overlap', soc04bOk, virtualWrapCheck || {})
+
     // Leave the editor so every gated cycle starts from the terminal.
     await closeSubpage(cdp, `!window.__onwardProjectEditorDebug?.isOpen?.()`, 'editor initial')
     await sleep(2000)

@@ -260,10 +260,10 @@ export function renameFile(rawCwd: string, fromPath: string, toPath: string): vo
 export function applyFsEvent(
   rawCwd: string,
   diff: { added?: string[]; removed?: string[] }
-): void {
+): boolean {
   const cwd = normalizeProjectCwd(rawCwd)
   const entry = entries.get(cwd)
-  if (!entry || entry.status !== 'ready') return
+  if (!entry || entry.status !== 'ready') return false
   let changed = false
   if (diff.removed && diff.removed.length > 0) {
     for (const relPath of diff.removed) {
@@ -289,6 +289,7 @@ export function applyFsEvent(
     touch(entry)
     notify(entry)
   }
+  return changed
 }
 
 export function dispose(rawCwd: string): void {

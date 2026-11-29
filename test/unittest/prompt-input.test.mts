@@ -19,8 +19,8 @@ const context: PromptShortcutContext = {
 }
 const armed = (targetId?: string): PromptLeaderState => ({ tabId: 'tab-a', deadline: 2500, ...(targetId ? { targetId } : {}) })
 
-test('PI-U22: selector migration preserves direct digits and validates conflicts without dropping bindings', () => {
-  assert.equal(createDefaultPromptInputSettings().targetModifier, 'Alt')
+test('PI-U22: selector default uses direct digits, preserves legacy direct profiles, and validates conflicts without dropping bindings', () => {
+  assert.equal(createDefaultPromptInputSettings().targetModifier, null)
   const legacy = configured()
   delete legacy.targetModifier
   assert.equal(normalizePromptInputSettings(legacy).targetModifier, null)

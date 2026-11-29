@@ -26,6 +26,16 @@ import { shouldRetainProjectEditorViewOnClose } from './utils/projectEditorClose
 import { isPreviewWorkPending, shouldRevealSettledPreview } from './utils/previewRestoreSettle'
 import { isMarkdownSessionCacheContentHit } from './utils/markdownSessionCachePeek'
 import { shouldEnableMarkdownForOpen, shouldSelfHealMarkdownPreviewOpen, shouldPreserveRetainedPreviewDuringReopen, shouldTakeZeroFlashReopenPath, shouldRecoverPreviewOnReopenSameFile } from './utils/markdownPreviewSelfHeal'
+import {
+  canCaptureMarkdownSessionCache,
+  decideExternalContentSync,
+  evaluateStaleMarkdownPreviewReconcile,
+  matchesWatchedProjectFile,
+  reconcileExternalConflictBannerState,
+  shouldSkipMarkdownRenderSchedule,
+  shouldSyncPreviewScrollFromEditor,
+  type ExternalFileConflictBannerState
+} from './utils/markdownPreviewSync'
 import { runAllTests } from '../../autotest/autotest-runner'
 import type { AutotestContext, CpuSummary, ProjectEditorDebugApi, TestResult } from '../../autotest/types'
 import 'katex/dist/katex.min.css'
@@ -91,6 +101,23 @@ import {
   withHtmlPreviewReloadKey,
   type HtmlPreviewScrollState
 } from '../../utils/html-file'
+import {
+  buildFormattedJsonEditorPath,
+  canApplyFormattedJsonToFile,
+  classifyJsonFormatSize,
+  decideJsonFormatToggleAction,
+  detectMinifiedJson,
+  isJsonFormatShortcut,
+  isMonacoJsonLanguagePath,
+  JSON_FORMAT_DEFAULT_TAB_SIZE,
+  JSON_FORMAT_WORKER_MAX_BYTES,
+  JSON_FORMAT_WORKER_TIMEOUT_MS,
+  measureUtf8ByteLength,
+  resolveJsonFileKind,
+  type JsonFileKind,
+  type JsonFormatErrorCode
+} from '../../utils/json-format'
+import type { JsonFormatWorkerRequest, JsonFormatWorkerResponse } from '../../workers/jsonFormatWorker'
 import '../../styles/path-copy-toast.css'
 import { renderMermaidDiagrams } from '../../utils/mermaidRenderer'
 import { PREVIEW_THEME_APPLIED_EVENT } from '../../utils/preview-theme-dom'
@@ -1084,6 +1111,7 @@ function resolveMonacoLanguage(filePath: string | null): string {
   const baseName = getBaseName(normalized)
   if (baseName === 'dockerfile') return 'dockerfile'
   if (baseName === 'makefile') return 'makefile'
+  if (isMonacoJsonLanguagePath(filePath)) return 'json'
 
   const parts = baseName.split('.')
   const ext = parts.length > 1 ? parts[parts.length - 1] : ''
@@ -1146,8 +1174,12 @@ export function ProjectEditor({
 }: ProjectEditorProps) {
   const isPanel = displayMode === 'panel'
   const useSharedPanelHeader = isPanel && panelShellMode === 'internal'
-  const { getTerminalStyle, settings, resolvedTheme } = useSettings()
+  const { getTerminalStyle, settings, resolvedTheme, updateLanguage } = useSettings()
   const { locale, t } = useI18n()
+  const localeRef = useRef(locale)
+  localeRef.current = locale
+  const tRef = useRef(t)
+  tRef.current = t
   const {
     getProjectEditorState,
     setProjectEditorState,
@@ -1202,6 +1234,7 @@ export function ProjectEditor({
   const pinDropdownRef = useRef<HTMLDivElement>(null)
   const recentDropdownRef = useRef<HTMLDivElement>(null)
   const [fileContent, setFileContent] = useState('')
+  const [markdownContentRev, setMarkdownContentRev] = useState(0)
   const [outlineContentSnapshot, setOutlineContentSnapshot] = useState<{
     filePath: string | null
     content: string
@@ -1460,6 +1493,81 @@ export function ProjectEditor({
   const [largeFileState, setLargeFileState] = useState<LargeFileState | null>(null)
   const [binaryRadix, setBinaryRadix] = useState<BinaryRadix>(BINARY_DEFAULT_RADIX)
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const [isJsonFormattedView, setIsJsonFormattedView] = useState(false)
+  const isJsonFormattedViewRef = useRef(false)
+  const [jsonFormattedContent, setJsonFormattedContent] = useState('')
+  const jsonFormattedContentRef = useRef('')
+  const jsonFormattedSourceRef = useRef<string | null>(null)
+  const [isJsonFormatting, setIsJsonFormatting] = useState(false)
+  const isJsonFormattingRef = useRef(false)
+  const [jsonFormatError, setJsonFormatError] = useState<{
+    code: JsonFormatErrorCode
+    detail?: string
+    line?: number
+    column?: number
+    inputBytes?: number
+    maxBytes?: number
+  } | null>(null)
+  const jsonFormatErrorRef = useRef<{
+    code: JsonFormatErrorCode
+    detail?: string
+    line?: number
+    column?: number
+    inputBytes?: number
+    maxBytes?: number
+  } | null>(null)
+  const [isJsonMinifiedBannerVisible, setIsJsonMinifiedBannerVisible] = useState(false)
+  const isJsonMinifiedBannerVisibleRef = useRef(false)
+  const [isJsonMinifiedBannerDismissed, setIsJsonMinifiedBannerDismissed] = useState(false)
+  const isJsonMinifiedBannerDismissedRef = useRef(false)
+  const formattedEditorRef = useRef<import('monaco-editor').editor.IStandaloneCodeEditor | null>(null)
+  const [formattedEditorMountTick, setFormattedEditorMountTick] = useState(0)
+  const jsonFormatWorkerRef = useRef<Worker | null>(null)
+  const jsonFormatRequestIdRef = useRef(0)
+  const jsonFormatTimeoutRef = useRef<number | null>(null)
+  const jsonFormatPendingResolveRef = useRef<((res: JsonFormatWorkerResponse | null) => void) | null>(null)
+  const jsonFormatStaleDroppedCountRef = useRef(0)
+  const jsonFormatEmittedTraceEventsRef = useRef<string[]>([])
+  const jsonFileKindRef = useRef<JsonFileKind | null>(null)
+  const isJsonFormatSupportedRef = useRef(false)
+  const formattedEditorPathRef = useRef<string | undefined>(undefined)
+
+  const recordJsonFormatTrace = useCallback((eventName: string, data: Record<string, unknown>) => {
+    perfTraceDiagnostic(eventName, data)
+    const history = jsonFormatEmittedTraceEventsRef.current
+    history.push(eventName)
+    if (history.length > 64) {
+      history.shift()
+    }
+  }, [])
+
+  const cancelPendingJsonFormat = useCallback(() => {
+    jsonFormatRequestIdRef.current += 1
+    if (jsonFormatTimeoutRef.current !== null) {
+      window.clearTimeout(jsonFormatTimeoutRef.current)
+      jsonFormatTimeoutRef.current = null
+    }
+    const pending = jsonFormatPendingResolveRef.current
+    jsonFormatPendingResolveRef.current = null
+    pending?.(null)
+    isJsonFormattingRef.current = false
+    setIsJsonFormatting(false)
+  }, [])
+
+  const resetJsonFormatState = useCallback(() => {
+    cancelPendingJsonFormat()
+    isJsonFormattedViewRef.current = false
+    setIsJsonFormattedView(false)
+    jsonFormattedContentRef.current = ''
+    setJsonFormattedContent('')
+    jsonFormattedSourceRef.current = null
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+    isJsonMinifiedBannerVisibleRef.current = false
+    setIsJsonMinifiedBannerVisible(false)
+    isJsonMinifiedBannerDismissedRef.current = false
+    setIsJsonMinifiedBannerDismissed(false)
+  }, [cancelPendingJsonFormat])
   const [searchOpen, setSearchOpen] = useState(false)
   const searchOpenRef = useRef(false)
   const [sidebarMode, setSidebarMode] = useState<'files' | 'search'>('files')
@@ -1494,6 +1602,41 @@ export function ProjectEditor({
   const markdownRenderPendingRef = useRef(false)
   const [markdownRenderedHtml, setMarkdownRenderedHtml] = useState('')
   const markdownRenderedHtmlRef = useRef('')
+  // Exact source markdown string that produced `markdownRenderedHtmlRef.current`
+  // (null when blank/unrendered). Provenance guard for cache capture, render
+  // deduplication, and stale-preview reconciliation.
+  const markdownRenderedContentRef = useRef<string | null>(null)
+  // Tracks the exact source content + force-nonce flag for the in-flight worker
+  // request id so `worker.onmessage` records accurate provenance even if
+  // `fileContentRef` advances while the worker is busy.
+  const markdownWorkerInFlightRequestRef = useRef<{
+    id: number
+    content: string
+    bumpNonceOnApply: boolean
+  } | null>(null)
+  // Set when a queued manual-refresh render must bump `markdownPreviewRenderNonce`
+  // on completion even if the sanitized HTML is byte-identical.
+  const markdownQueuedForceNonceRef = useRef(false)
+  // Guards Monaco's synchronous `onChange` callback while external disk content
+  // is pushed via `model.pushEditOperations` so it never flips `isDirty` or
+  // double-schedules a render.
+  const applyingExternalContentRef = useRef(false)
+  const [externalFileConflict, setExternalFileConflict] = useState<ExternalFileConflictBannerState | null>(null)
+  const externalFileConflictRef = useRef<ExternalFileConflictBannerState | null>(null)
+  const setExternalFileConflictState = useCallback((next: ExternalFileConflictBannerState | null) => {
+    externalFileConflictRef.current = next
+    setExternalFileConflict(next)
+  }, [])
+  const markdownRefreshInFlightRef = useRef(false)
+  const externalConflictReloadInFlightRef = useRef(false)
+  const applyExternalFileContentRef = useRef<
+    (
+      content: string,
+      currentRoot: string,
+      currentPath: string,
+      source: 'watcher' | 'manual-refresh' | 'window-focus' | 'retained-reopen'
+    ) => { replaced: boolean; wasDirty: boolean; deferredToBanner: boolean }
+  >(() => ({ replaced: false, wasDirty: false, deferredToBanner: false }))
   // Monotonic nonce bumped whenever a markdown render result is (re)applied,
   // including a content-identical session-cache reapply. The mermaid-render and
   // restore-layout effects key off this in addition to `markdownRenderedHtml` so
@@ -1509,8 +1652,15 @@ export function ProjectEditor({
   const [markdownImagePaths, setMarkdownImagePaths] = useState<string[]>([])
   const markdownRenderDurationRef = useRef(0)
   const markdownApplyRequestIdRef = useRef(0)
-  const markdownPendingPayloadRef = useRef<{ html: string; imagePaths: string[] } | null>(null)
+  const markdownPendingPayloadRef = useRef<{
+    html: string
+    imagePaths: string[]
+    sourceContent: string
+    bumpNonceOnApply?: boolean
+  } | null>(null)
   const markdownIdleHandleRef = useRef<number | null>(null)
+  const markdownIdleKindRef = useRef<'idle' | 'timeout' | null>(null)
+  const markdownIdleFallbackTimerRef = useRef<number | null>(null)
   const markdownWorkerInFlightRef = useRef(false)
   const markdownWorkerQueuedRef = useRef(false)
   const markdownRenderStartRef = useRef(0)
@@ -2335,6 +2485,16 @@ export function ProjectEditor({
   const isHtmlFile = useMemo(() => isHtml || isHtmlPath(activeFilePath), [activeFilePath, isHtml])
   const isSourcePreviewFile = isMarkdownFile || isHtmlFile
   const editorLanguage = useMemo(() => resolveMonacoLanguage(activeFilePath), [activeFilePath])
+  const jsonFileKind = useMemo<JsonFileKind | null>(
+    () => (!isBinary && !isImage && !isSqlite && !largeFileState ? resolveJsonFileKind(activeFilePath) : null),
+    [activeFilePath, isBinary, isImage, isSqlite, largeFileState]
+  )
+  jsonFileKindRef.current = jsonFileKind
+  const isJsonFormatSupported = jsonFileKind !== null
+  isJsonFormatSupportedRef.current = isJsonFormatSupported
+  const canApplyJsonFormat = canApplyFormattedJsonToFile(jsonFileKind)
+  const isJsonFormattedViewActive = isJsonFormatSupported && isJsonFormattedView
+  const jsonFormatShortcutLabel = window.electronAPI.platform === 'darwin' ? '⇧⌥F' : 'Shift+Alt+F'
   const isMarkdownPreviewVisible = isMarkdownFile && isMarkdownPreviewOpen && !isBinary && !isImage && !isSqlite
   const isHtmlPreviewVisible = isHtmlFile && isMarkdownPreviewOpen && !isBinary && !isImage && !isSqlite
 
@@ -2495,12 +2655,19 @@ export function ProjectEditor({
     outlineShowInSplitRef.current = outlineShowInSplit
   }, [outlineShowInSplit])
 
+  // formattedEditorMountTick triggers a re-render once the read-only formatted
+  // Monaco instance mounts so Outline receives the active formatted editor.
+  const activeOutlineEditor = isJsonFormattedViewActive
+    ? (formattedEditorMountTick >= 0 ? formattedEditorRef.current : null)
+    : editorRef.current
   const { symbols: outlineSymbols, activeItem: outlineActiveItem, isLoading: outlineLoading, truncation: outlineTruncation } =
     useOutlineSymbols({
-      editor: editorRef.current,
+      editor: activeOutlineEditor,
       filePath: activeFilePath,
       contentPath: outlineContentSnapshot.filePath,
-      content: outlineContentSnapshot.filePath === activeFilePath ? outlineContentSnapshot.content : '',
+      content: isJsonFormattedViewActive
+        ? jsonFormattedContent
+        : (outlineContentSnapshot.filePath === activeFilePath ? outlineContentSnapshot.content : ''),
       isVisible: outlineShowInSplit,
     })
   const outlineSymbolsRef = useRef(outlineSymbols)
@@ -3038,14 +3205,26 @@ export function ProjectEditor({
   }, [isOpen, persistProjectEditorState, resolveEditorScope])
 
   const cancelMarkdownIdle = useCallback(() => {
-    if (markdownIdleHandleRef.current === null) return
-    const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
-    if (cancelIdle) {
-      cancelIdle(markdownIdleHandleRef.current)
-    } else {
-      window.clearTimeout(markdownIdleHandleRef.current)
+    if (markdownIdleFallbackTimerRef.current !== null) {
+      window.clearTimeout(markdownIdleFallbackTimerRef.current)
+      markdownIdleFallbackTimerRef.current = null
     }
+    if (markdownIdleHandleRef.current === null) {
+      markdownIdleKindRef.current = null
+      return
+    }
+    const handle = markdownIdleHandleRef.current
+    const kind = markdownIdleKindRef.current
     markdownIdleHandleRef.current = null
+    markdownIdleKindRef.current = null
+    if (kind === 'idle') {
+      const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+      if (cancelIdle) {
+        cancelIdle(handle)
+        return
+      }
+    }
+    window.clearTimeout(handle)
   }, [])
 
   const applyMarkdownSessionCacheHit = useCallback((
@@ -3067,7 +3246,9 @@ export function ProjectEditor({
     markdownApplyRequestIdRef.current += 1
     markdownPendingPayloadRef.current = null
     markdownWorkerInFlightRef.current = false
+    markdownWorkerInFlightRequestRef.current = null
     markdownWorkerQueuedRef.current = false
+    markdownQueuedForceNonceRef.current = false
     markdownSessionCacheRenderRef.current = {
       key: entry.key,
       filePath,
@@ -3083,6 +3264,7 @@ export function ProjectEditor({
     setMarkdownImageMap(entry.imageMap)
     setMarkdownImagePaths(entry.imagePaths)
     markdownRenderedHtmlRef.current = entry.renderedHtml
+    markdownRenderedContentRef.current = content
     setMarkdownRenderedHtml(entry.renderedHtml)
     // Force the mermaid-render + restore-layout effects to re-run even when the
     // HTML string is byte-identical to the prior value (retained-close ->
@@ -3356,7 +3538,9 @@ export function ProjectEditor({
     markdownWorkerLatestIdRef.current = 0
     markdownWorkerRequestIdRef.current = 0
     markdownWorkerInFlightRef.current = false
+    markdownWorkerInFlightRequestRef.current = null
     markdownWorkerQueuedRef.current = false
+    markdownQueuedForceNonceRef.current = false
     resetPreviewRestoreState()
     updatePreviewActiveSlug(null)
     markdownApplyRequestIdRef.current += 1
@@ -3409,6 +3593,7 @@ export function ProjectEditor({
     setDragOverPinnedPath(null)
     if (!preserveContent) {
       setFileContent('')
+      resetJsonFormatState()
     }
     setIsBinary(false)
     setIsImage(false)
@@ -3432,7 +3617,9 @@ export function ProjectEditor({
     updateHtmlPreviewScrollState(null)
     closeHtmlPreviewSearch()
     updateHtmlReaderState(null)
+    dirtyRef.current = false
     setIsDirty(false)
+    setExternalFileConflictState(null)
     setIsLoadingFile(false)
     setIsMarkdownRenderEnabled(false)
     if (!preserveContent) {
@@ -3448,6 +3635,8 @@ export function ProjectEditor({
       setMarkdownImageMap({})
       markdownImageMapRef.current = {}
       setMarkdownImagePaths([])
+      markdownRenderedHtmlRef.current = ''
+      markdownRenderedContentRef.current = null
       setMarkdownRenderedHtml('')
       setMarkdownRenderSource('')
     }
@@ -3464,6 +3653,7 @@ export function ProjectEditor({
     closeHtmlPreviewSearch,
     resetPreviewRestoreState,
     setActiveFilePathValue,
+    setExternalFileConflictState,
     updateHtmlPreviewScrollState,
     updateHtmlReaderState,
     updatePreviewActiveSlug
@@ -3515,6 +3705,21 @@ export function ProjectEditor({
     return snapshot
   }, [])
 
+  const syncMonacoModelForPath = useCallback((root: string | null, relPath: string, nextContent: string) => {
+    const monaco = monacoRef.current
+    const editor = editorRef.current
+    if (!monaco || !editor) return
+    const targetPath = root ? `${root.replace(/\\/g, '/')}/${relPath}` : relPath
+    const targetModel = monaco.editor.getModel(monaco.Uri.parse(targetPath))
+    if (!targetModel || targetModel.getValue() === nextContent) return
+    applyingExternalContentRef.current = true
+    try {
+      targetModel.setValue(nextContent)
+    } finally {
+      applyingExternalContentRef.current = false
+    }
+  }, [])
+
   const applyEditorSoftCloseSnapshot = useCallback((snapshot: ProjectEditorSoftCloseSnapshot): boolean => {
     if (!snapshot.path) return false
     setActiveFilePathValue(snapshot.path)
@@ -3524,7 +3729,9 @@ export function ProjectEditor({
       isMarkdownPath(snapshot.path) ? getMarkdownSessionCacheKey(snapshot.scope.cwd, snapshot.path) : null
     )
     fileContentRef.current = snapshot.content
+    originalContentRef.current = snapshot.content
     setFileContent(snapshot.content)
+    syncMonacoModelForPath(snapshot.scope.cwd, snapshot.path, snapshot.content)
     markdownRenderSourceRef.current = snapshot.content
     setMarkdownRenderSource(snapshot.content)
     setOutlineContentSnapshot({ filePath: snapshot.path, content: snapshot.content })
@@ -3549,7 +3756,7 @@ export function ProjectEditor({
       outlineTargetRef.current = snapshot.outlineTarget
     }
     return true
-  }, [setActiveFilePathValue])
+  }, [setActiveFilePathValue, syncMonacoModelForPath])
 
   // The retained live DOM/HTML always belongs to the currently-active file;
   // its snapshot (if any) is keyed by the scope that opened that file.
@@ -3590,11 +3797,14 @@ export function ProjectEditor({
     isHtmlRef.current = false
     editorSaveCommandIdRef.current = null
     markdownWorkerInFlightRef.current = false
+    markdownWorkerInFlightRequestRef.current = null
     markdownWorkerQueuedRef.current = false
+    markdownQueuedForceNonceRef.current = false
     setSelectedPath(null)
     setActiveFilePathValue(null)
     activeFileScopeKeyRef.current = null
     setFileContent('')
+    resetJsonFormatState()
     setIsBinary(false)
     setIsImage(false)
     setIsSqlite(false)
@@ -3617,12 +3827,16 @@ export function ProjectEditor({
     updateHtmlPreviewScrollState(null)
     closeHtmlPreviewSearch()
     updateHtmlReaderState(null)
+    dirtyRef.current = false
     setIsDirty(false)
+    setExternalFileConflictState(null)
     setIsLoadingFile(false)
     setIsMarkdownRenderEnabled(false)
     setMarkdownImageMap({})
     markdownImageMapRef.current = {}
     setMarkdownImagePaths([])
+    markdownRenderedHtmlRef.current = ''
+    markdownRenderedContentRef.current = null
     setMarkdownRenderedHtml('')
     setMarkdownRenderPending(false)
     setMarkdownRenderSource('')
@@ -3631,9 +3845,14 @@ export function ProjectEditor({
     }
     void window.electronAPI.project.unwatchAllImageFiles()
     watchedImagePathsRef.current = new Set()
-  }, [cancelFileTreeRestoreFrame, cancelMarkdownIdle, closeHtmlPreviewSearch, resetPreviewRestoreState, updateHtmlPreviewScrollState, updateHtmlReaderState, updatePreviewActiveSlug])
+  }, [cancelFileTreeRestoreFrame, cancelMarkdownIdle, closeHtmlPreviewSearch, resetPreviewRestoreState, setExternalFileConflictState, updateHtmlPreviewScrollState, updateHtmlReaderState, updatePreviewActiveSlug])
 
-  const scheduleMarkdownApply = useCallback((payload: { html: string; imagePaths: string[] }) => {
+  const scheduleMarkdownApply = useCallback((payload: {
+    html: string
+    imagePaths: string[]
+    sourceContent: string
+    bumpNonceOnApply?: boolean
+  }) => {
     if (DEBUG_PROJECT_EDITOR) {
       perfCountersRef.current.workerApply += 1
     }
@@ -3658,7 +3877,12 @@ export function ProjectEditor({
         durationMs: +(sanitizeEnd - start).toFixed(1)
       })
       if (applyId !== markdownApplyRequestIdRef.current) return
+      markdownRenderedHtmlRef.current = safeHtml
+      markdownRenderedContentRef.current = pending.sourceContent
       setMarkdownRenderedHtml(safeHtml)
+      if (pending.bumpNonceOnApply) {
+        setMarkdownPreviewRenderNonce((nonce) => nonce + 1)
+      }
       setMarkdownImagePaths(Array.isArray(pending.imagePaths) ? pending.imagePaths : [])
       setMarkdownRenderPending(false)
       const duration = performance.now() - start
@@ -3698,34 +3922,72 @@ export function ProjectEditor({
     const requestIdle = (window as Window & {
       requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number
     }).requestIdleCallback
-    if (requestIdle) {
+    // Chromium pauses `requestIdleCallback` indefinitely when the window is
+    // occluded (`document.visibilityState === 'hidden'`), which would stall
+    // `markdownRenderPending` and block stale-preview reconciliation. Bypass
+    // `requestIdleCallback` while hidden and pair visible idle callbacks with a
+    // hard timeout fallback so mid-flight occlusion can never strand apply.
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    if (requestIdle && !isHidden) {
+      markdownIdleKindRef.current = 'idle'
       markdownIdleHandleRef.current = requestIdle(() => {
+        if (markdownIdleFallbackTimerRef.current !== null) {
+          window.clearTimeout(markdownIdleFallbackTimerRef.current)
+          markdownIdleFallbackTimerRef.current = null
+        }
         markdownIdleHandleRef.current = null
+        markdownIdleKindRef.current = null
         run()
       }, { timeout: 500 })
+      markdownIdleFallbackTimerRef.current = window.setTimeout(() => {
+        markdownIdleFallbackTimerRef.current = null
+        if (markdownIdleHandleRef.current !== null) {
+          const handle = markdownIdleHandleRef.current
+          markdownIdleHandleRef.current = null
+          markdownIdleKindRef.current = null
+          const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+          cancelIdle?.(handle)
+          run()
+        }
+      }, 600)
     } else {
+      markdownIdleKindRef.current = 'timeout'
       markdownIdleHandleRef.current = window.setTimeout(() => {
         markdownIdleHandleRef.current = null
+        markdownIdleKindRef.current = null
         run()
       }, 0)
     }
   }, [activeFilePath, cancelMarkdownIdle])
 
-  const sendMarkdownRenderRequest = useCallback(() => {
+  const sendMarkdownRenderRequest = useCallback((options?: {
+    contentOverride?: string
+    bumpNonceOnApply?: boolean
+  }) => {
     if (!markdownRenderAllowedRef.current) return
     const worker = markdownWorkerRef.current
     if (!worker) return
     if (markdownWorkerOwnerRef.current !== activeFilePathRef.current) return
     const rootPath = markdownRootPathRef.current
     if (!rootPath) return
-    const content = markdownRenderSourceRef.current
+    const content = options?.contentOverride ?? markdownRenderSourceRef.current
+    if (options?.contentOverride !== undefined) {
+      markdownRenderSourceRef.current = content
+    }
     const baseDir = markdownBaseDirRef.current
     const imageMap = markdownImageMapRef.current
+    const bumpNonceOnApply = Boolean(options?.bumpNonceOnApply || markdownQueuedForceNonceRef.current)
+    markdownQueuedForceNonceRef.current = false
 
     const nextId = markdownWorkerRequestIdRef.current + 1
     markdownWorkerRequestIdRef.current = nextId
     markdownWorkerLatestIdRef.current = nextId
     markdownWorkerInFlightRef.current = true
+    markdownWorkerInFlightRequestRef.current = {
+      id: nextId,
+      content,
+      bumpNonceOnApply
+    }
     if (DEBUG_PROJECT_EDITOR) {
       perfCountersRef.current.workerSend += 1
     }
@@ -3746,14 +4008,22 @@ export function ProjectEditor({
     })
   }, [])
 
-  const scheduleMarkdownRender = useCallback(() => {
+  const scheduleMarkdownRender = useCallback((options?: {
+    force?: boolean
+    immediate?: boolean
+  }) => {
     if (!markdownRenderAllowedRef.current) return
+    const force = options?.force === true
+    const immediate = options?.immediate === true || force
     const content = fileContentRef.current
     const activePath = activeFilePathRef.current
     const cachedRender = markdownSessionCacheRenderRef.current
     if (
-      cachedRender &&
-      (cachedRender.filePath !== activePath || cachedRender.content !== content)
+      force ||
+      (
+        cachedRender &&
+        (cachedRender.filePath !== activePath || cachedRender.content !== content)
+      )
     ) {
       markdownSessionCacheRenderRef.current = null
       pendingMarkdownSessionCacheRestoreRef.current = null
@@ -3762,7 +4032,16 @@ export function ProjectEditor({
     if (DEBUG_PROJECT_EDITOR) {
       perfCountersRef.current.scheduleRender += 1
     }
-    if (content === markdownRenderSourceRef.current && !markdownWorkerInFlightRef.current) {
+    if (shouldSkipMarkdownRenderSchedule({
+      force,
+      fileContent: content,
+      renderSource: markdownRenderSourceRef.current,
+      renderedContent: markdownRenderedContentRef.current,
+      hasRenderedHtml: Boolean(markdownRenderedHtmlRef.current),
+      workerInFlight: markdownWorkerInFlightRef.current,
+      workerQueued: markdownWorkerQueuedRef.current,
+      hasPendingIdleApply: markdownIdleHandleRef.current !== null
+    })) {
       if (markdownRenderTimerRef.current) {
         window.clearTimeout(markdownRenderTimerRef.current)
         markdownRenderTimerRef.current = null
@@ -3777,13 +4056,28 @@ export function ProjectEditor({
     }
     if (markdownRenderTimerRef.current) {
       window.clearTimeout(markdownRenderTimerRef.current)
+      markdownRenderTimerRef.current = null
+    }
+    if (immediate) {
+      markdownRenderSourceRef.current = content
+      setMarkdownRenderSource(content)
+      if (markdownWorkerInFlightRef.current) {
+        markdownWorkerQueuedRef.current = true
+        if (force) {
+          markdownQueuedForceNonceRef.current = true
+        }
+      } else {
+        sendMarkdownRenderRequest({ contentOverride: content, bumpNonceOnApply: force })
+      }
+      return
     }
     const delay = getMarkdownRenderDelay(content.length, markdownRenderDurationRef.current)
     markdownRenderTimerRef.current = window.setTimeout(() => {
       markdownRenderTimerRef.current = null
+      markdownRenderSourceRef.current = content
       setMarkdownRenderSource(content)
     }, delay)
-  }, [])
+  }, [sendMarkdownRenderRequest])
 
 
 
@@ -3906,9 +4200,11 @@ export function ProjectEditor({
     return () => window.clearTimeout(handle)
   }, [htmlPreviewSearchOpen, htmlPreviewSearchQuery, htmlReaderState?.browserId, runHtmlPreviewSearch])
 
-  useEffect(() => {
-    fileContentRef.current = fileContent
-  }, [fileContent])
+  // NOTE: Do NOT mirror `fileContent` state into `fileContentRef.current` in a
+  // post-paint `useEffect`. Every content mutator updates `fileContentRef.current`
+  // synchronously alongside Monaco's model; a post-paint effect can replay a
+  // stale React state render and silently clobber newer user edits or external
+  // watcher updates (e.g. during subpage-return freshness checks).
 
   useEffect(() => {
     markdownRenderSourceRef.current = markdownRenderSource
@@ -4016,6 +4312,7 @@ export function ProjectEditor({
         deactivateCachedRender &&
         deactivateCachedRender.filePath === activeFilePathRef.current &&
         deactivateCachedRender.content === fileContentRef.current &&
+        markdownRenderedContentRef.current === fileContentRef.current &&
         markdownRenderedHtmlRef.current
       )
       resetPreviewRestoreState()
@@ -4027,7 +4324,9 @@ export function ProjectEditor({
       markdownWorkerLatestIdRef.current = 0
       markdownWorkerRequestIdRef.current = 0
       markdownWorkerInFlightRef.current = false
+      markdownWorkerInFlightRequestRef.current = null
       markdownWorkerQueuedRef.current = false
+      markdownQueuedForceNonceRef.current = false
       markdownApplyRequestIdRef.current += 1
       markdownPendingPayloadRef.current = null
       cancelMarkdownIdle()
@@ -4044,6 +4343,7 @@ export function ProjectEditor({
       if (!preserveClosedPreview && !preserveCachedRenderOnDeactivate) {
         setMarkdownRenderedHtml('')
         markdownRenderedHtmlRef.current = ''
+        markdownRenderedContentRef.current = null
         setMarkdownImagePaths([])
       }
       setMarkdownRenderPending(false)
@@ -4061,6 +4361,7 @@ export function ProjectEditor({
           cachedRender &&
           cachedRender.filePath === nextOwner &&
           cachedRender.content === fileContentRef.current &&
+          markdownRenderedContentRef.current === fileContentRef.current &&
           markdownRenderedHtmlRef.current
         )
       if (markdownWorkerRef.current) {
@@ -4071,7 +4372,9 @@ export function ProjectEditor({
       markdownWorkerLatestIdRef.current = 0
       markdownWorkerRequestIdRef.current = 0
       markdownWorkerInFlightRef.current = false
+      markdownWorkerInFlightRequestRef.current = null
       markdownWorkerQueuedRef.current = false
+      markdownQueuedForceNonceRef.current = false
       markdownPendingPayloadRef.current = null
       cancelMarkdownIdle()
       if (!shouldPreserveCachedRender) {
@@ -4091,6 +4394,7 @@ export function ProjectEditor({
         const softCloseSnapshot = peekActiveFileSoftCloseSnapshot()
         const preserveDuringReopen =
           Boolean(markdownRenderedHtmlRef.current) &&
+          markdownRenderedContentRef.current === fileContentRef.current &&
           shouldPreserveRetainedPreviewDuringReopen({
             snapshotKind: softCloseSnapshot?.kind ?? null,
             snapshotPath: softCloseSnapshot?.path ?? null,
@@ -4135,6 +4439,7 @@ export function ProjectEditor({
             })
             setMarkdownRenderedHtml('')
             markdownRenderedHtmlRef.current = ''
+            markdownRenderedContentRef.current = null
             setMarkdownImagePaths([])
             setMarkdownRenderPending(false)
           }
@@ -4156,7 +4461,16 @@ export function ProjectEditor({
         }
         if (!payload || typeof payload.id !== 'number') return
         if (payload.id !== markdownWorkerLatestIdRef.current) return
+        const inFlightRequest = markdownWorkerInFlightRequestRef.current
+        const renderedSourceContent =
+          inFlightRequest && inFlightRequest.id === payload.id
+            ? inFlightRequest.content
+            : markdownRenderSourceRef.current
+        const bumpNonceOnApply = Boolean(
+          inFlightRequest && inFlightRequest.id === payload.id && inFlightRequest.bumpNonceOnApply
+        )
         markdownWorkerInFlightRef.current = false
+        markdownWorkerInFlightRequestRef.current = null
         if (typeof payload.renderDuration === 'number') {
           perfTrace(PERF_TRACE_EVENT.WORKER_MARKDOWN_RENDER_COMPLETE, {
             contentLength: payload.contentLength ?? 0,
@@ -4195,7 +4509,9 @@ export function ProjectEditor({
         }
         scheduleMarkdownApply({
           html: payload.html || '',
-          imagePaths: Array.isArray(payload.imagePaths) ? payload.imagePaths : []
+          imagePaths: Array.isArray(payload.imagePaths) ? payload.imagePaths : [],
+          sourceContent: renderedSourceContent,
+          bumpNonceOnApply
         })
         if (markdownWorkerQueuedRef.current) {
           markdownWorkerQueuedRef.current = false
@@ -4204,6 +4520,7 @@ export function ProjectEditor({
       }
       worker.onerror = () => {
         markdownWorkerInFlightRef.current = false
+        markdownWorkerInFlightRequestRef.current = null
         if (markdownWorkerQueuedRef.current) {
           markdownWorkerQueuedRef.current = false
           sendMarkdownRenderRequest()
@@ -4253,6 +4570,18 @@ export function ProjectEditor({
         markdownWorkerRef.current.terminate()
         markdownWorkerRef.current = null
       }
+      if (jsonFormatTimeoutRef.current !== null) {
+        window.clearTimeout(jsonFormatTimeoutRef.current)
+        jsonFormatTimeoutRef.current = null
+      }
+      if (jsonFormatPendingResolveRef.current) {
+        jsonFormatPendingResolveRef.current(null)
+        jsonFormatPendingResolveRef.current = null
+      }
+      if (jsonFormatWorkerRef.current) {
+        jsonFormatWorkerRef.current.terminate()
+        jsonFormatWorkerRef.current = null
+      }
       editorSaveCommandIdRef.current = null
     }
   }, [cancelEditorPreviewSyncFrame, cancelFileTreeRestoreFrame, cancelMarkdownIdle, cancelPreviewRevealFrames])
@@ -4262,6 +4591,8 @@ export function ProjectEditor({
     setMarkdownImageMap({})
     markdownImageMapRef.current = {}
     setMarkdownImagePaths([])
+    markdownRenderedHtmlRef.current = ''
+    markdownRenderedContentRef.current = null
     setMarkdownRenderedHtml('')
     void window.electronAPI.project.unwatchAllImageFiles()
     watchedImagePathsRef.current = new Set()
@@ -4294,6 +4625,7 @@ export function ProjectEditor({
       cachedRender &&
       cachedRender.filePath === activeFilePath &&
       cachedRender.content === markdownRenderSource &&
+      markdownRenderedContentRef.current === markdownRenderSource &&
       markdownRenderedHtmlRef.current
     ) {
       return
@@ -4302,7 +4634,16 @@ export function ProjectEditor({
     if (!worker) return
     if (markdownWorkerOwnerRef.current !== activeFilePath) return
     if (markdownWorkerInFlightRef.current) {
-      markdownWorkerQueuedRef.current = true
+      if (markdownWorkerInFlightRequestRef.current?.content !== markdownRenderSource) {
+        markdownWorkerQueuedRef.current = true
+      }
+      return
+    }
+    if (
+      markdownRenderedContentRef.current === markdownRenderSource &&
+      (markdownRenderSource.length === 0 || Boolean(markdownRenderedHtmlRef.current)) &&
+      !markdownQueuedForceNonceRef.current
+    ) {
       return
     }
     sendMarkdownRenderRequest()
@@ -4314,41 +4655,75 @@ export function ProjectEditor({
     sendMarkdownRenderRequest
   ])
 
-  // Render-recovery watchdog: when the markdown preview should show content (render
-  // gate on + rendered-HTML buffer EMPTY) but no render is in flight, re-issue the
-  // worker render. The happy-path render lands in a few ms, so the boolean flips to
-  // false (HTML present) before the interval's first tick and this never fires. It
-  // recovers the cold-reopen case where the issued render's result was discarded by
-  // the reopen churn (markdownApplyRequestIdRef bumped between request and response)
-  // and no dep changed to re-send — leaving the preview permanently blank
-  // (PMSR-09/10/11). Gated on "no render in flight" so it never duplicates an
-  // in-progress render; the interval retries until a render lands or the gate closes.
-  const markdownPreviewStuckBlank = isMarkdownRenderAllowed && markdownRenderedHtml.length === 0
+  // Render-recovery & stale-preview reconciliation watchdog: active ONLY while
+  // the preview is blank or its rendered provenance lags `fileContent`, so a
+  // healthy idle preview runs zero timers. Recovers both blank-after-reopen
+  // (PMSR-09/10/11) and non-empty stale previews whose render was dropped or
+  // superseded without re-dispatching.
+  const latestFileContent = fileContentRef.current
+  const markdownPreviewNeedsReconcile =
+    isMarkdownRenderAllowed &&
+    Boolean(activeFilePath && isMarkdownPath(activeFilePath)) &&
+    (
+      (latestFileContent.length > 0 && markdownRenderedHtml.length === 0) ||
+      markdownRenderedContentRef.current !== latestFileContent
+    )
   useEffect(() => {
-    if (!markdownPreviewStuckBlank) return
+    if (!markdownPreviewNeedsReconcile) return
     const recovery = window.setInterval(() => {
-      if (!markdownRenderAllowedRef.current || markdownRenderedHtmlRef.current) {
-        window.clearInterval(recovery)
+      const activePath = activeFilePathRef.current
+      const isMd = Boolean(activePath && isMarkdownPath(activePath))
+      const currentContent = fileContentRef.current
+      const decision = evaluateStaleMarkdownPreviewReconcile({
+        isRenderAllowed: markdownRenderAllowedRef.current,
+        isPreviewOpen: isMarkdownPreviewOpenRef.current,
+        isMarkdownFile: isMd,
+        fileContent: currentContent,
+        renderedContent: markdownRenderedContentRef.current,
+        renderedHtmlLength: markdownRenderedHtmlRef.current.length,
+        workerInFlight: markdownWorkerInFlightRef.current,
+        workerQueued: markdownWorkerQueuedRef.current,
+        hasPendingRenderTimer: markdownRenderTimerRef.current !== null,
+        hasPendingIdleApply: markdownIdleHandleRef.current !== null
+      })
+      if (!decision.shouldReconcile) {
+        if (
+          !markdownRenderAllowedRef.current ||
+          (
+            markdownRenderedContentRef.current === currentContent &&
+            (currentContent.length === 0 || markdownRenderedHtmlRef.current.length > 0)
+          )
+        ) {
+          window.clearInterval(recovery)
+        }
         return
       }
-      // A render is in progress — let it complete rather than duplicating it.
-      if (markdownWorkerInFlightRef.current) return
-      if (!isMarkdownPreviewOpenRef.current) return
-      const activePath = activeFilePathRef.current
-      if (!activePath || !isMarkdownPath(activePath)) return
-      if (!fileContentRef.current) return
+      if (!activePath) return
       const worker = markdownWorkerRef.current
       if (!worker || markdownWorkerOwnerRef.current !== activePath) return
-      // Stuck blank with everything ready: the prior render was lost. Force one.
-      perfTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_MD_RENDER_RECOVERY_FORCED, {
-        filePath: activePath.split(/[\\/]/).pop() ?? activePath,
-        contentLen: fileContentRef.current.length
-      })
-      mdpTrace('render-recovery:force', { activeFilePath: activePath.split(/[\\/]/).pop() ?? activePath })
-      sendMarkdownRenderRequest()
+      const basename = activePath.split(/[\\/]/).pop() ?? activePath
+      markdownSessionCacheRenderRef.current = null
+      pendingMarkdownSessionCacheRestoreRef.current = null
+      markdownRenderSourceRef.current = currentContent
+      setMarkdownRenderSource(currentContent)
+      if (decision.reason === 'blank-html') {
+        perfTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_MD_RENDER_RECOVERY_FORCED, {
+          filePath: basename,
+          contentLen: currentContent.length
+        })
+      } else {
+        perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_MD_STALE_RECONCILED, {
+          filePath: basename,
+          reason: decision.reason,
+          contentLen: currentContent.length,
+          renderedContentLen: markdownRenderedContentRef.current?.length ?? -1
+        })
+      }
+      mdpTrace('render-recovery:force', { activeFilePath: basename, reason: decision.reason })
+      sendMarkdownRenderRequest({ contentOverride: currentContent })
     }, MARKDOWN_RENDER_RECOVERY_MS)
     return () => window.clearInterval(recovery)
-  }, [markdownPreviewStuckBlank, sendMarkdownRenderRequest])
+  }, [markdownPreviewNeedsReconcile, markdownContentRev, sendMarkdownRenderRequest])
 
   useEffect(() => {
     if (!isMarkdownWorkerActive || !rootPath) return
@@ -4423,6 +4798,394 @@ export function ProjectEditor({
       setStatusMessage(null)
     }, 2000)
   }, [])
+  const showStatusRef = useRef(showStatus)
+  showStatusRef.current = showStatus
+
+  const ensureJsonFormatWorker = useCallback((): Worker => {
+    if (jsonFormatWorkerRef.current) return jsonFormatWorkerRef.current
+    const worker = new Worker(
+      new URL('../../workers/jsonFormatWorker.ts', import.meta.url),
+      { type: 'module' }
+    )
+    worker.onmessage = (event: MessageEvent<JsonFormatWorkerResponse>) => {
+      const payload = event.data
+      if (!payload || typeof payload.id !== 'number') return
+      if (payload.id !== jsonFormatRequestIdRef.current) {
+        jsonFormatStaleDroppedCountRef.current += 1
+        recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_STALE_DROPPED, {
+          requestId: payload.id,
+          latestRequestId: jsonFormatRequestIdRef.current,
+          reason: 'superseded'
+        })
+        return
+      }
+      if (jsonFormatTimeoutRef.current !== null) {
+        window.clearTimeout(jsonFormatTimeoutRef.current)
+        jsonFormatTimeoutRef.current = null
+      }
+      recordJsonFormatTrace(PERF_TRACE_EVENT.WORKER_JSON_FORMAT_COMPLETE, {
+        kind: payload.kind,
+        inputBytes: payload.inputBytes,
+        outputBytes: payload.ok ? payload.outputBytes : 0,
+        lineCount: payload.ok ? payload.lineCount : 0,
+        durationMs: +payload.durationMs.toFixed(1),
+        ok: payload.ok,
+        ...(payload.ok ? { changed: payload.changed } : { errorCode: payload.errorCode })
+      })
+      const resolve = jsonFormatPendingResolveRef.current
+      jsonFormatPendingResolveRef.current = null
+      resolve?.(payload)
+    }
+    worker.onerror = (err) => {
+      if (jsonFormatTimeoutRef.current !== null) {
+        window.clearTimeout(jsonFormatTimeoutRef.current)
+        jsonFormatTimeoutRef.current = null
+      }
+      const resolve = jsonFormatPendingResolveRef.current
+      jsonFormatPendingResolveRef.current = null
+      const failed: JsonFormatWorkerResponse = {
+        id: jsonFormatRequestIdRef.current,
+        ok: false,
+        kind: jsonFileKindRef.current ?? 'json',
+        errorCode: 'worker-error',
+        errorDetail: err?.message || 'Worker error',
+        inputBytes: fileContentRef.current.length,
+        durationMs: 0
+      }
+      resolve?.(failed)
+      worker.terminate()
+      if (jsonFormatWorkerRef.current === worker) {
+        jsonFormatWorkerRef.current = null
+      }
+    }
+    jsonFormatWorkerRef.current = worker
+    return worker
+  }, [recordJsonFormatTrace])
+
+  const runJsonFormatInWorker = useCallback((
+    text: string,
+    kind: JsonFileKind
+  ): Promise<JsonFormatWorkerResponse | null> => {
+    const inputBytes = measureUtf8ByteLength(text)
+    if (classifyJsonFormatSize(inputBytes, JSON_FORMAT_WORKER_MAX_BYTES) === 'too-large') {
+      cancelPendingJsonFormat()
+      return Promise.resolve({
+        id: jsonFormatRequestIdRef.current,
+        ok: false,
+        kind,
+        errorCode: 'too-large',
+        inputBytes,
+        maxBytes: JSON_FORMAT_WORKER_MAX_BYTES,
+        durationMs: 0
+      })
+    }
+
+    if (jsonFormatPendingResolveRef.current) {
+      jsonFormatPendingResolveRef.current(null)
+      jsonFormatPendingResolveRef.current = null
+    }
+    if (jsonFormatTimeoutRef.current !== null) {
+      window.clearTimeout(jsonFormatTimeoutRef.current)
+      jsonFormatTimeoutRef.current = null
+    }
+
+    const requestId = ++jsonFormatRequestIdRef.current
+    const worker = ensureJsonFormatWorker()
+
+    return new Promise<JsonFormatWorkerResponse | null>((resolve) => {
+      jsonFormatPendingResolveRef.current = resolve
+      jsonFormatTimeoutRef.current = window.setTimeout(() => {
+        if (jsonFormatRequestIdRef.current !== requestId) return
+        jsonFormatTimeoutRef.current = null
+        jsonFormatPendingResolveRef.current = null
+        if (jsonFormatWorkerRef.current) {
+          jsonFormatWorkerRef.current.terminate()
+          jsonFormatWorkerRef.current = null
+        }
+        resolve({
+          id: requestId,
+          ok: false,
+          kind,
+          errorCode: 'timeout',
+          inputBytes,
+          durationMs: JSON_FORMAT_WORKER_TIMEOUT_MS
+        })
+      }, JSON_FORMAT_WORKER_TIMEOUT_MS)
+
+      const request: JsonFormatWorkerRequest = {
+        id: requestId,
+        text,
+        kind,
+        tabSize: JSON_FORMAT_DEFAULT_TAB_SIZE
+      }
+      worker.postMessage(request)
+    })
+  }, [cancelPendingJsonFormat, ensureJsonFormatWorker])
+
+  const setJsonFormatFailureState = useCallback((
+    kind: JsonFileKind,
+    failed: Extract<JsonFormatWorkerResponse, { ok: false }>
+  ) => {
+    const nextError = {
+      code: failed.errorCode,
+      detail: failed.errorDetail,
+      line: failed.errorLine,
+      column: failed.errorColumn,
+      inputBytes: failed.inputBytes,
+      maxBytes: failed.maxBytes
+    }
+    jsonFormatErrorRef.current = nextError
+    setJsonFormatError(nextError)
+    recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_FAILED, {
+      reason: failed.errorCode,
+      kind,
+      bytes: failed.inputBytes,
+      ...(typeof failed.errorLine === 'number' ? { errorLine: failed.errorLine } : {}),
+      ...(typeof failed.errorColumn === 'number' ? { errorColumn: failed.errorColumn } : {})
+    })
+  }, [recordJsonFormatTrace])
+
+  const clearJsonFormattingIfCurrent = useCallback((requestId: number) => {
+    if (jsonFormatRequestIdRef.current === requestId) {
+      isJsonFormattingRef.current = false
+      setIsJsonFormatting(false)
+    }
+  }, [])
+
+  const enterJsonFormattedView = useCallback(async (
+    trigger: 'toolbar' | 'banner' | 'shortcut' | 'context-menu' | 'debug'
+  ): Promise<boolean> => {
+    const targetPath = activeFilePathRef.current
+    const kind = resolveJsonFileKind(targetPath)
+    if (!targetPath || !kind || isBinaryRef.current || isImageRef.current || isSqliteRef.current || largeFileStateRef.current) {
+      return false
+    }
+
+    const sourceText = fileContentRef.current
+    isJsonFormattingRef.current = true
+    setIsJsonFormatting(true)
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+
+    const response = await runJsonFormatInWorker(sourceText, kind)
+    if (!response) return false
+    clearJsonFormattingIfCurrent(response.id)
+    if (activeFilePathRef.current !== targetPath || fileContentRef.current !== sourceText) {
+      jsonFormatStaleDroppedCountRef.current += 1
+      recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_STALE_DROPPED, {
+        requestId: response.id,
+        latestRequestId: jsonFormatRequestIdRef.current,
+        reason: 'context-changed'
+      })
+      return false
+    }
+
+    if (!response.ok) {
+      isJsonFormattedViewRef.current = false
+      setIsJsonFormattedView(false)
+      setJsonFormatFailureState(kind, response)
+      return false
+    }
+
+    jsonFormattedContentRef.current = response.formatted
+    setJsonFormattedContent(response.formatted)
+    jsonFormattedSourceRef.current = sourceText
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+    isJsonMinifiedBannerVisibleRef.current = false
+    setIsJsonMinifiedBannerVisible(false)
+    isJsonFormattedViewRef.current = true
+    setIsJsonFormattedView(true)
+    recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_TOGGLE, {
+      mode: 'formatted',
+      trigger,
+      kind,
+      bytes: response.inputBytes,
+      lineCount: response.lineCount
+    })
+    return true
+  }, [clearJsonFormattingIfCurrent, recordJsonFormatTrace, runJsonFormatInWorker, setJsonFormatFailureState])
+
+  const exitJsonFormattedView = useCallback((
+    trigger: 'toolbar' | 'banner' | 'shortcut' | 'context-menu' | 'debug'
+  ) => {
+    cancelPendingJsonFormat()
+    isJsonFormattedViewRef.current = false
+    setIsJsonFormattedView(false)
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+    const kind = resolveJsonFileKind(activeFilePathRef.current)
+    recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_TOGGLE, {
+      mode: 'raw',
+      trigger,
+      kind: kind ?? 'unknown',
+      bytes: fileContentRef.current.length
+    })
+    window.requestAnimationFrame(() => {
+      editorRef.current?.layout()
+    })
+  }, [cancelPendingJsonFormat, recordJsonFormatTrace])
+
+  const toggleJsonFormattedView = useCallback((
+    trigger: 'toolbar' | 'banner' | 'shortcut' | 'context-menu' | 'debug' = 'toolbar'
+  ) => {
+    if (decideJsonFormatToggleAction(isJsonFormattedViewRef.current, isJsonFormattingRef.current) === 'exit') {
+      exitJsonFormattedView(trigger)
+      return
+    }
+    void enterJsonFormattedView(trigger)
+  }, [enterJsonFormattedView, exitJsonFormattedView])
+
+  const applyFormattedJsonToFile = useCallback(async (
+    trigger: 'toolbar' | 'banner' | 'context-menu' | 'debug' = 'toolbar'
+  ): Promise<boolean> => {
+    const targetPath = activeFilePathRef.current
+    const kind = resolveJsonFileKind(targetPath)
+    if (!targetPath || !kind || !canApplyFormattedJsonToFile(kind)) {
+      return false
+    }
+    if (isBinaryRef.current || isImageRef.current || isSqliteRef.current || largeFileStateRef.current) {
+      return false
+    }
+
+    const sourceText = fileContentRef.current
+    let formattedText: string
+    let inputBytes: number
+    let outputBytes: number
+    let lineCount: number
+    let changed: boolean
+
+    if (
+      isJsonFormattedViewRef.current &&
+      jsonFormattedSourceRef.current === sourceText &&
+      jsonFormattedContentRef.current.length > 0
+    ) {
+      formattedText = jsonFormattedContentRef.current
+      inputBytes = measureUtf8ByteLength(sourceText)
+      outputBytes = measureUtf8ByteLength(formattedText)
+      lineCount = formattedText.split(/\r\n|\n|\r/).length
+      changed = formattedText !== sourceText
+    } else {
+      isJsonFormattingRef.current = true
+      setIsJsonFormatting(true)
+      const response = await runJsonFormatInWorker(sourceText, kind)
+      if (!response) return false
+      clearJsonFormattingIfCurrent(response.id)
+      if (activeFilePathRef.current !== targetPath || fileContentRef.current !== sourceText) {
+        jsonFormatStaleDroppedCountRef.current += 1
+        recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_STALE_DROPPED, {
+          requestId: response.id,
+          latestRequestId: jsonFormatRequestIdRef.current,
+          reason: 'apply-context-changed'
+        })
+        return false
+      }
+      if (!response.ok) {
+        setJsonFormatFailureState(kind, response)
+        return false
+      }
+      formattedText = response.formatted
+      inputBytes = response.inputBytes
+      outputBytes = response.outputBytes
+      lineCount = response.lineCount
+      changed = response.changed
+    }
+
+    if (isJsonFormattedViewRef.current) {
+      isJsonFormattedViewRef.current = false
+      setIsJsonFormattedView(false)
+    }
+    isJsonMinifiedBannerVisibleRef.current = false
+    setIsJsonMinifiedBannerVisible(false)
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+
+    if (!changed) {
+      showStatus('success', t('projectEditor.jsonFormat.alreadyFormattedStatus'))
+      recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_APPLY, {
+        trigger,
+        kind,
+        inputBytes,
+        outputBytes,
+        lineCount,
+        changed: false
+      })
+      window.requestAnimationFrame(() => {
+        editorRef.current?.layout()
+      })
+      return true
+    }
+
+    const editor = editorRef.current
+    const model = editor?.getModel()
+    if (!editor || !model) {
+      return false
+    }
+    if (originalModelVersionRef.current === null && model.getValue() === originalContentRef.current) {
+      originalModelVersionRef.current = model.getAlternativeVersionId()
+    }
+    editor.pushUndoStop()
+    editor.executeEdits('onward-json-format', [{
+      range: model.getFullModelRange(),
+      text: formattedText
+    }])
+    editor.pushUndoStop()
+    setOutlineContentSnapshot({ filePath: targetPath, content: formattedText })
+    showStatus('success', t('projectEditor.jsonFormat.appliedStatus'))
+    recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_APPLY, {
+      trigger,
+      kind,
+      inputBytes,
+      outputBytes,
+      lineCount,
+      changed: true
+    })
+    window.requestAnimationFrame(() => {
+      editor.layout()
+      editor.focus()
+    })
+    return true
+  }, [clearJsonFormattingIfCurrent, recordJsonFormatTrace, runJsonFormatInWorker, setJsonFormatFailureState, showStatus, t])
+
+  const refreshJsonFormattedView = useCallback(async (
+    content: string,
+    targetPath: string,
+    kind: JsonFileKind
+  ) => {
+    if (!isJsonFormattedViewRef.current) return
+    isJsonFormattingRef.current = true
+    setIsJsonFormatting(true)
+    const response = await runJsonFormatInWorker(content, kind)
+    if (!response) return
+    clearJsonFormattingIfCurrent(response.id)
+    if (activeFilePathRef.current !== targetPath || !isJsonFormattedViewRef.current) {
+      jsonFormatStaleDroppedCountRef.current += 1
+      recordJsonFormatTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_JSON_FORMAT_STALE_DROPPED, {
+        requestId: response.id,
+        latestRequestId: jsonFormatRequestIdRef.current,
+        reason: 'external-refresh-superseded'
+      })
+      return
+    }
+    if (!response.ok) {
+      isJsonFormattedViewRef.current = false
+      setIsJsonFormattedView(false)
+      setJsonFormatFailureState(kind, response)
+      return
+    }
+    jsonFormattedContentRef.current = response.formatted
+    setJsonFormattedContent(response.formatted)
+    jsonFormattedSourceRef.current = content
+    jsonFormatErrorRef.current = null
+    setJsonFormatError(null)
+  }, [clearJsonFormattingIfCurrent, recordJsonFormatTrace, runJsonFormatInWorker, setJsonFormatFailureState])
+
+  const toggleJsonFormattedViewRef = useRef(toggleJsonFormattedView)
+  toggleJsonFormattedViewRef.current = toggleJsonFormattedView
+  const applyFormattedJsonToFileRef = useRef(applyFormattedJsonToFile)
+  applyFormattedJsonToFileRef.current = applyFormattedJsonToFile
+  const refreshJsonFormattedViewRef = useRef(refreshJsonFormattedView)
+  refreshJsonFormattedViewRef.current = refreshJsonFormattedView
 
   const applyLargeFileState = useCallback((
     next: LargeFileState | null | ((prev: LargeFileState | null) => LargeFileState | null)
@@ -4675,19 +5438,48 @@ export function ProjectEditor({
         }
       }
     ]
+    const jsonActions: Array<{ id: string; label: string; group: string; order: number; run: () => void }> = isJsonFormatSupported
+      ? [
+          {
+            id: 'onward.toggleJsonFormattedView',
+            label: t('projectEditor.jsonFormat.contextToggle'),
+            group: '1_modification',
+            order: 1,
+            run: () => { toggleJsonFormattedViewRef.current('context-menu') }
+          },
+          ...(canApplyJsonFormat
+            ? [{
+                id: 'onward.applyJsonFormatInEditor',
+                label: t('projectEditor.jsonFormat.contextApply'),
+                group: '1_modification',
+                order: 2,
+                run: () => { void applyFormattedJsonToFileRef.current('context-menu') }
+              }]
+            : [])
+        ]
+      : []
     // addAction throws on an already-disposed editor (locale change can
     // re-run this effect while the <Editor> conditional is unmounted and
     // editorRef still points at the stale instance) — treat as no-op; the
     // next onMount bumps editorMountTick and re-registers cleanly.
     let disposables: Array<{ dispose(): void }> = []
     try {
-      disposables = actions.map((action) => editor.addAction({
-        id: action.id,
-        label: action.label,
-        contextMenuGroupId: '9_onward_file',
-        contextMenuOrder: action.order,
-        run: action.run
-      }))
+      disposables = [
+        ...actions.map((action) => editor.addAction({
+          id: action.id,
+          label: action.label,
+          contextMenuGroupId: '9_onward_file',
+          contextMenuOrder: action.order,
+          run: action.run
+        })),
+        ...jsonActions.map((action) => editor.addAction({
+          id: action.id,
+          label: action.label,
+          contextMenuGroupId: action.group,
+          contextMenuOrder: action.order,
+          run: action.run
+        }))
+      ]
     } catch (error) {
       disposables = []
       perfTrace(PERF_TRACE_EVENT.RENDERER_FILE_ENTRY_MONACO_ACTIONS_SKIPPED, {
@@ -4700,7 +5492,45 @@ export function ProjectEditor({
         try { disposable.dispose() } catch { /* editor already disposed */ }
       }
     }
-  }, [editorMountTick, t, revealLabel, copyContextMenuPath, openWithDefaultApp, revealInFileManager, resolveAbsolutePath])
+  }, [editorMountTick, isJsonFormatSupported, canApplyJsonFormat, t, revealLabel, copyContextMenuPath, openWithDefaultApp, revealInFileManager, resolveAbsolutePath])
+
+  useEffect(() => {
+    const formattedEditor = formattedEditorRef.current
+    if (!formattedEditor || !isJsonFormattedViewActive || formattedEditorMountTick === 0) return
+    const actions: Array<{ id: string; label: string; order: number; run: () => void }> = [
+      {
+        id: 'onward.formattedToggleJsonView',
+        label: t('projectEditor.jsonFormat.contextToggle'),
+        order: 1,
+        run: () => { toggleJsonFormattedViewRef.current('context-menu') }
+      },
+      ...(canApplyJsonFormat
+        ? [{
+            id: 'onward.formattedApplyJsonToFile',
+            label: t('projectEditor.jsonFormat.applyToFile'),
+            order: 2,
+            run: () => { void applyFormattedJsonToFileRef.current('context-menu') }
+          }]
+        : [])
+    ]
+    let disposables: Array<{ dispose(): void }> = []
+    try {
+      disposables = actions.map((action) => formattedEditor.addAction({
+        id: action.id,
+        label: action.label,
+        contextMenuGroupId: '1_modification',
+        contextMenuOrder: action.order,
+        run: action.run
+      }))
+    } catch {
+      disposables = []
+    }
+    return () => {
+      for (const disposable of disposables) {
+        try { disposable.dispose() } catch { /* editor already disposed */ }
+      }
+    }
+  }, [formattedEditorMountTick, isJsonFormattedViewActive, canApplyJsonFormat, t])
 
   const touchRecentFile = useCallback((path: string) => {
     setRecentFiles((prev) => prependRecentFile(prev, path, MAX_RECENT_FILES))
@@ -5297,10 +6127,13 @@ export function ProjectEditor({
         }
         if (cacheRead?.entry) {
           applyMarkdownSessionCacheHitRef.current(path, fileContentRef.current, cacheRead.entry)
-        } else if (markdownRenderedHtmlRef.current) {
-          // HTML preserved across the Diff round-trip but no content-identical
-          // cache entry — just reset the restore phase to idle (does not blank
-          // the preserved HTML) so the re-enabled gate shows it immediately.
+        } else if (
+          markdownRenderedHtmlRef.current &&
+          markdownRenderedContentRef.current === fileContentRef.current
+        ) {
+          // HTML preserved across the Diff round-trip and provenance matches —
+          // just reset the restore phase to idle (does not blank the preserved
+          // HTML) so the re-enabled gate shows it immediately.
           resetPreviewRestoreState()
         } else {
           // Path (b) with a cold cache AND no preserved HTML: nothing is on
@@ -5468,7 +6301,9 @@ export function ProjectEditor({
           setOutlineContentSnapshot({ filePath: null, content: '' })
           originalContentRef.current = ''
           originalModelVersionRef.current = null
+          dirtyRef.current = false
           setIsDirty(false)
+          setExternalFileConflictState(null)
           setIsMarkdownRenderEnabled(false)
           pendingViewStateRef.current = null
           pendingViewStatePathRef.current = null
@@ -5623,6 +6458,7 @@ export function ProjectEditor({
     }
 
     if (sqliteFile) {
+      resetJsonFormatState()
       pendingViewStateRef.current = null
       pendingViewStatePathRef.current = null
       pendingViewStateFallbackRef.current = null
@@ -5631,12 +6467,15 @@ export function ProjectEditor({
       setOutlineContentSnapshot({ filePath: null, content: '' })
       originalContentRef.current = ''
       originalModelVersionRef.current = null
+      dirtyRef.current = false
       setIsDirty(false)
+      setExternalFileConflictState(null)
       setIsMarkdownRenderEnabled(false)
       return
     }
 
     if (result.isImage) {
+      resetJsonFormatState()
       pendingViewStateRef.current = null
       pendingViewStatePathRef.current = null
       pendingViewStateFallbackRef.current = null
@@ -5645,12 +6484,15 @@ export function ProjectEditor({
       setOutlineContentSnapshot({ filePath: null, content: '' })
       originalContentRef.current = ''
       originalModelVersionRef.current = null
+      dirtyRef.current = false
       setIsDirty(false)
+      setExternalFileConflictState(null)
       setIsMarkdownRenderEnabled(false)
       return
     }
 
     if (result.openMode === 'large-text' || result.openMode === 'binary') {
+      resetJsonFormatState()
       pendingViewStateRef.current = null
       pendingViewStatePathRef.current = null
       pendingViewStateFallbackRef.current = null
@@ -5658,7 +6500,9 @@ export function ProjectEditor({
       fileContentRef.current = ''
       originalContentRef.current = ''
       originalModelVersionRef.current = null
+      dirtyRef.current = false
       setIsDirty(false)
+      setExternalFileConflictState(null)
       setIsMarkdownRenderEnabled(false)
       markdownSessionCacheRenderRef.current = null
       pendingMarkdownSessionCacheRestoreRef.current = null
@@ -5680,6 +6524,7 @@ export function ProjectEditor({
     }
 
     if (result.isBinary) {
+      resetJsonFormatState()
       pendingViewStateRef.current = null
       pendingViewStatePathRef.current = null
       pendingViewStateFallbackRef.current = null
@@ -5688,19 +6533,31 @@ export function ProjectEditor({
       setOutlineContentSnapshot({ filePath: null, content: '' })
       originalContentRef.current = ''
       originalModelVersionRef.current = null
+      dirtyRef.current = false
       setIsDirty(false)
+      setExternalFileConflictState(null)
       setIsMarkdownRenderEnabled(false)
       return
     }
 
     const textContent = result.content ?? ''
+    resetJsonFormatState()
     setFileContent(textContent)
     fileContentRef.current = textContent
+    syncMonacoModelForPath(root, path, textContent)
     setOutlineContentSnapshot({ filePath: path, content: textContent })
     originalContentRef.current = textContent
     originalModelVersionRef.current = null
+    dirtyRef.current = false
     setIsDirty(false)
+    setExternalFileConflictState(null)
     syncOriginalVersion()
+    const openedJsonKind = resolveJsonFileKind(path)
+    if (openedJsonKind) {
+      const detection = detectMinifiedJson(textContent, openedJsonKind)
+      isJsonMinifiedBannerVisibleRef.current = detection.isMinified
+      setIsJsonMinifiedBannerVisible(detection.isMinified)
+    }
 
     const isMarkdownFile = isMarkdownPath(path)
     const shouldEnableMarkdown = shouldEnableMarkdownForOpen(source, isMarkdownFile)
@@ -5743,6 +6600,7 @@ export function ProjectEditor({
       if (shouldEnableMarkdown && isMarkdownPreviewOpenRef.current) {
         setMarkdownRenderedHtml('')
         markdownRenderedHtmlRef.current = ''
+        markdownRenderedContentRef.current = null
         setMarkdownImagePaths([])
       }
     }
@@ -5792,7 +6650,9 @@ export function ProjectEditor({
     scheduleProjectStateSave,
     setActiveFilePathValue,
     setDiffJumpTargetValue,
+    setExternalFileConflictState,
     showStatus,
+    syncMonacoModelForPath,
     syncOriginalVersion,
     applyMarkdownSessionCacheHit,
     closeHtmlPreviewSearch,
@@ -5928,12 +6788,27 @@ export function ProjectEditor({
       !result.isBinary &&
       !result.isImage &&
       !result.isSqlite &&
-      (result.content ?? '') === retainedContent
+      !result.isPdf &&
+      !result.isEpub &&
+      !result.readOnly &&
+      !result.requiresOpenChoice
     ) {
+      const diskContent = result.content ?? ''
+      if (diskContent === retainedContent) {
+        if (
+          isMarkdownPath(path) &&
+          isMarkdownPreviewOpenRef.current &&
+          markdownRenderedContentRef.current !== retainedContent
+        ) {
+          scheduleMarkdownRender({ force: true, immediate: true })
+        }
+        return
+      }
+      applyExternalFileContentRef.current(diskContent, root, path, 'retained-reopen')
       return
     }
     await openFileRef.current(path, 'restore', { forceReload: true })
-  }, [])
+  }, [scheduleMarkdownRender])
 
   const invalidateFileIndex = useCallback(() => {
     const root = rootRef.current
@@ -6098,7 +6973,9 @@ export function ProjectEditor({
 	      closeHtmlPreviewSearch()
 	      updateHtmlReaderState(null)
       setIsMarkdownPreviewOpen(true)
+      dirtyRef.current = false
       setIsDirty(false)
+      setExternalFileConflictState(null)
       originalContentRef.current = ''
       originalModelVersionRef.current = null
       setIsLoadingFile(false)
@@ -6246,23 +7123,40 @@ export function ProjectEditor({
             }
           }
           setIsMarkdownRenderEnabled(true)
-          if (markdownRenderedHtmlRef.current) {
+          if (
+            markdownRenderedHtmlRef.current &&
+            markdownRenderedContentRef.current === softCloseSnapshot.content
+          ) {
             resetPreviewRestoreState()
           } else {
             beginPreviewRestore()
           }
+        }
+        if (
+          !requiresResourceReload &&
+          softCloseSnapshot.path &&
+          !softCloseSnapshot.isBinary &&
+          !softCloseSnapshot.isImage &&
+          !softCloseSnapshot.isSqlite &&
+          !softCloseSnapshot.isPdf &&
+          !softCloseSnapshot.isEpub &&
+          !softCloseSnapshot.isLargeFile
+        ) {
+          void validateRetainedActiveFileFreshness(softCloseSnapshot.path, softCloseSnapshot.content)
         }
       } else if (
         activeFilePathRef.current &&
         isMarkdownPath(activeFilePathRef.current) &&
         isMarkdownPreviewOpenRef.current &&
         Boolean(markdownRenderedHtmlRef.current) &&
+        markdownRenderedContentRef.current === fileContentRef.current &&
         !isBinaryRef.current &&
         !isImageRef.current &&
         !isSqliteRef.current
       ) {
         setIsMarkdownRenderEnabled(true)
         resetPreviewRestoreState()
+        void validateRetainedActiveFileFreshness(activeFilePathRef.current, fileContentRef.current)
       }
       return
     }
@@ -6317,6 +7211,7 @@ export function ProjectEditor({
     resetPreviewRestoreState,
     rootPath,
     showStatus,
+    validateRetainedActiveFileFreshness,
     _terminalId
   ])
 
@@ -6471,6 +7366,7 @@ export function ProjectEditor({
             // so the markdown branch below takes the idempotent session-cache
             // re-apply arm instead of trusting the foreign zero-flash DOM.
             markdownRenderedHtmlRef.current = ''
+            markdownRenderedContentRef.current = null
             setMarkdownRenderedHtml('')
             applyEditorSoftCloseSnapshot(scopedSoftCloseSnapshot)
           } else {
@@ -6604,7 +7500,10 @@ export function ProjectEditor({
             const domHasRenderedHtml = Boolean(previewContentNode?.innerHTML)
             if (cacheRead?.entry && shouldTakeZeroFlashReopenPath({
               hasContentIdenticalCacheEntry: true,
-              hasRenderedHtmlOnScreen: Boolean(markdownRenderedHtmlRef.current) && domHasRenderedHtml
+              hasRenderedHtmlOnScreen:
+                Boolean(markdownRenderedHtmlRef.current) &&
+                domHasRenderedHtml &&
+                markdownRenderedContentRef.current === fileContentRef.current
             })) {
               // ZERO-FLASH retained reopen: the rendered HTML is STILL on screen
               // (the worker-deactivate branch's preserveClosedPreview now also
@@ -6640,6 +7539,7 @@ export function ProjectEditor({
               // on EDR-throttled Windows, where the late render lands past the
               // snapshot-cleared preserve window).
               markdownRenderedHtmlRef.current = cacheRead.entry.renderedHtml
+              markdownRenderedContentRef.current = fileContentRef.current
               setMarkdownRenderedHtml(cacheRead.entry.renderedHtml)
               // Bump the render nonce so the scroll-restore + mermaid-rebuild
               // layout effects re-run even though markdownRenderedHtml is the
@@ -6696,7 +7596,8 @@ export function ProjectEditor({
             hadSubpageReturnSnapshot &&
             activePath === markdownRestorePath &&
             isMarkdownPreviewOpenRef.current &&
-            Boolean(markdownRenderedHtmlRef.current)
+            Boolean(markdownRenderedHtmlRef.current) &&
+            markdownRenderedContentRef.current === fileContentRef.current
           ) {
             // Subpage round-trip variant of the retained-view fast path:
             // the preserveClosedPreview branch in the worker-deactivate
@@ -6716,12 +7617,16 @@ export function ProjectEditor({
               }
             }
             resetPreviewRestoreState()
+            void validateRetainedActiveFileFreshness(activePath, fileContentRef.current)
           } else {
             mdpTrace('reopen-restore:fresh-render', {
               htmlRefLen: markdownRenderedHtmlRef.current.length,
               renderSourceLen: markdownRenderSourceRef.current.length
             })
             beginPreviewRestore()
+            if (hadSubpageReturnSnapshot && activePath) {
+              void validateRetainedActiveFileFreshness(activePath, fileContentRef.current)
+            }
           }
         } else {
           resetPreviewRestoreState()
@@ -7418,7 +8323,15 @@ export function ProjectEditor({
   }, [syncEditorToPreviewScroll])
 
   const syncPreviewScroll = useCallback(() => {
-    if (!previewVisibleRef.current) return
+    if (!shouldSyncPreviewScrollFromEditor({
+      isPreviewVisible: previewVisibleRef.current,
+      isEditorVisible: isMarkdownEditorVisibleRef.current,
+      isProgrammaticSyncSuppressed: false,
+      isRestoreSyncSuppressed: false,
+      previewRestorePhase: 'idle'
+    })) {
+      return
+    }
     const editor = editorRef.current
     const preview = previewRef.current
     if (!editor || !preview) return
@@ -7442,11 +8355,13 @@ export function ProjectEditor({
     }
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null
-      if (
-        suppressProgrammaticEditorPreviewSyncRef.current ||
-        suppressPreviewSyncOnRestoreRef.current ||
-        previewRestorePhaseRef.current !== 'idle'
-      ) {
+      if (!shouldSyncPreviewScrollFromEditor({
+        isPreviewVisible: previewVisibleRef.current,
+        isEditorVisible: isMarkdownEditorVisibleRef.current,
+        isProgrammaticSyncSuppressed: suppressProgrammaticEditorPreviewSyncRef.current,
+        isRestoreSyncSuppressed: suppressPreviewSyncOnRestoreRef.current,
+        previewRestorePhase: previewRestorePhaseRef.current
+      })) {
         return
       }
       syncPreviewScroll()
@@ -7527,14 +8442,34 @@ export function ProjectEditor({
       recordMarkdownSessionCacheDwell(root, filePath)
       return
     }
-    if (previewRestorePhaseRef.current !== 'idle') return
     const preview = previewRef.current
     if (!preview) return
     const startedAt = performance.now()
     const contentElement = preview.querySelector('.project-editor-preview-content') as HTMLElement | null
     const renderedHtml = markdownRenderedHtmlRef.current || contentElement?.innerHTML || ''
     const renderedHtmlSource = markdownRenderedHtmlRef.current ? 'state' : 'dom'
-    if (!renderedHtml) return
+    const captureDecision = canCaptureMarkdownSessionCache({
+      fileContent: fileContentRef.current,
+      renderedContent: markdownRenderedContentRef.current,
+      renderedHtmlLength: renderedHtml.length,
+      renderPending: markdownRenderPendingRef.current,
+      workerInFlight: markdownWorkerInFlightRef.current,
+      workerQueued: markdownWorkerQueuedRef.current,
+      hasPendingRenderTimer: markdownRenderTimerRef.current !== null,
+      hasPendingIdleApply: markdownIdleHandleRef.current !== null,
+      previewRestorePhase: previewRestorePhaseRef.current
+    })
+    if (!captureDecision.allow) {
+      perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_MD_CACHE_CAPTURE_SKIPPED, {
+        reason: captureDecision.reason,
+        captureReason: reason,
+        contentLen: fileContentRef.current.length,
+        renderedContentLen: markdownRenderedContentRef.current?.length ?? -1,
+        inFlight: markdownWorkerInFlightRef.current
+      })
+      return
+    }
+    const verifiedContent = markdownRenderedContentRef.current as string
 
     capturePreviewScrollMemoryRef.current()
     const key = getMarkdownSessionCacheKey(root, filePath)
@@ -7549,7 +8484,7 @@ export function ProjectEditor({
       key,
       rootPath: normalizePath(root),
       filePath: normalizePath(filePath),
-      content: fileContentRef.current,
+      content: verifiedContent,
       renderedHtml,
       imagePaths: [...markdownImagePaths],
       imageMap: { ...markdownImageMapRef.current },
@@ -7570,7 +8505,7 @@ export function ProjectEditor({
     markdownSessionCacheRenderRef.current = {
       key,
       filePath: normalizePath(filePath),
-      content: fileContentRef.current
+      content: verifiedContent
     }
     if (DEBUG_PROJECT_EDITOR) {
       debugLog('markdown-cache:capture', {
@@ -7725,24 +8660,32 @@ export function ProjectEditor({
 
   const handleEditorChange = useCallback((value?: string) => {
     if (value === undefined) return
+    if (applyingExternalContentRef.current) return
 	    if (DEBUG_PROJECT_EDITOR) {
 	      perfCountersRef.current.editorChange += 1
 	    }
 	    fileContentRef.current = value
+    if (jsonFormatErrorRef.current) {
+      jsonFormatErrorRef.current = null
+      setJsonFormatError(null)
+    }
 	    if (activeFilePathRef.current && isMarkdownPath(activeFilePathRef.current)) {
 	      markMarkdownSessionCacheStale(rootRef.current, activeFilePathRef.current)
 	    }
 	    scheduleMarkdownRender()
     const model = editorRef.current?.getModel()
     if (model && originalModelVersionRef.current !== null) {
-      const nextDirty = model.getAlternativeVersionId() !== originalModelVersionRef.current
+      const nextDirty = model.getAlternativeVersionId() !== originalModelVersionRef.current && value !== originalContentRef.current
       if (nextDirty !== dirtyRef.current) {
+        dirtyRef.current = nextDirty
         setIsDirty(nextDirty)
       }
       return
     }
-    if (!dirtyRef.current && value !== originalContentRef.current) {
-      setIsDirty(true)
+    const nextDirty = value !== originalContentRef.current
+    if (nextDirty !== dirtyRef.current) {
+      dirtyRef.current = nextDirty
+      setIsDirty(nextDirty)
     }
   }, [scheduleMarkdownRender])
 
@@ -8313,83 +9256,407 @@ export function ProjectEditor({
     }
   }, [])
 
-  useEffect(() => {
-    const root = rootRef.current
-    const filePath = activeFilePath
-    if (!root || !filePath || isBinary || isImage || isSqlite || largeFileState) return
+  const replaceEditorWithDiskContent = useCallback((
+    content: string,
+    currentRoot: string,
+    currentPath: string,
+    options: {
+      scheduleMarkdown: boolean
+      forceMarkdownRender?: boolean
+      immediateMarkdownRender?: boolean
+    }
+  ) => {
+    setExternalFileConflictState(null)
+    markMarkdownSessionCacheStale(currentRoot, currentPath)
+    markdownSessionCacheRenderRef.current = null
+    pendingMarkdownSessionCacheRestoreRef.current = null
 
-    void window.electronAPI.project.watchFile(root, filePath)
+    const editor = editorRef.current
+    const model = editor?.getModel()
+    const cursorPosition = editor?.getPosition() ?? null
+    const scrollTop = editor?.getScrollTop() ?? 0
+    const scrollLeft = editor?.getScrollLeft() ?? 0
+
+    // Update authoritative refs BEFORE pushing operations into Monaco so any
+    // synchronous model listener observes consistent clean state.
+    fileContentRef.current = content
+    originalContentRef.current = content
+    originalModelVersionRef.current = null
+    dirtyRef.current = false
+
+    if (model && editor) {
+      applyingExternalContentRef.current = true
+      try {
+        model.pushEditOperations(
+          [],
+          [{ range: model.getFullModelRange(), text: content }],
+          () => (cursorPosition ? [
+            {
+              range: {
+                startLineNumber: cursorPosition.lineNumber,
+                startColumn: cursorPosition.column,
+                endLineNumber: cursorPosition.lineNumber,
+                endColumn: cursorPosition.column
+              }
+            }
+          ] as unknown as import('monaco-editor').Selection[] : [])
+        )
+      } finally {
+        applyingExternalContentRef.current = false
+      }
+    }
+
+    if (!model || !editor) {
+      setFileContent(content)
+    } else {
+      // Monaco's live model and `fileContentRef.current` were already updated
+      // synchronously above (and `<Editor>` uses `defaultValue`, not `value`).
+      // Bump `markdownContentRev` so the stale-preview watchdog re-evaluates.
+      setMarkdownContentRev((rev) => rev + 1)
+    }
+    setOutlineContentSnapshot({ filePath: currentPath, content })
+    setIsDirty(false)
+    syncOriginalVersion()
+
+    if (cursorPosition && editor && model) {
+      const lineCount = model.getLineCount()
+      const safeLine = Math.min(cursorPosition.lineNumber, lineCount)
+      const maxColumn = model.getLineMaxColumn(safeLine)
+      const safeColumn = Math.min(cursorPosition.column, maxColumn)
+      editor.setPosition({ lineNumber: safeLine, column: safeColumn })
+    }
+    if (editor && (!isMarkdownPath(currentPath) || isMarkdownEditorVisibleRef.current)) {
+      editor.setScrollTop(scrollTop)
+      editor.setScrollLeft(scrollLeft)
+    }
+
+    if (isHtmlPath(currentPath)) {
+      void requestHtmlPreviewReload('external-change')
+    }
+    const changedJsonKind = resolveJsonFileKind(currentPath)
+    if (changedJsonKind) {
+      if (isJsonFormattedViewRef.current) {
+        void refreshJsonFormattedViewRef.current(content, currentPath, changedJsonKind)
+      } else if (!isJsonMinifiedBannerDismissedRef.current) {
+        const detection = detectMinifiedJson(content, changedJsonKind)
+        isJsonMinifiedBannerVisibleRef.current = detection.isMinified
+        setIsJsonMinifiedBannerVisible(detection.isMinified)
+      }
+    }
+
+    if (options.scheduleMarkdown && isMarkdownPath(currentPath)) {
+      scheduleMarkdownRender({
+        force: options.forceMarkdownRender,
+        immediate: options.immediateMarkdownRender
+      })
+    }
+  }, [requestHtmlPreviewReload, scheduleMarkdownRender, setExternalFileConflictState, syncOriginalVersion])
+
+  const applyExternalFileContent = useCallback((
+    content: string,
+    currentRoot: string,
+    currentPath: string,
+    source: 'watcher' | 'manual-refresh' | 'window-focus' | 'retained-reopen'
+  ): { replaced: boolean; wasDirty: boolean; deferredToBanner: boolean } => {
+    const wasDirty = dirtyRef.current
+    const decision = decideExternalContentSync({
+      source: source === 'manual-refresh' ? 'manual-refresh' : 'watcher',
+      isDirty: wasDirty,
+      originalContent: originalContentRef.current,
+      currentContent: fileContentRef.current,
+      diskContent: content
+    })
+    if (!decision.shouldReplaceEditorContent) {
+      if (wasDirty) {
+        const nextConflict = reconcileExternalConflictBannerState({
+          previous: externalFileConflictRef.current,
+          filePath: currentPath,
+          diskContent: content,
+          hasConflict: decision.shouldShowExternalConflictBanner
+        })
+        setExternalFileConflictState(nextConflict)
+        if (decision.shouldShowExternalConflictBanner) {
+          perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC, {
+            source,
+            outcome: 'deferred-dirty-banner',
+            wasDirty: true,
+            contentLen: content.length
+          })
+          return { replaced: false, wasDirty: true, deferredToBanner: true }
+        }
+      }
+      return { replaced: false, wasDirty, deferredToBanner: false }
+    }
+
+    replaceEditorWithDiskContent(content, currentRoot, currentPath, {
+      scheduleMarkdown: source !== 'manual-refresh' && isMarkdownPath(currentPath),
+      forceMarkdownRender: false,
+      immediateMarkdownRender: source === 'window-focus' || source === 'retained-reopen'
+    })
+
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC, {
+      source,
+      outcome: 'replaced-clean',
+      wasDirty: false,
+      contentLen: content.length
+    })
+    return { replaced: true, wasDirty, deferredToBanner: false }
+  }, [replaceEditorWithDiskContent, setExternalFileConflictState])
+
+  useEffect(() => {
+    applyExternalFileContentRef.current = applyExternalFileContent
+  }, [applyExternalFileContent])
+
+  const handleReloadFromExternalConflict = useCallback(async () => {
+    if (externalConflictReloadInFlightRef.current) return
+    const root = rootRef.current
+    const activePath = activeFilePathRef.current
+    if (!root || !activePath) return
+
+    externalConflictReloadInFlightRef.current = true
+    try {
+      const wasDirty = dirtyRef.current
+      const result = await window.electronAPI.project.readFile(root, activePath)
+      if (activeFilePathRef.current !== activePath || rootRef.current !== root) return
+      if (
+        result.success &&
+        !result.isBinary &&
+        !result.isImage &&
+        !result.isSqlite &&
+        !result.isPdf &&
+        !result.isEpub &&
+        !result.readOnly &&
+        !result.requiresOpenChoice
+      ) {
+        const latestDiskContent = result.content ?? ''
+        replaceEditorWithDiskContent(latestDiskContent, root, activePath, {
+          scheduleMarkdown: false
+        })
+        if (isMarkdownPath(activePath)) {
+          markdownImageMapRef.current = {}
+          setMarkdownImageMap({})
+          scheduleMarkdownRender({ force: true, immediate: true })
+        }
+        perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC, {
+          source: 'conflict-banner',
+          outcome: 'conflict-reloaded',
+          wasDirty,
+          contentLen: latestDiskContent.length
+        })
+      } else {
+        showStatus('error', result.error || t('projectEditor.refreshPreviewFailed'))
+      }
+    } catch {
+      showStatus('error', t('projectEditor.refreshPreviewFailed'))
+    } finally {
+      externalConflictReloadInFlightRef.current = false
+    }
+  }, [replaceEditorWithDiskContent, scheduleMarkdownRender, showStatus, t])
+
+  const handleKeepLocalOnExternalConflict = useCallback(() => {
+    const current = externalFileConflictRef.current
+    if (!current) return
+    setExternalFileConflictState({
+      ...current,
+      dismissed: true
+    })
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC, {
+      source: 'conflict-banner',
+      outcome: 'conflict-kept',
+      wasDirty: dirtyRef.current,
+      contentLen: current.diskContent.length
+    })
+  }, [setExternalFileConflictState])
+
+  const handleRefreshMarkdownPreview = useCallback(async () => {
+    if (markdownRefreshInFlightRef.current) return
+    const startedAt = performance.now()
+    const root = rootRef.current
+    const activePath = activeFilePathRef.current
+    if (!activePath || !isMarkdownPath(activePath)) return
+
+    markdownRefreshInFlightRef.current = true
+    try {
+      let diskChecked = false
+      let diskChanged = false
+      const wasDirty = dirtyRef.current
+      let promptedDirty = false
+      let userAction: 'clean-refresh' | 'reload-disk' | 'keep-local' = 'clean-refresh'
+
+      const canReadDisk = Boolean(
+        root &&
+        !isBinaryRef.current &&
+        !isImageRef.current &&
+        !isSqliteRef.current &&
+        !largeFileStateRef.current
+      )
+
+      let readDiskText: string | null = null
+      if (canReadDisk && root) {
+        diskChecked = true
+        try {
+          const result = await window.electronAPI.project.readFile(root, activePath)
+          if (activeFilePathRef.current !== activePath || rootRef.current !== root) return
+          if (
+            result.success &&
+            !result.isBinary &&
+            !result.isImage &&
+            !result.isSqlite &&
+            !result.isPdf &&
+            !result.isEpub &&
+            !result.readOnly &&
+            !result.requiresOpenChoice
+          ) {
+            readDiskText = result.content ?? ''
+          } else if (!result.success) {
+            showStatus('error', result.error || t('projectEditor.refreshPreviewFailed'))
+          }
+        } catch {
+          showStatus('error', t('projectEditor.refreshPreviewFailed'))
+        }
+      }
+
+      if (wasDirty) {
+        // Scheme R-C: when unsaved local edits exist, ALWAYS ask confirmation before
+        // touching the editor buffer, whether or not disk changed externally.
+        const diskDecision = readDiskText !== null
+          ? decideExternalContentSync({
+              source: 'manual-refresh',
+              isDirty: true,
+              originalContent: originalContentRef.current,
+              currentContent: fileContentRef.current,
+              diskContent: readDiskText
+            })
+          : null
+        const hasExternalDiskDivergence = Boolean(diskDecision?.diskDivergedFromBaseline)
+        promptedDirty = true
+        const confirmReload = await requestConfirm({
+          title: hasExternalDiskDivergence
+            ? t('projectEditor.refreshPreviewConfirm.conflictTitle')
+            : t('projectEditor.refreshPreviewConfirm.title'),
+          message: hasExternalDiskDivergence
+            ? t('projectEditor.refreshPreviewConfirm.messageConflict')
+            : t('projectEditor.refreshPreviewConfirm.messageLocalOnly'),
+          confirmText: t('projectEditor.refreshPreviewConfirm.reloadFromDisk'),
+          cancelText: t('projectEditor.refreshPreviewConfirm.keepLocalAndRefresh')
+        })
+        if (activeFilePathRef.current !== activePath || rootRef.current !== root) return
+
+        if (confirmReload) {
+          userAction = 'reload-disk'
+          let latestDiskText = readDiskText
+          // Re-read disk once more on confirm so writes during the modal pause are not missed.
+          if (canReadDisk && root) {
+            try {
+              const freshResult = await window.electronAPI.project.readFile(root, activePath)
+              if (activeFilePathRef.current !== activePath || rootRef.current !== root) return
+              if (
+                freshResult.success &&
+                !freshResult.isBinary &&
+                !freshResult.isImage &&
+                !freshResult.isSqlite &&
+                !freshResult.isPdf &&
+                !freshResult.isEpub &&
+                !freshResult.readOnly &&
+                !freshResult.requiresOpenChoice
+              ) {
+                latestDiskText = freshResult.content ?? ''
+              } else if (!freshResult.success) {
+                showStatus('error', freshResult.error || t('projectEditor.refreshPreviewFailed'))
+              }
+            } catch {
+              showStatus('error', t('projectEditor.refreshPreviewFailed'))
+            }
+          }
+          if (latestDiskText !== null && root) {
+            diskChanged = latestDiskText !== fileContentRef.current
+            replaceEditorWithDiskContent(latestDiskText, root, activePath, {
+              scheduleMarkdown: false
+            })
+            perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_EXTERNAL_FILE_SYNC, {
+              source: 'manual-refresh',
+              outcome: 'conflict-reloaded',
+              wasDirty: true,
+              contentLen: latestDiskText.length
+            })
+          }
+        } else {
+          userAction = 'keep-local'
+          if (readDiskText !== null && diskDecision) {
+            const nextConflict = reconcileExternalConflictBannerState({
+              previous: externalFileConflictRef.current,
+              filePath: activePath,
+              diskContent: readDiskText,
+              hasConflict: diskDecision.shouldShowExternalConflictBanner
+            })
+            setExternalFileConflictState(nextConflict)
+          }
+        }
+      } else if (readDiskText !== null && root) {
+        const syncResult = applyExternalFileContent(readDiskText, root, activePath, 'manual-refresh')
+        diskChanged = syncResult.replaced
+      }
+
+      markMarkdownSessionCacheStale(rootRef.current, activePath)
+      markdownSessionCacheRenderRef.current = null
+      pendingMarkdownSessionCacheRestoreRef.current = null
+      markdownImageMapRef.current = {}
+      setMarkdownImageMap({})
+      scheduleMarkdownRender({ force: true, immediate: true })
+
+      perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_MD_PREVIEW_REFRESH, {
+        diskChecked,
+        diskChanged,
+        wasDirty,
+        promptedDirty,
+        userAction,
+        forcedRender: true,
+        editorVisible: isMarkdownEditorVisibleRef.current,
+        durationMs: +(performance.now() - startedAt).toFixed(1)
+      })
+    } finally {
+      markdownRefreshInFlightRef.current = false
+    }
+  }, [
+    applyExternalFileContent,
+    replaceEditorWithDiskContent,
+    requestConfirm,
+    scheduleMarkdownRender,
+    setExternalFileConflictState,
+    showStatus,
+    t
+  ])
+
+  useEffect(() => {
+    const root = rootPath
+    const filePath = activeFilePath
+    if (!isOpen || !root || !filePath || isBinary || isImage || isSqlite || largeFileState) return
+
+    void window.electronAPI.project.watchFile(root, filePath, {
+      initialContent: fileContentRef.current
+    })
 
     const unsubscribe = window.electronAPI.project.onFileChanged((fullPath, changeType, content) => {
       const currentPath = activeFilePathRef.current
       const currentRoot = rootRef.current
       if (!currentPath || !currentRoot) return
 
-      const separator = currentRoot.includes('\\') ? '\\' : '/'
-      const expectedPath = currentRoot.endsWith(separator)
-        ? `${currentRoot}${currentPath}`
-        : `${currentRoot}${separator}${currentPath}`
-      const normalizeFullPath = (value: string) => value.replace(/[\\/]/g, '/')
-      if (normalizeFullPath(fullPath) !== normalizeFullPath(expectedPath)) return
+      if (!matchesWatchedProjectFile({
+        eventPath: fullPath,
+        rootPath: currentRoot,
+        relativePath: currentPath,
+        platform: window.electronAPI.platform
+      })) {
+        return
+      }
 
-	      if (changeType === 'changed' && content !== undefined) {
-	        if (content === fileContentRef.current) return
-	        markMarkdownSessionCacheStale(currentRoot, currentPath)
-	        markdownSessionCacheRenderRef.current = null
-	        pendingMarkdownSessionCacheRestoreRef.current = null
-
-	        const editor = editorRef.current
-        const model = editor?.getModel()
-        const cursorPosition = editor?.getPosition() ?? null
-        const scrollTop = editor?.getScrollTop() ?? 0
-        const scrollLeft = editor?.getScrollLeft() ?? 0
-
-        if (model && editor) {
-          model.pushEditOperations(
-            [],
-            [{ range: model.getFullModelRange(), text: content }],
-            () => (cursorPosition ? [
-              {
-                range: {
-                  startLineNumber: cursorPosition.lineNumber,
-                  startColumn: cursorPosition.column,
-                  endLineNumber: cursorPosition.lineNumber,
-                  endColumn: cursorPosition.column
-                }
-              }
-            ] as unknown as import('monaco-editor').Selection[] : [])
-          )
-        }
-
-        setFileContent(content)
-        fileContentRef.current = content
-        setOutlineContentSnapshot({ filePath: activeFilePathRef.current, content })
-        originalContentRef.current = content
-        originalModelVersionRef.current = null
-        setIsDirty(false)
-        syncOriginalVersion()
-
-        if (cursorPosition && editor && model) {
-          const lineCount = model.getLineCount()
-          const safeLine = Math.min(cursorPosition.lineNumber, lineCount)
-          const maxColumn = model.getLineMaxColumn(safeLine)
-          const safeColumn = Math.min(cursorPosition.column, maxColumn)
-          editor.setPosition({ lineNumber: safeLine, column: safeColumn })
-        }
-        if (editor) {
-          editor.setScrollTop(scrollTop)
-          editor.setScrollLeft(scrollLeft)
-        }
-
-        if (isHtmlPath(currentPath)) {
-          void requestHtmlPreviewReload('external-change')
-        }
-        scheduleMarkdownRender()
+      if (changeType === 'changed' && content !== undefined) {
+        applyExternalFileContentRef.current(content, currentRoot, currentPath, 'watcher')
         return
       }
 
       if (changeType === 'deleted') {
-        showStatus('error', t('projectEditor.fileDeletedExternally'))
+        showStatusRef.current('error', tRef.current('projectEditor.fileDeletedExternally'))
       }
     })
 
@@ -8397,7 +9664,7 @@ export function ProjectEditor({
       unsubscribe()
       void window.electronAPI.project.unwatchFile(root, filePath)
     }
-  }, [activeFilePath, isBinary, isImage, isSqlite, largeFileState, requestHtmlPreviewReload, scheduleMarkdownRender, showStatus, syncOriginalVersion, t])
+  }, [activeFilePath, isBinary, isImage, isOpen, isSqlite, largeFileState, rootPath])
 
   const handleSave = useCallback(async (source: SaveSource = 'toolbar') => {
     const targetPath = activeFilePathRef.current
@@ -8423,7 +9690,9 @@ export function ProjectEditor({
     }
     originalContentRef.current = content
     syncOriginalVersion()
+    dirtyRef.current = false
     setIsDirty(false)
+    setExternalFileConflictState(null)
     showStatus('success', t('projectEditor.saved'))
 	    if (DEBUG_PROJECT_EDITOR) {
 	      debugLog('save:success', { source, path: targetPath, bytes: content.length })
@@ -8801,6 +10070,7 @@ export function ProjectEditor({
         }
       },
       getEditorContent: () => fileContentRef.current,
+      isDirty: () => dirtyRef.current,
       setEditorContent: (content: string) => {
         const editor = editorRef.current
         const model = editor?.getModel()
@@ -9504,6 +10774,44 @@ export function ProjectEditor({
         await buildFileIndex()
         return true
       },
+      getJsonFormatState: () => {
+        const kind = resolveJsonFileKind(activeFilePathRef.current)
+        const formattedModel = formattedEditorRef.current?.getModel() ?? null
+        const formattedPos = formattedEditorRef.current?.getPosition() ?? null
+        return {
+          supported: Boolean(kind && !isBinaryRef.current && !isImageRef.current && !isSqliteRef.current && !largeFileStateRef.current),
+          kind,
+          canApply: canApplyFormattedJsonToFile(kind),
+          isDirty: dirtyRef.current,
+          isFormattedView: isJsonFormattedViewRef.current,
+          isFormatting: isJsonFormattingRef.current,
+          minifiedBannerVisible: isJsonMinifiedBannerVisibleRef.current && !isJsonMinifiedBannerDismissedRef.current,
+          formattedContent: jsonFormattedContentRef.current,
+          formattedLineCount: formattedModel ? formattedModel.getLineCount() : (jsonFormattedContentRef.current ? jsonFormattedContentRef.current.split(/\r\n|\n|\r/).length : 0),
+          formattedCursorLine: formattedPos?.lineNumber ?? null,
+          error: jsonFormatErrorRef.current,
+          staleDroppedCount: jsonFormatStaleDroppedCountRef.current,
+          emittedTraceEvents: [...jsonFormatEmittedTraceEventsRef.current]
+        }
+      },
+      toggleJsonFormattedView: (trigger = 'debug') => {
+        toggleJsonFormattedViewRef.current(trigger)
+      },
+      applyFormattedJsonToFile: async (trigger = 'debug') => {
+        return await applyFormattedJsonToFileRef.current(trigger)
+      },
+      triggerEditorUndo: () => {
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        editor.trigger('autotest', 'undo', null)
+        return true
+      },
+      setLocaleForAutotest: (nextLocale: 'en' | 'zh-CN') => {
+        if (!window.electronAPI?.debug?.autotest) return
+        updateLanguage(nextLocale)
+      },
+      getLocaleForAutotest: () => (localeRef.current === 'zh-CN' ? 'zh-CN' : 'en'),
     }
   }
 
@@ -9955,6 +11263,14 @@ export function ProjectEditor({
       if (dialog) return
       if (searchOpen) return
 
+      // Shift+Option+F (macOS) / Shift+Alt+F (Windows/Linux) — toggle JSON Formatted View
+      if (isJsonFormatSupportedRef.current && isJsonFormatShortcut(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        toggleJsonFormattedViewRef.current('shortcut')
+        return
+      }
+
       // Cmd/Ctrl+Shift+F — global content search (sidebar)
       const isGlobalSearch = (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'f'
       if (isGlobalSearch) {
@@ -10214,7 +11530,9 @@ export function ProjectEditor({
 	        updateHtmlPreviewScrollState(null)
 	        closeHtmlPreviewSearch()
 	        updateHtmlReaderState(null)
+        dirtyRef.current = false
         setIsDirty(false)
+        setExternalFileConflictState(null)
         originalContentRef.current = ''
         originalModelVersionRef.current = null
       }
@@ -10404,6 +11722,57 @@ export function ProjectEditor({
     if (!rootRef.current) return activeFilePath
     return `${rootRef.current.replace(/\\/g, '/')}/${activeFilePath}`
   }, [activeFilePath])
+
+  const jsonFormattedEditorPath = useMemo(
+    () => buildFormattedJsonEditorPath(editorPath),
+    [editorPath]
+  )
+  formattedEditorPathRef.current = jsonFormattedEditorPath
+
+  useEffect(() => {
+    if (!jsonFormattedEditorPath) return
+    const targetPath = jsonFormattedEditorPath
+    return () => {
+      window.setTimeout(() => {
+        const monaco = monacoRef.current
+        if (!monaco) return
+        if (isJsonFormattedViewRef.current && formattedEditorPathRef.current === targetPath) return
+        try {
+          const uri = monaco.Uri.parse(targetPath)
+          const model = monaco.editor.getModel(uri)
+          if (model && formattedEditorRef.current?.getModel() !== model) {
+            model.dispose()
+          }
+        } catch {
+          // ignore disposal races
+        }
+      }, 0)
+    }
+  }, [jsonFormattedEditorPath, isJsonFormattedViewActive])
+
+  const jsonFormatErrorMessage = useMemo(() => {
+    if (!jsonFormatError) return null
+    if (jsonFormatError.code === 'syntax-error') {
+      return t('projectEditor.jsonFormat.error.syntax', {
+        line: jsonFormatError.line ?? 1,
+        column: jsonFormatError.column ?? 1,
+        detail: jsonFormatError.detail ?? 'SyntaxError'
+      })
+    }
+    if (jsonFormatError.code === 'empty') {
+      return t('projectEditor.jsonFormat.error.empty')
+    }
+    if (jsonFormatError.code === 'too-large') {
+      return t('projectEditor.jsonFormat.error.tooLarge', {
+        size: formatFileSize(jsonFormatError.inputBytes ?? 0),
+        limit: formatFileSize(jsonFormatError.maxBytes ?? JSON_FORMAT_WORKER_MAX_BYTES)
+      })
+    }
+    if (jsonFormatError.code === 'timeout') {
+      return t('projectEditor.jsonFormat.error.timeout')
+    }
+    return t('projectEditor.jsonFormat.error.worker')
+  }, [jsonFormatError, t])
 
   const rootLabel = useMemo(() => {
     if (!rootPath) return t('projectEditor.rootDirectory')
@@ -11160,8 +12529,49 @@ export function ProjectEditor({
                   {isImage && <span className="project-editor-editor-binary">{t('projectEditor.imagePreview')}</span>}
                   {isSqlite && <span className="project-editor-editor-binary">{t('projectEditor.sqliteView')}</span>}
                   {isHtmlFile && !isImage && !isSqlite && !isBinary && <span className="project-editor-editor-binary">{t('projectEditor.htmlPreview')}</span>}
+                  {isJsonFormatting && (
+                    <span className="project-editor-editor-loading">
+                      {t('projectEditor.jsonFormat.formatting')}
+                      <span className="preview-loading-dots mini"><span /><span /><span /></span>
+                    </span>
+                  )}
+                  {isJsonFormattedViewActive && !isJsonFormatting && (
+                    <span className="project-editor-json-badge" data-testid="project-editor-json-formatted-badge">
+                      {t('projectEditor.jsonFormat.formattedBadge')}
+                    </span>
+                  )}
                   {!largeFileState && !isImage && !isSqlite && isBinary && <span className="project-editor-editor-binary">{t('projectEditor.binaryReadonly')}</span>}
                 </div>
+                {activeFilePath && isJsonFormatSupported && (
+                  <>
+                    <button
+                      type="button"
+                      className={`project-editor-action-btn project-editor-preview-toggle project-editor-json-toggle${isJsonFormattedViewActive ? ' active' : ''}`}
+                      data-testid="project-editor-json-format-toggle"
+                      aria-pressed={isJsonFormattedViewActive}
+                      title={t('projectEditor.jsonFormat.toggleTooltip', { key: jsonFormatShortcutLabel })}
+                      onClick={() => toggleJsonFormattedView('toolbar')}
+                    >
+                      {isJsonFormattedViewActive
+                        ? t('projectEditor.jsonFormat.closeFormattedView')
+                        : t('projectEditor.jsonFormat.openFormattedView')}
+                    </button>
+                    {isJsonFormattedViewActive && (
+                      <button
+                        type="button"
+                        className="project-editor-action-btn project-editor-preview-toggle project-editor-json-apply"
+                        data-testid="project-editor-json-format-apply"
+                        disabled={isJsonFormatting || !canApplyJsonFormat}
+                        title={canApplyJsonFormat
+                          ? t('projectEditor.jsonFormat.applyToFileTooltip')
+                          : t('projectEditor.jsonFormat.applyDisabledJsonl')}
+                        onClick={() => void applyFormattedJsonToFile('toolbar')}
+                      >
+                        {t('projectEditor.jsonFormat.applyToFile')}
+                      </button>
+                    )}
+                  </>
+                )}
                 {activeFilePath && isSourcePreviewFile && !isBinary && !isImage && !isSqlite && (
                   <button
                     className="project-editor-action-btn project-editor-preview-toggle"
@@ -11230,6 +12640,111 @@ export function ProjectEditor({
                       onClick={() => setMissingFileNotice(null)}
                     >
                       {t('projectEditor.closeNotice')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {activeFilePath && externalFileConflict && !externalFileConflict.dismissed && externalFileConflict.filePath === activeFilePath && (
+                <div
+                  className="project-editor-json-banner is-warning project-editor-external-conflict-banner"
+                  data-testid="project-editor-external-conflict-banner"
+                  role="alert"
+                >
+                  <div className="project-editor-json-banner-text">
+                    {t('projectEditor.externalConflict.message')}
+                  </div>
+                  <div className="project-editor-json-banner-actions">
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn primary"
+                      data-testid="project-editor-external-conflict-reload"
+                      onClick={() => void handleReloadFromExternalConflict()}
+                    >
+                      {t('projectEditor.externalConflict.reload')}
+                    </button>
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn"
+                      data-testid="project-editor-external-conflict-keep"
+                      onClick={handleKeepLocalOnExternalConflict}
+                    >
+                      {t('projectEditor.externalConflict.keep')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {activeFilePath && isJsonFormatSupported && jsonFormatErrorMessage && (
+                <div className="project-editor-json-banner is-error" data-testid="project-editor-json-error-banner" role="alert">
+                  <div className="project-editor-json-banner-text">
+                    {jsonFormatErrorMessage}
+                  </div>
+                  <div className="project-editor-json-banner-actions">
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn ghost"
+                      data-testid="project-editor-json-error-dismiss"
+                      onClick={() => {
+                        jsonFormatErrorRef.current = null
+                        setJsonFormatError(null)
+                      }}
+                    >
+                      {t('projectEditor.jsonFormat.dismissBanner')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {activeFilePath && isJsonFormatSupported && !isJsonFormattedViewActive && !jsonFormatErrorMessage && isJsonMinifiedBannerVisible && !isJsonMinifiedBannerDismissed && (
+                <div className="project-editor-json-banner is-minified-hint" data-testid="project-editor-json-minified-banner">
+                  <div className="project-editor-json-banner-text">
+                    {t('projectEditor.jsonFormat.minifiedBanner')}
+                  </div>
+                  <div className="project-editor-json-banner-actions">
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn primary"
+                      data-testid="project-editor-json-minified-banner-action"
+                      disabled={isJsonFormatting}
+                      onClick={() => void enterJsonFormattedView('banner')}
+                    >
+                      {t('projectEditor.jsonFormat.minifiedBannerAction')}
+                    </button>
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn ghost"
+                      data-testid="project-editor-json-minified-banner-dismiss"
+                      onClick={() => {
+                        isJsonMinifiedBannerDismissedRef.current = true
+                        setIsJsonMinifiedBannerDismissed(true)
+                      }}
+                    >
+                      {t('projectEditor.jsonFormat.dismissBanner')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {activeFilePath && isJsonFormattedViewActive && !jsonFormatErrorMessage && (
+                <div className="project-editor-json-banner is-formatted-info" data-testid="project-editor-json-formatted-banner">
+                  <div className="project-editor-json-banner-text">
+                    {t('projectEditor.jsonFormat.formattedNotice')}
+                  </div>
+                  <div className="project-editor-json-banner-actions">
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn primary"
+                      disabled={isJsonFormatting || !canApplyJsonFormat}
+                      title={canApplyJsonFormat
+                        ? t('projectEditor.jsonFormat.applyToFileTooltip')
+                        : t('projectEditor.jsonFormat.applyDisabledJsonl')}
+                      onClick={() => void applyFormattedJsonToFile('banner')}
+                    >
+                      {t('projectEditor.jsonFormat.applyToFile')}
+                    </button>
+                    <button
+                      type="button"
+                      className="project-editor-json-banner-btn"
+                      onClick={() => exitJsonFormattedView('banner')}
+                    >
+                      {t('projectEditor.jsonFormat.closeFormattedView')}
                     </button>
                   </div>
                 </div>
@@ -11471,77 +12986,139 @@ export function ProjectEditor({
                       ...(isSourcePreviewFile && !isMarkdownEditorVisible ? { display: 'none' } : {})
                     }}
                   >
-                    <Editor
-                      height="100%"
-                      width="100%"
-                      path={editorPath}
-                      saveViewState={false}
-                      language={editorLanguage}
-                      theme={ACTIVE_EDITOR_THEME}
-                      value={fileContent}
-                      onChange={handleEditorChange}
-                      onMount={(editor, monaco) => {
-                        editorRef.current = editor
-                        monacoRef.current = monaco
-                        editorScrollDisposableRef.current?.dispose()
-                        editorScrollDisposableRef.current = editor.onDidScrollChange(() => {
-                          if (DEBUG_PROJECT_EDITOR) {
-                            perfCountersRef.current.editorScroll += 1
+                    <div
+                      style={{
+                        flex: '1 1 0%',
+                        minHeight: 0,
+                        minWidth: 0,
+                        height: '100%',
+                        display: isJsonFormattedViewActive ? 'none' : 'block'
+                      }}
+                    >
+                      <Editor
+                        height="100%"
+                        width="100%"
+                        path={editorPath}
+                        saveViewState={false}
+                        language={editorLanguage}
+                        theme={ACTIVE_EDITOR_THEME}
+                        defaultValue={fileContent}
+                        onChange={handleEditorChange}
+                        onMount={(editor, monaco) => {
+                          editorRef.current = editor
+                          monacoRef.current = monaco
+                          const initialModel = editor.getModel()
+                          if (initialModel && initialModel.getValue() !== fileContentRef.current) {
+                            applyingExternalContentRef.current = true
+                            try {
+                              initialModel.setValue(fileContentRef.current)
+                            } finally {
+                              applyingExternalContentRef.current = false
+                            }
                           }
-                          if (suppressNextEditorScrollRef.current) {
-                            suppressNextEditorScrollRef.current = false
-                            return
-                          }
-                          if (
-                            previewVisibleRef.current &&
-                            !suppressProgrammaticEditorPreviewSyncRef.current &&
-                            !suppressPreviewSyncOnRestoreRef.current &&
-                            previewRestorePhaseRef.current === 'idle'
-                          ) {
-                            schedulePreviewSync()
-                          }
-                          const currentPath = activeFilePathRef.current
-                          const firstVisibleLine = editor.getVisibleRanges()?.[0]?.startLineNumber ?? null
-                          if (currentPath && typeof firstVisibleLine === 'number' && firstVisibleLine > 0) {
-                            fileFirstVisibleLineRef.current.set(getViewStateKey(currentPath), firstVisibleLine)
-                          }
-                          scheduleProjectStateSave()
-                        })
-                        editorCursorDisposableRef.current?.dispose()
-                        editorCursorDisposableRef.current = editor.onDidChangeCursorPosition(() => {
-                          if (DEBUG_PROJECT_EDITOR) {
-                            perfCountersRef.current.editorCursor += 1
-                          }
-                          scheduleProjectStateSave()
-                        })
-                        editorModelDisposableRef.current?.dispose()
-                        editorModelDisposableRef.current = editor.onDidChangeModel(() => {
-                          if (
-                            (pendingViewStateRef.current || pendingCursorRef.current) &&
-                            pendingViewStatePathRef.current === activeFilePathRef.current
-                          ) {
+                          editorScrollDisposableRef.current?.dispose()
+                          editorScrollDisposableRef.current = editor.onDidScrollChange(() => {
+                            if (DEBUG_PROJECT_EDITOR) {
+                              perfCountersRef.current.editorScroll += 1
+                            }
+                            if (suppressNextEditorScrollRef.current) {
+                              suppressNextEditorScrollRef.current = false
+                              return
+                            }
+                            if (
+                              previewVisibleRef.current &&
+                              !suppressProgrammaticEditorPreviewSyncRef.current &&
+                              !suppressPreviewSyncOnRestoreRef.current &&
+                              previewRestorePhaseRef.current === 'idle'
+                            ) {
+                              schedulePreviewSync()
+                            }
+                            const currentPath = activeFilePathRef.current
+                            const firstVisibleLine = editor.getVisibleRanges()?.[0]?.startLineNumber ?? null
+                            if (currentPath && typeof firstVisibleLine === 'number' && firstVisibleLine > 0) {
+                              fileFirstVisibleLineRef.current.set(getViewStateKey(currentPath), firstVisibleLine)
+                            }
+                            scheduleProjectStateSave()
+                          })
+                          editorCursorDisposableRef.current?.dispose()
+                          editorCursorDisposableRef.current = editor.onDidChangeCursorPosition(() => {
+                            if (DEBUG_PROJECT_EDITOR) {
+                              perfCountersRef.current.editorCursor += 1
+                            }
+                            scheduleProjectStateSave()
+                          })
+                          editorModelDisposableRef.current?.dispose()
+                          editorModelDisposableRef.current = editor.onDidChangeModel(() => {
+                            const currentModel = editor.getModel()
+                            if (currentModel && currentModel.getValue() !== fileContentRef.current) {
+                              applyingExternalContentRef.current = true
+                              try {
+                                currentModel.setValue(fileContentRef.current)
+                              } finally {
+                                applyingExternalContentRef.current = false
+                              }
+                            }
+                            if (
+                              (pendingViewStateRef.current || pendingCursorRef.current) &&
+                              pendingViewStatePathRef.current === activeFilePathRef.current
+                            ) {
+                              applyPendingViewState()
+                            }
+                            syncOriginalVersion()
+                          })
+                          editorSaveCommandIdRef.current = editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+                            void handleSaveRef.current('editor-shortcut')
+                          })
+                          if ((pendingViewStateRef.current || pendingCursorRef.current) && pendingViewStatePathRef.current === activeFilePath) {
                             applyPendingViewState()
                           }
                           syncOriginalVersion()
-                        })
-                        editorSaveCommandIdRef.current = editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-                          void handleSaveRef.current('editor-shortcut')
-                        })
-                        if ((pendingViewStateRef.current || pendingCursorRef.current) && pendingViewStatePathRef.current === activeFilePath) {
-                          applyPendingViewState()
-                        }
-                        syncOriginalVersion()
-                        setEditorMountTick((tick) => tick + 1)
-                      }}
-                      options={{
-                        fontSize: editorFontSize,
-                        minimap: { enabled: false },
-                        wordWrap: 'on',
-                        automaticLayout: true,
-                        scrollBeyondLastLine: false,
-                        padding: { top: 10, bottom: 10 }
-                      }}
-                    />
+                          setEditorMountTick((tick) => tick + 1)
+                        }}
+                        options={{
+                          fontSize: editorFontSize,
+                          minimap: { enabled: false },
+                          wordWrap: 'on',
+                          automaticLayout: true,
+                          scrollBeyondLastLine: false,
+                          padding: { top: 10, bottom: 10 }
+                        }}
+                      />
+                    </div>
+                    {isJsonFormattedViewActive && (
+                      <div className="project-editor-json-formatted-host" data-testid="project-editor-json-formatted-editor">
+                        <Editor
+                          height="100%"
+                          width="100%"
+                          path={jsonFormattedEditorPath}
+                          saveViewState={false}
+                          language="json"
+                          theme={ACTIVE_EDITOR_THEME}
+                          value={jsonFormattedContent}
+                          onMount={(formattedEditor, monaco) => {
+                            formattedEditorRef.current = formattedEditor
+                            monacoRef.current = monaco
+                            formattedEditor.onDidDispose(() => {
+                              if (formattedEditorRef.current === formattedEditor) {
+                                formattedEditorRef.current = null
+                              }
+                            })
+                            setFormattedEditorMountTick((tick) => tick + 1)
+                          }}
+                          options={{
+                            fontSize: editorFontSize,
+                            readOnly: true,
+                            domReadOnly: true,
+                            minimap: { enabled: false },
+                            wordWrap: 'on',
+                            folding: true,
+                            automaticLayout: true,
+                            scrollBeyondLastLine: false,
+                            padding: { top: 10, bottom: 10 }
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   {isMarkdownPreviewVisible && (
@@ -11567,21 +13144,20 @@ export function ProjectEditor({
                               ? t('projectEditor.disableCodeWrap')
                               : t('projectEditor.enableCodeWrap')}
                           </button>
-                          {isMarkdownEditorVisible && (
-                            <button
-                              className="project-editor-preview-refresh-btn"
-                              title={t('projectEditor.refreshPreview')}
-                              onClick={() => {
-                                markdownImageMapRef.current = {}
-                                setMarkdownImageMap({})
-                                scheduleMarkdownRender()
-                              }}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-                                <path d="M13.65 2.35a8 8 0 1 0 1.77 5.15.75.75 0 0 0-1.5-.1 6.5 6.5 0 1 1-1.45-4.15H10.5a.75.75 0 0 0 0 1.5h4a.75.75 0 0 0 .75-.75v-4a.75.75 0 0 0-1.5 0v2.15l-.1.1Z" />
-                              </svg>
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="project-editor-preview-refresh-btn"
+                            data-testid="project-editor-preview-refresh-btn"
+                            title={t('projectEditor.refreshPreview')}
+                            aria-label={t('projectEditor.refreshPreview')}
+                            onClick={() => {
+                              void handleRefreshMarkdownPreview()
+                            }}
+                          >
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                              <path d="M13.65 2.35a8 8 0 1 0 1.77 5.15.75.75 0 0 0-1.5-.1 6.5 6.5 0 1 1-1.45-4.15H10.5a.75.75 0 0 0 0 1.5h4a.75.75 0 0 0 .75-.75v-4a.75.75 0 0 0-1.5 0v2.15l-.1.1Z" />
+                            </svg>
+                          </button>
                         </div>
                         <PreviewSearchBar
                           ref={previewSearchRef}
@@ -11842,7 +13418,7 @@ export function ProjectEditor({
                             activeItem={outlineActiveItem}
                             isLoading={outlineLoading}
                             filePath={activeFilePath}
-                            editor={editorRef.current}
+                            editor={activeOutlineEditor}
                             initialScrollTop={(() => {
                               const key = getFileScrollKey(lastEditorScopeRef.current, activeFilePath)
                               return key ? outlineScrollTopRef.current.get(key) : undefined
@@ -11963,10 +13539,20 @@ export function ProjectEditor({
                 />
               )}
               <div className="project-editor-dialog-actions">
-                <button className="project-editor-dialog-btn" onClick={handleDialogCancel}>
+                <button
+                  type="button"
+                  className="project-editor-dialog-btn"
+                  data-testid="project-editor-dialog-cancel"
+                  onClick={handleDialogCancel}
+                >
                   {dialog.cancelText || t('common.cancel')}
                 </button>
-                <button className="project-editor-dialog-btn primary" onClick={handleDialogConfirm}>
+                <button
+                  type="button"
+                  className="project-editor-dialog-btn primary"
+                  data-testid="project-editor-dialog-confirm"
+                  onClick={handleDialogConfirm}
+                >
                   {dialog.confirmText || t('common.confirm')}
                 </button>
               </div>

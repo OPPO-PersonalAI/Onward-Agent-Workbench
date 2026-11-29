@@ -46,8 +46,8 @@ export function initializeFileIndexCacheBridge(): void {
       void api.invalidateFileIndex?.(event.cwd)
       return
     }
-    applyFsEvent(event.cwd, { added, removed })
-    if (added.length > 0 || removed.length > 0) {
+    const mutated = applyFsEvent(event.cwd, { added, removed })
+    if (mutated) {
       void api.invalidateFileIndex?.(event.cwd)
     }
   })
