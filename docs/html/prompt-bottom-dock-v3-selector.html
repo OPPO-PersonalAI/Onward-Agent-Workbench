@@ -1,0 +1,2440 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<!-- SPDX-FileCopyrightText: 2026 OPPO -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>底部停靠 Prompt 面板 · 标题行操作与无割裂发射条选型稿</title>
+<style>
+:root {
+  /* Document chrome (dark) */
+  --pg-bg: #0d0e11;
+  --pg-surface: #13151b;
+  --pg-card: #161820;
+  --pg-card-hover: #1b1e28;
+  --pg-line: #272a34;
+  --pg-line-strong: #393d4c;
+  --pg-text: #e9ebf2;
+  --pg-dim: #a4a9b8;
+  --pg-faint: #73788a;
+  --pg-acc: #7aa2f7;
+  --pg-good: #9ece6a;
+  --pg-warn: #e0af68;
+  --pg-bad: #f7768e;
+  --pg-vio: #bb9af7;
+  --toc-w: 262px;
+
+  /* App theme tokens aligned with src/App.css (dark) */
+  --bg-0: #101012;
+  --bg-1: #161618;
+  --bg-2: #1c1c1f;
+  --panel: #212124;
+  --border: #2c2c30;
+  --border-strong: #3a3a40;
+  --text-1: #e8e8ec;
+  --text-2: #b4b4bc;
+  --text-3: #8a8a94;
+  --accent: #8b8f98;
+  --success: #22c55e;
+  --rainbow-1: #5DADE2;
+  --rainbow-2: #2E56A5;
+  --rainbow-3: #E42328;
+  --rainbow-4: #F68C23;
+  --rainbow-5: #FFD100;
+  --rainbow-6: #1B9E4B;
+}
+
+/* Instant TOC jump: strictly NO scroll animation */
+html {
+  scroll-behavior: auto;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--pg-bg);
+  color: var(--pg-text);
+  font: 14px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+}
+
+a { color: var(--pg-acc); }
+
+code, kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+code {
+  background: #1d2029;
+  border: 1px solid #2b2f3c;
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: #cdd6ee;
+}
+
+/* ==================== Fixed Left TOC ==================== */
+nav.toc {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: var(--toc-w);
+  overflow-y: auto;
+  background: #101117;
+  border-right: 1px solid var(--pg-line);
+  padding: 20px 12px 24px;
+  display: flex;
+  flex-direction: column;
+  z-index: 40;
+}
+
+nav.toc .brand {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--pg-text);
+  padding: 0 10px 3px;
+}
+
+nav.toc .sub {
+  font-size: 11.5px;
+  color: var(--pg-faint);
+  padding: 0 10px 12px;
+  border-bottom: 1px solid var(--pg-line);
+  margin-bottom: 10px;
+}
+
+nav.toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1;
+}
+
+nav.toc li { margin: 2px 0; }
+
+nav.toc a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  color: var(--pg-dim);
+  text-decoration: none;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+nav.toc a:hover {
+  color: var(--pg-text);
+  background: #1a1d26;
+}
+
+nav.toc a.active {
+  color: var(--pg-acc);
+  border-left-color: var(--pg-acc);
+  background: rgba(122, 162, 247, 0.11);
+  font-weight: 600;
+}
+
+nav.toc .grp {
+  font-size: 10.5px;
+  color: var(--pg-faint);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  padding: 12px 10px 4px;
+}
+
+.toc-dot {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #353846;
+  border: 1px solid #4c5064;
+}
+
+.toc-dot.done {
+  background: var(--pg-good);
+  border-color: var(--pg-good);
+  box-shadow: 0 0 6px rgba(158, 206, 106, 0.45);
+}
+
+.toc-progress {
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toc-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--pg-dim);
+}
+
+.toc-progress-head b {
+  color: var(--pg-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.toc-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: #232631;
+  overflow: hidden;
+}
+
+.toc-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--pg-acc);
+  border-radius: 999px;
+}
+
+.toc-bar-fill.full {
+  background: var(--pg-good);
+}
+
+.toc-jump-reply {
+  display: block;
+  text-align: center;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(122, 162, 247, 0.45);
+  background: rgba(122, 162, 247, 0.14);
+  color: var(--pg-acc) !important;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  border-left: 1px solid rgba(122, 162, 247, 0.45) !important;
+}
+
+.toc-jump-reply.ready {
+  border-color: rgba(158, 206, 106, 0.6) !important;
+  background: rgba(158, 206, 106, 0.16);
+  color: var(--pg-good) !important;
+}
+
+main {
+  margin-left: var(--toc-w);
+  padding: 28px 42px 96px;
+  max-width: 1280px;
+}
+
+@media (max-width: 980px) {
+  nav.toc { display: none; }
+  main { margin-left: 0; padding: 18px 16px 72px; }
+}
+
+/* ==================== Headings & Prose ==================== */
+section {
+  scroll-margin-top: 16px;
+  padding-top: 4px;
+  margin-bottom: 40px;
+}
+
+h1 {
+  font-size: 25px;
+  margin: 0 0 8px;
+  line-height: 1.3;
+}
+
+h2 {
+  font-size: 19px;
+  margin: 0 0 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--pg-line);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+h2 .no {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(122, 162, 247, 0.15);
+  color: var(--pg-acc);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+h2 .status-tag {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--pg-line-strong);
+  background: var(--pg-card);
+  color: var(--pg-faint);
+}
+
+h2 .status-tag.picked {
+  border-color: rgba(158, 206, 106, 0.5);
+  background: rgba(158, 206, 106, 0.12);
+  color: var(--pg-good);
+}
+
+.lead {
+  color: var(--pg-dim);
+  margin: 0 0 14px;
+}
+
+.muted { color: var(--pg-dim); }
+.faint { color: var(--pg-faint); font-size: 12.5px; }
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--pg-line);
+  background: var(--pg-card);
+  color: var(--pg-dim);
+}
+
+.pill b { color: var(--pg-text); }
+.pill.acc  { border-color: rgba(122, 162, 247, .45); color: var(--pg-acc);  background: rgba(122, 162, 247, .09); }
+.pill.good { border-color: rgba(158, 206, 106, .45); color: var(--pg-good); background: rgba(158, 206, 106, .09); }
+.pill.warn { border-color: rgba(224, 175, 104, .45); color: var(--pg-warn); background: rgba(224, 175, 104, .09); }
+.pill.vio  { border-color: rgba(187, 154, 247, .45); color: var(--pg-vio);  background: rgba(187, 154, 247, .09); }
+
+.callout {
+  border: 1px solid var(--pg-line);
+  border-left: 3px solid var(--pg-acc);
+  background: #141722;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: var(--pg-dim);
+}
+
+.callout.good { border-left-color: var(--pg-good); background: #131914; }
+.callout .t { font-weight: 600; color: var(--pg-text); margin-bottom: 2px; }
+
+/* ==================== Live Panoramic Workbench ==================== */
+.workbench-box {
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-line-strong);
+  border-radius: 14px;
+  padding: 14px 16px 16px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+.wb-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--pg-line);
+  margin-bottom: 12px;
+}
+
+.wb-ctl {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--pg-dim);
+}
+
+.wb-ctl .k { color: var(--pg-faint); white-space: nowrap; }
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--pg-line-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #111218;
+}
+
+.seg button {
+  background: transparent;
+  border: 0;
+  color: var(--pg-dim);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg button + button { border-left: 1px solid var(--pg-line); }
+.seg button:hover { background: #1d202b; color: var(--pg-text); }
+.seg button.on { background: rgba(122, 162, 247, 0.2); color: var(--pg-acc); font-weight: 600; }
+
+.wb-ctl input[type=range] { width: 105px; accent-color: var(--pg-acc); }
+.wb-ctl .val { color: var(--pg-text); font-weight: 600; font-variant-numeric: tabular-nums; min-width: 40px; }
+
+.wb-actions-quick {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+
+.btn-doc {
+  padding: 4px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--pg-line-strong);
+  background: var(--pg-card);
+  color: var(--pg-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn-doc:hover { border-color: var(--pg-acc); color: var(--pg-acc); }
+.btn-doc.primary {
+  background: rgba(122, 162, 247, 0.2);
+  border-color: rgba(122, 162, 247, 0.55);
+  color: #cfe0ff;
+  font-weight: 600;
+}
+.btn-doc.primary:hover { background: rgba(122, 162, 247, 0.3); }
+.btn-doc.good {
+  background: rgba(158, 206, 106, 0.18);
+  border-color: rgba(158, 206, 106, 0.6);
+  color: var(--pg-good);
+  font-weight: 600;
+}
+
+/* ==================== App Mock Styles (Exact Dark Theme) ==================== */
+.stage-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.mock-dock {
+  display: flex;
+  flex-direction: row;
+  height: var(--h, 240px);
+  width: var(--dock-w, 100%);
+  min-width: 720px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: hidden;
+  font: 12px/1.35 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.mock-dock.light-theme,
+.mini-stage.light-theme {
+  --bg-0: #eef0f4;
+  --bg-1: #f5f6f8;
+  --bg-2: #ffffff;
+  --panel: #f7f8fa;
+  --border: #dcdfe6;
+  --border-strong: #c5cad6;
+  --text-1: #1f2329;
+  --text-2: #4e5664;
+  --text-3: #838b99;
+  --accent: #4c78d8;
+}
+
+.mock-dock button { font: inherit; color: inherit; cursor: pointer; }
+.mock-dock svg { display: block; }
+
+/* Left History */
+.m-hist {
+  flex: 0 0 168px;
+  width: 168px;
+  background: var(--bg-1);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.m-hist .hh {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-3);
+  display: flex;
+  justify-content: space-between;
+}
+
+.m-hist .hi {
+  display: flex;
+  gap: 7px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.m-hist .hi.editing {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-1));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.m-hist .hi i {
+  flex: 0 0 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 4px;
+  background: var(--c, transparent);
+  box-shadow: inset 0 0 0 1px var(--b, transparent);
+}
+
+.m-hist .hi div { min-width: 0; }
+.m-hist .hi b { display: block; color: var(--text-1); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-hist .hi span { display: block; color: var(--text-3); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Splitters */
+.m-split {
+  flex: 0 0 5px;
+  width: 5px;
+  position: relative;
+  background: var(--bg-2);
+}
+
+.m-split::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border);
+}
+
+.m-split.drag {
+  cursor: col-resize;
+  z-index: 8;
+}
+
+.m-split.drag::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 3px;
+  height: 36px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: rgba(122, 162, 247, 0.5);
+}
+
+.m-split.drag:hover::before,
+.m-split.drag.dragging::before {
+  background: var(--pg-acc);
+  width: 2px;
+  left: 1.5px;
+}
+
+.m-split.drag:hover::after,
+.m-split.drag.dragging::after {
+  background: var(--pg-acc);
+  height: 60px;
+}
+
+body.is-dragging { cursor: col-resize !important; user-select: none !important; }
+
+/* Center Editor */
+.m-editor {
+  flex: 1 1 0;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-2);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: meditor;
+}
+
+/* Title Row with inline right-side color tags + history actions */
+.m-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 11px;
+  border-bottom: 1px solid var(--border);
+  min-height: 34px;
+  flex-shrink: 0;
+  background: var(--bg-2);
+}
+
+.m-title-input {
+  flex: 1 1 80px;
+  min-width: 64px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-title-input.filled {
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.m-title-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Title-row style variants */
+.m-title-actions.ta-pill {
+  padding: 2px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-1) 65%, var(--bg-2));
+  gap: 3px;
+}
+
+.m-title-actions .t-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.m-title-actions .t-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
+.t-dot-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, transform 0.1s ease;
+}
+
+.t-dot-btn i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+.t-dot-btn:hover {
+  background: color-mix(in srgb, var(--c) 20%, transparent);
+}
+
+.t-dot-btn:active { transform: scale(0.92); }
+
+.t-act-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.t-act-btn.pri {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+  color: var(--text-1);
+}
+
+.t-act-btn.pri:hover {
+  background: color-mix(in srgb, var(--accent) 36%, var(--panel));
+}
+
+.t-act-btn.ghost:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-1);
+}
+
+.t-act-btn.icon-only {
+  width: 24px;
+  padding: 0;
+}
+
+/* Narrow editor responsive folding for Title-row actions (Option A) */
+@container meditor (max-width: 350px) {
+  .m-title-actions[data-narrow="fold"] .t-act-btn .lbl { display: none; }
+  .m-title-actions[data-narrow="fold"] .t-act-btn { width: 24px; padding: 0; }
+}
+
+.m-body {
+  flex: 1;
+  padding: 9px 11px;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  user-select: text;
+}
+
+/* ==================== NEW 2-Column Right Sender ==================== */
+.m-sender {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  height: 100%;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+/* Task Vertical Column (left inside sender, resizable) */
+.m-tasks {
+  flex: 0 0 var(--tw, 160px);
+  width: var(--tw, 160px);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 5px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  container-type: inline-size;
+  container-name: mtaskcol;
+}
+
+.m-task-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 24px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-2);
+  cursor: pointer;
+  gap: 6px;
+  overflow: hidden;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.m-task-item:hover { border-color: var(--t); color: var(--text-1); }
+.m-task-item.sel {
+  border-color: var(--t);
+  background: color-mix(in srgb, var(--t) 14%, var(--bg-2));
+  color: var(--text-1);
+}
+
+.m-task-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--success);
+}
+
+.m-task-num {
+  display: none;
+  flex: 1;
+  text-align: center;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.m-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.m-task-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: color-mix(in srgb, var(--t) 85%, var(--text-1));
+  background: color-mix(in srgb, var(--t) 16%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--t) 36%, transparent);
+}
+
+.m-task-item.sel .m-task-badge {
+  background: color-mix(in srgb, var(--t) 34%, var(--bg-1));
+  border-color: var(--t);
+  color: #fff;
+}
+
+.m-task-name {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.m-task-name.un { color: var(--text-3); font-style: italic; font-weight: 400; }
+
+.m-task-branch {
+  display: none;
+  flex: 0 1 auto;
+  max-width: 108px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--rainbow-1) 14%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--rainbow-1) 34%, transparent);
+  color: color-mix(in srgb, var(--rainbow-1) 82%, var(--text-1));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-task-cwd {
+  display: none;
+  flex: 0 1 auto;
+  max-width: 138px;
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.m-task-focus {
+  display: none;
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 38%, transparent);
+}
+
+@container mtaskcol (max-width: 79px) {
+  .m-tasks { padding: 6px; }
+  .m-task-item { padding: 0; justify-content: center; }
+  .m-task-row { display: none; }
+  .m-task-num { display: block; }
+}
+@container mtaskcol (min-width: 170px) {
+  .m-task-branch { display: inline-block; }
+}
+@container mtaskcol (min-width: 260px) {
+  .m-task-cwd, .m-task-focus { display: inline-block; }
+  .m-task-dot { display: none; }
+}
+
+/* ==================== Seam Transitions (Dimension 2) ==================== */
+.m-seam { flex: 0 0 0px; width: 0; position: relative; }
+.m-seam.seam-none { flex: 0 0 2px; width: 2px; }
+.m-seam.seam-short {
+  flex: 0 0 5px;
+  width: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.m-seam.seam-short::after {
+  content: '';
+  width: 1px;
+  height: 58%;
+  background: color-mix(in srgb, var(--border-strong) 65%, transparent);
+  border-radius: 1px;
+}
+.m-seam.seam-tone { flex: 0 0 0px; width: 0; }
+
+/* ==================== 5 Launcher Visual Styles (Dimension 1) ==================== */
+.m-launch-col {
+  flex: 0 0 38px;
+  width: 38px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  padding: 6px 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  container-type: size;
+  container-name: mlaunch;
+}
+
+.m-launch-col.bg-tone {
+  background: color-mix(in srgb, var(--bg-1) 52%, var(--panel));
+}
+
+.m-launch-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+}
+
+.m-lbtn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+  flex: 0 0 auto;
+  transition: background-color 0.13s ease, transform 0.08s ease, box-shadow 0.13s ease;
+}
+
+.m-lbtn:active { transform: scale(0.92); }
+
+/* --- Option 1A: Ghost Icon + Subtle Accent Bar --- */
+.ls-ghost-bar .m-lbtn::before {
+  content: '';
+  position: absolute;
+  right: 1px;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--c) 55%, transparent);
+  opacity: 0.65;
+  transition: opacity 0.13s ease, top 0.13s ease, bottom 0.13s ease;
+}
+.ls-ghost-bar .m-lbtn:hover {
+  background: color-mix(in srgb, var(--c) 18%, transparent);
+}
+.ls-ghost-bar .m-lbtn:hover::before {
+  opacity: 1;
+  top: 4px;
+  bottom: 4px;
+  background: var(--c);
+}
+
+/* --- Option 1B: Hero Primary + Pure Ghost Rest --- */
+.ls-hero-ghost .m-lbtn[data-primary="true"] {
+  background: color-mix(in srgb, var(--c) 30%, var(--bg-2));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  margin-bottom: 4px;
+}
+.ls-hero-ghost .m-lbtn[data-primary="true"]::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 6px;
+  right: 6px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border-strong) 70%, transparent);
+}
+.ls-hero-ghost .m-lbtn[data-primary="true"]:hover {
+  background: color-mix(in srgb, var(--c) 46%, var(--bg-2));
+}
+.ls-hero-ghost .m-lbtn:not([data-primary="true"]):hover {
+  background: color-mix(in srgb, var(--c) 18%, transparent);
+}
+
+/* --- Option 1C: Borderless Soft Tint --- */
+.ls-soft-tint .m-lbtn {
+  background: color-mix(in srgb, var(--c) 11%, transparent);
+  border-radius: 8px;
+}
+.ls-soft-tint .m-lbtn:hover {
+  background: color-mix(in srgb, var(--c) 26%, transparent);
+}
+
+/* --- Option 1D: Unified Seamless Dock (Single Subtle Well) --- */
+.ls-unified-dock .m-launch-rail {
+  width: 32px;
+  padding: 4px 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-1) 70%, transparent);
+  gap: 3px;
+}
+.ls-unified-dock .m-lbtn {
+  width: 28px;
+  height: 27px;
+  border-radius: 7px;
+}
+.ls-unified-dock .m-lbtn:hover {
+  background: color-mix(in srgb, var(--c) 24%, var(--panel));
+}
+
+/* --- Option 1E: Minimal Transparent + Tiny Color Dot Hint --- */
+.ls-minimal-dot .m-lbtn::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--c);
+  opacity: 0.85;
+}
+.ls-minimal-dot .m-lbtn:hover {
+  background: color-mix(in srgb, var(--text-1) 10%, transparent);
+}
+.ls-minimal-dot .m-lbtn:hover::after {
+  opacity: 1;
+  transform: scale(1.25);
+}
+
+/* Short panel compaction at 160px */
+@container mlaunch (max-height: 195px) {
+  .m-launch-col { padding: 3px 0; }
+  .m-launch-rail { gap: 3px; }
+  .m-lbtn { height: 24px; font-size: 13.5px; }
+}
+
+/* Old vs New indicator toast under workbench */
+.wb-status-bar {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: #141722;
+  border: 1px solid var(--pg-line);
+  font-size: 12.5px;
+  color: var(--pg-dim);
+}
+.wb-status-bar b { color: var(--pg-text); }
+
+/* ==================== Selectable Option Cards ==================== */
+.opt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.opt-grid.wide {
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+}
+
+.opt-card {
+  position: relative;
+  background: var(--pg-card);
+  border: 1.5px solid var(--pg-line);
+  border-radius: 12px;
+  padding: 13px 14px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.opt-card:hover {
+  border-color: var(--pg-line-strong);
+  background: var(--pg-card-hover);
+}
+
+.opt-card.selected {
+  border-color: var(--pg-acc);
+  background: #161d2e;
+  box-shadow: 0 0 0 1px rgba(122, 162, 247, 0.35), 0 6px 20px rgba(0, 0, 0, 0.28);
+}
+
+.opt-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.opt-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--pg-text);
+  line-height: 1.35;
+}
+
+.opt-key {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #232736;
+  color: var(--pg-dim);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.opt-card.selected .opt-key {
+  background: var(--pg-acc);
+  color: #0d111a;
+}
+
+.opt-radio {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--pg-line-strong);
+  color: var(--pg-faint);
+}
+
+.opt-card.selected .opt-radio {
+  border-color: rgba(158, 206, 106, 0.6);
+  background: rgba(158, 206, 106, 0.16);
+  color: var(--pg-good);
+}
+
+.opt-rec {
+  display: inline-block;
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(158, 206, 106, 0.14);
+  color: var(--pg-good);
+  border: 1px solid rgba(158, 206, 106, 0.35);
+  margin-left: 4px;
+  font-weight: 600;
+}
+
+/* Live interactive miniature preview inside each option card */
+.mini-stage {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  font: 12px/1.3 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  color: var(--text-2);
+}
+
+.mini-stage.tall {
+  height: 184px;
+}
+
+.mini-stage-tasks {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: center;
+}
+
+.opt-desc {
+  font-size: 12.5px;
+  color: var(--pg-dim);
+  margin: 0;
+  line-height: 1.55;
+}
+
+.opt-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: auto;
+}
+
+.opt-tag {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: #1d202b;
+  color: var(--pg-dim);
+  border: 1px solid #2a2e3d;
+}
+
+/* ==================== Auto-Generated Reply Composer ==================== */
+.reply-box {
+  background: var(--pg-surface);
+  border: 1.5px solid var(--pg-line-strong);
+  border-radius: 14px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.reply-box.is-ready {
+  border-color: rgba(158, 206, 106, 0.65);
+  box-shadow: 0 0 0 1px rgba(158, 206, 106, 0.2), 0 12px 28px rgba(0, 0, 0, 0.3);
+}
+
+.reply-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.reply-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px dashed var(--pg-line-strong);
+  background: var(--pg-card);
+  color: var(--pg-faint);
+  text-decoration: none;
+}
+
+.chk-chip.done {
+  border-style: solid;
+  border-color: rgba(158, 206, 106, 0.45);
+  background: rgba(158, 206, 106, 0.09);
+  color: var(--pg-good);
+}
+
+.reply-note-input {
+  width: 100%;
+  min-height: 54px;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid var(--pg-line-strong);
+  background: #101218;
+  color: var(--pg-text);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 11px;
+  outline: none;
+}
+
+.reply-note-input:focus {
+  border-color: var(--pg-acc);
+}
+
+.reply-output {
+  width: 100%;
+  min-height: 170px;
+  border-radius: 9px;
+  border: 1px solid var(--pg-line-strong);
+  background: #0b0c10;
+  color: #dfe6f6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+  padding: 12px 14px;
+  resize: vertical;
+  outline: none;
+}
+
+.reply-output.locked {
+  color: var(--pg-faint);
+  font-style: italic;
+}
+
+.reply-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.copy-btn {
+  padding: 8px 18px;
+  border-radius: 8px;
+  border: 1px solid rgba(158, 206, 106, 0.6);
+  background: rgba(158, 206, 106, 0.2);
+  color: var(--pg-good);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.copy-btn:hover:not(:disabled) {
+  background: rgba(158, 206, 106, 0.3);
+}
+
+.copy-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  border-color: var(--pg-line-strong);
+  background: var(--pg-card);
+  color: var(--pg-faint);
+}
+
+.copy-feedback {
+  font-size: 12.5px;
+  color: var(--pg-good);
+  font-weight: 600;
+}
+
+/* ==================== Tables & Meta ==================== */
+table.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+  font-size: 13px;
+}
+
+table.tbl th, table.tbl td {
+  border: 1px solid var(--pg-line);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+table.tbl th { background: #171922; color: #d5daea; font-weight: 600; }
+table.tbl td { background: #12141a; color: var(--pg-dim); }
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 5px 14px;
+  font-size: 13px;
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+
+.meta-grid div:nth-child(odd) { color: var(--pg-faint); }
+
+footer.note {
+  color: var(--pg-faint);
+  font-size: 12px;
+  margin-top: 18px;
+}
+</style>
+</head>
+<body>
+
+<nav class="toc" aria-label="目录">
+  <div class="brand">底部面板优化选型稿</div>
+  <div class="sub">标题行操作 + 无割裂发射条 · v3</div>
+  <ol>
+    <li><a href="#overview"><span>0. 改版思路与实时全景预览</span></a></li>
+    <li class="grp">请逐项挑选（共 5 项）</li>
+    <li><a href="#d1"><span>1. 发射按钮视觉风格</span><i class="toc-dot" data-dot="launcherStyle"></i></a></li>
+    <li><a href="#d2"><span>2. Task 与发射列过渡方式</span><i class="toc-dot" data-dot="seamStyle"></i></a></li>
+    <li><a href="#d3"><span>3. 标题行右侧操作样式</span><i class="toc-dot" data-dot="titleBarStyle"></i></a></li>
+    <li><a href="#d4"><span>4. 窄编辑区 / 编辑态折衷</span><i class="toc-dot" data-dot="narrowRule"></i></a></li>
+    <li><a href="#d5"><span>5. 右侧发送区默认总宽</span><i class="toc-dot" data-dot="defaultWidth"></i></a></li>
+    <li class="grp">自动生成回复</li>
+    <li><a href="#reply"><span>6. 汇总与自动生成回复</span></a></li>
+    <li><a href="#meta"><span>7. 文档信息与更新记录</span></a></li>
+  </ol>
+
+  <div class="toc-progress">
+    <div class="toc-progress-head">
+      <span>选型进度</span>
+      <b id="toc-count">0 / 5</b>
+    </div>
+    <div class="toc-bar-track"><div class="toc-bar-fill" id="toc-bar"></div></div>
+    <a href="#reply" class="toc-jump-reply" id="toc-jump-btn">查看自动生成的回复</a>
+  </div>
+</nav>
+
+<main>
+
+<!-- ================================ 0: Overview & Live Preview ================================ -->
+<section id="overview">
+  <h1>底部停靠 Prompt 面板 · 标题行操作与无割裂发射条选型稿</h1>
+  <p class="lead">
+    根据你的上手反馈，把<strong>「3 个颜色点 + 添加到历史」搬到编辑器标题行（Title）右侧</strong>，让右侧发送区瘦身为更轻盈的<strong>两竖列（可调宽 Task 列表 + 固定宽发射条）</strong>，并对发送按钮列重新做无割裂的视觉设计。请直接点击下方 5 组候选卡片做选择，<strong>上方实时面板会跟着同步变化，全部选完后第 6 节会自动生成确认回复</strong>。
+  </p>
+
+  <div class="callout good">
+    <div class="t">已定稿选择（v2 · 2026-11-29）</div>
+    最终选定组合并已完成源码与双层测试落地：<strong>1B 主发射柔和强调 + 其余纯幽灵（hero-ghost）</strong> · <strong>2A 无分隔线纯留白自然过渡（none）</strong> · <strong>3D 标题行右侧纯图标极简组（icons-only）</strong> · <strong>4C 所有宽度统一纯图标（always-icon）</strong> · <strong>5A 发送区默认总宽 200px / 最小 80px</strong>（左 / 右停靠保持原样不变）。
+  </div>
+
+  <div class="pills">
+    <span class="pill good">标题行空白充分利用：<b>零额外占行高</b>，颜色与历史语义天然归位</span>
+    <span class="pill acc">右侧发送区瘦身：<b>三列 → 两列</b>，最小宽从 122px 再降至 <b>80px</b>（+42px 给编辑区）</span>
+    <span class="pill vio">发送条去框化：<b>5 套视觉候选 × 3 种列间过渡</b>，消除割裂感</span>
+  </div>
+
+  <div class="workbench-box">
+    <div class="wb-bar">
+      <div class="wb-ctl">
+        <span class="k">Task 宽</span>
+        <div class="seg" data-wb="tw">
+          <button data-val="40">40px 编号</button>
+          <button data-val="160" class="on">160px 名称</button>
+          <button data-val="224">224px +分支</button>
+          <button data-val="320">320px 详尽</button>
+        </div>
+      </div>
+
+      <div class="wb-ctl">
+        <span class="k">高度</span>
+        <input type="range" id="wb-h" min="160" max="320" step="10" value="240">
+        <span class="val" id="wb-h-val">240px</span>
+      </div>
+
+      <div class="wb-ctl">
+        <span class="k">状态</span>
+        <div class="seg" data-wb="mode">
+          <button data-val="new" class="on">新建草稿</button>
+          <button data-val="edit">编辑历史</button>
+        </div>
+      </div>
+
+      <div class="wb-ctl">
+        <span class="k">编辑区</span>
+        <div class="seg" data-wb="editorNarrow">
+          <button data-val="0" class="on">常规宽度</button>
+          <button data-val="1">极窄模拟</button>
+        </div>
+      </div>
+
+      <div class="wb-ctl">
+        <span class="k">主题</span>
+        <div class="seg" data-wb="theme">
+          <button data-val="dark" class="on">暗色</button>
+          <button data-val="light">亮色</button>
+        </div>
+      </div>
+
+      <div class="wb-ctl">
+        <span class="k">语言</span>
+        <div class="seg" data-wb="lang">
+          <button data-val="zh" class="on">中文</button>
+          <button data-val="en">EN</button>
+        </div>
+      </div>
+
+      <div class="wb-actions-quick">
+        <button type="button" class="btn-doc primary" id="btn-pick-rec">一键试看推荐组合</button>
+        <button type="button" class="btn-doc" id="btn-reset-picks">清空选择</button>
+      </div>
+    </div>
+
+    <div class="stage-scroll">
+      <div class="mock-dock" id="live-dock" style="--h:240px;"></div>
+    </div>
+
+    <div class="wb-status-bar" id="wb-status">
+      <span>按住蓝色分隔条左右拖动可自由调节 Task 列宽；把鼠标移到下方候选卡片或上方预览按钮上体验真实悬停手感。</span>
+      <span class="faint" id="wb-dim-pill">Task 160px + 发射列 38px = 发送区 198px</span>
+    </div>
+  </div>
+</section>
+
+<!-- ================================ 1: Launcher Visual Style ================================ -->
+<section id="d1">
+  <h2>
+    <span class="no">01</span>
+    <span>右侧发射按钮列视觉风格（消除边框割裂感）</span>
+    <span class="status-tag" data-status="launcherStyle">未选择</span>
+  </h2>
+  <p class="muted">把鼠标直接滑过每张卡片里的 5 个图标按钮，对比「平时静默融合度」「主次辨识度」和「悬停反馈」。点击整张卡片即选中，并同步刷新顶部全景预览。</p>
+  <div class="opt-grid" id="grid-launcherStyle"></div>
+</section>
+
+<!-- ================================ 2: Seam Between Task & Launchers ================================ -->
+<section id="d2">
+  <h2>
+    <span class="no">02</span>
+    <span>Task 列与发射按钮列之间的过渡方式</span>
+    <span class="status-tag" data-status="seamStyle">未选择</span>
+  </h2>
+  <p class="muted">去掉通天 1px 硬边线后，两列之间如何自然衔接？对比无竖线留白、短竖线轻隔断与微弱底色阶差。</p>
+  <div class="opt-grid" id="grid-seamStyle"></div>
+</section>
+
+<!-- ================================ 3: Title Row Right Actions ================================ -->
+<section id="d3">
+  <h2>
+    <span class="no">03</span>
+    <span>标题行（Title）右侧：3 颜色点 + 添加到历史排布样式</span>
+    <span class="status-tag" data-status="titleBarStyle">未选择</span>
+  </h2>
+  <p class="muted">将 3 个颜色标记与历史操作放进标题行右侧，零占用额外高度。下面每张卡片同时展示了「新建态」与「编辑已有 Prompt 态」的真实排布。</p>
+  <div class="opt-grid wide" id="grid-titleBarStyle"></div>
+</section>
+
+<!-- ================================ 4: Narrow Editor & Edit-Mode Folding ================================ -->
+<section id="d4">
+  <h2>
+    <span class="no">04</span>
+    <span>编辑区变窄或编辑历史态时，标题行右侧的文字折衷规则</span>
+    <span class="status-tag" data-status="narrowRule">未选择</span>
+  </h2>
+  <p class="muted">当编辑区缩到接近最小宽度（约 240–340px，或打开图片附件列后），且编辑已有 Prompt 时右侧共有 6 个控件（3 色点 + 保存 + 另存为新 + 取消），需要决定文字标签怎么处理。</p>
+  <div class="opt-grid" id="grid-narrowRule"></div>
+</section>
+
+<!-- ================================ 5: Default Sender Width ================================ -->
+<section id="d5">
+  <h2>
+    <span class="no">05</span>
+    <span>两竖列发送区的默认总宽度</span>
+    <span class="status-tag" data-status="defaultWidth">未选择</span>
+  </h2>
+  <p class="muted">去掉中间 40px 颜色列后，右侧发送区只需 <code>Task 列宽 + 38px 发射列</code>（最小可一路拉窄至约 <code>80px</code>）。开箱默认给多大宽度最顺手？</p>
+  <div class="opt-grid" id="grid-defaultWidth"></div>
+</section>
+
+<!-- ================================ 6: Auto-Generated Reply ================================ -->
+<section id="reply">
+  <h2>
+    <span class="no">06</span>
+    <span>自动生成的回复（5 项全选后自动生成）</span>
+    <span class="status-tag" id="reply-ready-tag">等待完成 5 项选择</span>
+  </h2>
+
+  <div class="reply-box" id="reply-box">
+    <div class="reply-head">
+      <div>
+        <strong style="color:var(--pg-text);font-size:14.5px;">选择状态清单</strong>
+        <span class="faint" style="margin-left:8px;">点击未完成项可直接跳回对应章节</span>
+      </div>
+      <div class="reply-checklist" id="reply-checklist"></div>
+    </div>
+
+    <div>
+      <label for="extra-note" class="faint" style="display:block;margin-bottom:5px;">补充偏好或微调意见（可选，填完会实时合入下方生成的回复）：</label>
+      <textarea id="extra-note" class="reply-note-input" placeholder="例如：发射按钮的图标稍微大一点；左/右停靠保持不变；或某个颜色的微调建议……"></textarea>
+    </div>
+
+    <div>
+      <label for="reply-output" class="faint" style="display:block;margin-bottom:5px;">自动生成的回复内容（复制后直接发回对话，我将按此结果编码实现并重新编译测试）：</label>
+      <textarea id="reply-output" class="reply-output locked" readonly></textarea>
+    </div>
+
+    <div class="reply-actions">
+      <button type="button" class="copy-btn" id="btn-copy-reply" disabled>复制生成的回复</button>
+      <button type="button" class="btn-doc" id="btn-rec-from-reply">先填入推荐组合再微调</button>
+      <span class="copy-feedback" id="copy-feedback" role="status"></span>
+    </div>
+  </div>
+</section>
+
+<!-- ================================ 7: Document Meta ================================ -->
+<section id="meta">
+  <h2><span class="no">07</span><span>文档信息与更新记录</span></h2>
+  <div class="meta-grid">
+    <div>生成分支</div><div><code>master</code></div>
+    <div>对应提交</div><div><code>2652ae7</code>（含当前工作区 v2 三竖列实现）</div>
+    <div>应用版本</div><div><code>2.0.1</code></div>
+    <div>文档版本</div><div><code>v2</code></div>
+    <div>前序设计稿</div><div><code>docs/html/prompt-bottom-dock-vertical-columns.html</code>（v2）</div>
+  </div>
+
+  <table class="tbl" style="margin-top:14px;">
+    <thead>
+      <tr>
+        <th style="width:70px">版本</th>
+        <th style="width:110px">日期</th>
+        <th style="width:90px">分支</th>
+        <th>更新说明（只追加，不改写）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>v1</td>
+        <td>2026-11-29</td>
+        <td>master</td>
+        <td>初版选型交互稿：将 3 颜色点与添加到历史移入标题行右侧，右侧发送区精简为两竖列；提供 5 套去边框割裂发射按钮视觉候选、3 种列间过渡方案、4 套标题行排布候选与 5 项全选自动回复生成器。</td>
+      </tr>
+      <tr>
+        <td>v2</td>
+        <td>2026-11-29</td>
+        <td>master</td>
+        <td>记录最终选定组合（1B hero-ghost + 2A 无分隔线留白 + 3D/4C 标题行纯图标极简组 + 5A 发送区默认 200px / 最小 80px），并完成业务源码与配套单元测试、端到端自动化测试落地。</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <footer class="note">
+    本文件完全自包含（无外部依赖），主题颜色与控件尺寸对齐 <code>src/App.css</code> 与 <code>PromptNotebook.css</code>；支持暗色与亮色双主题实时切换预览。
+  </footer>
+</section>
+
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var TASKS = [
+    { id: 't1', name: 'Onward-Agent-Workbench', branch: 'master', cwd: '~/Projects/Onward-Agent-Workbench', active: true },
+    { id: 't2', name: 'git-diff-cache', branch: 'feat/cache-v2', cwd: '~/Projects/Onward-Agent-Workbench', active: false },
+    { id: 't3', name: null, branch: 'main', cwd: '~/workspace/scratch', active: false },
+    { id: 't4', name: 'api-server', branch: 'fix/auth-retry', cwd: '~/Projects/api-server', active: false },
+    { id: 't5', name: 'docs-site', branch: 'docs/v2-guide', cwd: '~/Projects/docs-site', active: false },
+    { id: 't6', name: '前端重构', branch: 'feat/bottom-dock', cwd: '~/Projects/web-console', active: false },
+    { id: 't7', name: null, branch: null, cwd: '~/Downloads', active: false },
+    { id: 't8', name: 'release-notes', branch: 'release/2.0.1', cwd: '~/Projects/release-tools', active: false }
+  ];
+  var SELECTED = { t1: true, t4: true };
+
+  var COLORS = [
+    { key: 'red', hex: '#e74c3c' },
+    { key: 'yellow', hex: '#f1c40f' },
+    { key: 'green', hex: '#27ae60' }
+  ];
+
+  var QA = [
+    { k: 'sendAndExecute', e: '🚀', c: 'var(--rainbow-2)', primary: true },
+    { k: 'execute',        e: '⚡', c: 'var(--rainbow-6)', primary: false },
+    { k: 'send',           e: '📤', c: 'var(--rainbow-1)', primary: false },
+    { k: 'sendAll',        e: '📣', c: 'var(--rainbow-3)', primary: false },
+    { k: 'queue',          e: '⏳', c: 'var(--rainbow-5)', primary: false }
+  ];
+
+  var IC = {
+    add: '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.25 2h1.5v5.25H14v1.5H8.75V14h-1.5V8.75H2v-1.5h5.25z"/></svg>',
+    save: '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.2 11.4 2.8 8l-1.06 1.06L6.2 13.5l8.06-8.06L13.2 4.38z"/></svg>',
+    cancel: '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.1 3 8 6.9 11.9 3 13 4.1 9.1 8l3.9 3.9-1.1 1.1L8 9.1 4.1 13 3 11.9 6.9 8 3 4.1z"/></svg>'
+  };
+
+  var I18N = {
+    zh: {
+      add: '添加到历史', addShort: '存历史', save: '保存', cancel: '取消', saveAsNew: '另存为新',
+      titlePh: '标题（可选）', editTitle: '重构 Git Diff 缓存层',
+      histHead: '历史记录', histCount: '5 条', unnamed: '未命名', activeTag: '焦点',
+      body: '1. 把三个颜色点与「添加到历史」移到标题行右侧，充分利用标题行水平空间；\n2. 取消发送按钮的硬框线，与 Task 列表自然融为一体。',
+      qa: { sendAndExecute: '发送并执行', execute: '执行', send: '仅发送', sendAll: '全部发送并执行', queue: '排队发送' },
+      hist: [
+        { t: '重构 Git Diff 缓存层', p: '先确认失效粒度和触发时机…', c: '#e74c3c' },
+        { t: '补全 Windows 自动化测试', p: '对照 .sh 补齐 .ps1…', c: null },
+        { t: '整理每日构建说明', p: '按发布模板汇总提交…', c: '#f1c40f' },
+        { t: '排查终端重绘闪烁', p: '先采集 trace 定位瓶颈…', c: '#27ae60' },
+        { t: '审查本周分支改动', p: '重点关注状态一致性…', c: null }
+      ]
+    },
+    en: {
+      add: 'Add to history', addShort: 'Save', save: 'Save', cancel: 'Cancel', saveAsNew: 'Save as new',
+      titlePh: 'Title (optional)', editTitle: 'Refactor Git Diff cache',
+      histHead: 'History', histCount: '5 items', unnamed: 'Unnamed', activeTag: 'Active',
+      body: '1. Move the 3 color tags and Add to History to the right of the Title row;\n2. Remove heavy button borders on the launcher rail so it blends naturally with the Task list.',
+      qa: { sendAndExecute: 'Send and execute', execute: 'Execute', send: 'Send only', sendAll: 'Send all & execute', queue: 'Queue' },
+      hist: [
+        { t: 'Refactor Git Diff cache', p: 'Confirm invalidation scope first…', c: '#e74c3c' },
+        { t: 'Complete Windows tests', p: 'Mirror .sh runners in .ps1…', c: null },
+        { t: 'Draft daily release notes', p: 'Summarize commits by area…', c: '#f1c40f' },
+        { t: 'Investigate terminal flicker', p: 'Capture trace before guessing…', c: '#27ae60' },
+        { t: 'Review weekly changes', p: 'Focus on state consistency…', c: null }
+      ]
+    }
+  };
+
+  // ==================== Option Definitions ====================
+  var DIMENSIONS = [
+    {
+      key: 'launcherStyle',
+      sectionId: 'd1',
+      shortName: '1. 发射按钮风格',
+      rec: 'hero-ghost',
+      options: [
+        {
+          id: 'ghost-bar',
+          code: '1A',
+          name: '无框幽灵 + 细色条',
+          cls: 'ls-ghost-bar',
+          desc: '彻底去掉按钮外框与默认底色，仅在图标右侧保留 2px 柔和预设色条；悬停时浮现轻盈色晕底块。',
+          tags: ['完全无边框', '保留颜色辨识', '极轻盈']
+        },
+        {
+          id: 'hero-ghost',
+          code: '1B',
+          name: '主发射柔和强调 + 其余纯幽灵',
+          cls: 'ls-hero-ghost',
+          rec: true,
+          desc: '仅最常用的 🚀「发送并执行」保留无描边的柔和底块作为视觉锚点，其余 4 个图标完全无框无底，悬停浮现微亮底色。',
+          tags: ['主次最分明', '无割裂框线', '防误点次操作']
+        },
+        {
+          id: 'soft-tint',
+          code: '1C',
+          name: '去描边柔和色块',
+          cls: 'ls-soft-tint',
+          desc: '去掉所有 1px 描边，仅保留克制的低饱和透明色块（约 11% 色晕）与圆角，悬停加深，手感圆润柔和。',
+          tags: ['去描边', '延续色彩记忆', '触控目标清晰']
+        },
+        {
+          id: 'unified-dock',
+          code: '1D',
+          name: '一体融合微槽底座',
+          cls: 'ls-unified-dock',
+          desc: '5 个无框图标放进一个无边框、略深于背景的圆角微槽中，心理上形成单一连续工具条，彻底告别零碎小方框。',
+          tags: ['整体感强', '类似 macOS 工具坞', '无零散边框']
+        },
+        {
+          id: 'minimal-dot',
+          code: '1E',
+          name: '纯透明极简 + 微色点',
+          cls: 'ls-minimal-dot',
+          desc: '按钮完全透明无底无框，仅在右下角点缀一颗 4px 主题色圆点；悬停时浮现统一中性淡底，极致安静耐看。',
+          tags: ['视觉干扰最低', '极简克制', '深浅主题皆宜']
+        }
+      ]
+    },
+    {
+      key: 'seamStyle',
+      sectionId: 'd2',
+      shortName: '2. 列间过渡方式',
+      rec: 'none',
+      options: [
+        {
+          id: 'none',
+          code: '2A',
+          name: '无分隔线，纯留白自然过渡',
+          rec: true,
+          desc: '去掉 Task 列与发射列之间的通天硬边线，两者共享同一面板底色，仅靠干净间距自然衔接，一体化感最强。',
+          tags: ['彻底去割裂', '空间最通透']
+        },
+        {
+          id: 'short',
+          code: '2B',
+          name: '居中短淡竖线',
+          desc: '不拉通顶部到底部，仅在中间画一条约 58% 高度的极淡细线，给视觉留一个含蓄的分区锚点而不割断画面。',
+          tags: ['轻度分区', '不生硬切断']
+        },
+        {
+          id: 'tone',
+          code: '2C',
+          name: '无竖线，微弱底色阶差',
+          desc: '完全不画线条，仅让发射列底色比 Task 列微沉 3% 左右，通过面而不是线区隔区域。',
+          tags: ['用面代线', '层次克制']
+        }
+      ]
+    },
+    {
+      key: 'titleBarStyle',
+      sectionId: 'd3',
+      shortName: '3. 标题行右侧样式',
+      rec: 'inline',
+      options: [
+        {
+          id: 'inline',
+          code: '3A',
+          name: '无外框轻量内联（色点 | 按钮）',
+          rec: true,
+          desc: '3 个颜色点与「添加到历史」直接平铺在标题行右侧，中间以一根 14px 淡竖线隔开，零外框冗余，与标题行最融合。',
+          tags: ['轻量无框', '文字一目了然', '贴合标题行']
+        },
+        {
+          id: 'pill',
+          code: '3B',
+          name: '一体化微胶囊（[ 色点 | 按钮 ]）',
+          desc: '用一个小巧的圆角微胶囊把 3 色点和历史按钮包成一组，强化「颜色用于标记存入历史」的整体语义。',
+          tags: ['强语义绑定', '视觉规整']
+        },
+        {
+          id: 'btn-first',
+          code: '3C',
+          name: '按钮在前、3 色点收尾',
+          desc: '把主按钮「添加到历史」放在靠左靠近输入焦点的位置，3 个颜色点收尾在标题行最右侧。',
+          tags: ['主动作更近', '无外框']
+        },
+        {
+          id: 'icons-only',
+          code: '3D',
+          name: '纯图标极简组（不占文字宽度）',
+          desc: '始终只放 3 个颜色点 + 纯图标按钮（+ / ✓ / ×），文字全部放入悬停提示，把标题行最大宽度留给长标题。',
+          tags: ['标题空间最大', '永不折行跳动']
+        }
+      ]
+    },
+    {
+      key: 'narrowRule',
+      sectionId: 'd4',
+      shortName: '4. 窄屏 / 编辑态规则',
+      rec: 'fold',
+      options: [
+        {
+          id: 'fold',
+          code: '4A',
+          name: '宽态带文字，窄于 350px 自动折为纯图标',
+          rec: true,
+          desc: '日常宽编辑区直接显示「添加到历史 / 保存」文字；仅在编辑区极窄（< 350px）或带附件时自动收敛为纯图标，始终保证标题栏单行可输入。',
+          tags: ['宽窄兼顾', '始终单行不换行']
+        },
+        {
+          id: 'short-new-icon-edit',
+          code: '4B',
+          name: '新建态短文案，编辑态全纯图标',
+          desc: '新建时用简短标签（「存历史」/「Save」），进入编辑态（6 控件）时全部走图标按钮，任何宽度下都不会挤占标题输入框。',
+          tags: ['编辑态最紧凑', '新建态易找']
+        },
+        {
+          id: 'always-icon',
+          code: '4C',
+          name: '所有宽度统一纯图标',
+          desc: '无论编辑区宽窄都不展示按钮文字，鼠标悬停查看完整提示与快捷键，样式绝对稳定零跳动。',
+          tags: ['视觉最统一', '零布局变化']
+        }
+      ]
+    },
+    {
+      key: 'defaultWidth',
+      sectionId: 'd5',
+      shortName: '5. 发送区默认总宽',
+      rec: '200',
+      options: [
+        {
+          id: '200',
+          code: '5A',
+          name: '默认 200px（Task 160px + 发射 38px）',
+          rec: true,
+          desc: '比旧版 240px 再省 40px 给编辑器，同时 Task 列依然有 160px（足够清晰显示常见任务名称）；最小可拖窄到 80px（40px 编号 + 38px 发射列）。',
+          tags: ['黄金平衡', '比现版省 40px', '最小 80px']
+        },
+        {
+          id: '240',
+          code: '5B',
+          name: '保持 240px（Task 200px + 发射 38px）',
+          desc: '沿用老配置默认值 240px：去掉中间列后，Task 列直接涨到 200px，开箱不仅看全名称还能直接展示 Git 分支胶囊！',
+          tags: ['开箱即见分支', '老配置零变化']
+        },
+        {
+          id: '160',
+          code: '5C',
+          name: '紧凑 160px（Task 120px + 发射 38px）',
+          desc: '极限把水平空间让给中间 Prompt 编辑区，开箱仍可显示大部分短 Task 名称，需要看分支/路径时随时向左拉宽。',
+          tags: ['编辑区最大化', '超紧凑']
+        }
+      ]
+    }
+  ];
+
+  // User selections (null = not yet picked by user)
+  var picks = {
+    launcherStyle: null,
+    seamStyle: null,
+    titleBarStyle: null,
+    narrowRule: null,
+    defaultWidth: null
+  };
+
+  // Preview state
+  var wb = {
+    h: 240,
+    tw: 160,
+    mode: 'new',
+    editorNarrow: false,
+    theme: 'dark',
+    lang: 'zh'
+  };
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+
+  function effectivePick(key) {
+    if (picks[key]) return picks[key];
+    for (var i = 0; i < DIMENSIONS.length; i++) {
+      if (DIMENSIONS[i].key === key) return DIMENSIONS[i].rec;
+    }
+    return null;
+  }
+
+  function findOpt(dimKey, optId) {
+    for (var i = 0; i < DIMENSIONS.length; i++) {
+      if (DIMENSIONS[i].key === dimKey) {
+        var opts = DIMENSIONS[i].options;
+        for (var j = 0; j < opts.length; j++) {
+          if (opts[j].id === optId) return opts[j];
+        }
+      }
+    }
+    return null;
+  }
+
+  // ==================== Reusable Piece Renderers ====================
+  function renderLauncherRailHTML(styleId, seamId, L, interactive) {
+    var opt = findOpt('launcherStyle', styleId);
+    var cls = opt ? opt.cls : 'ls-hero-ghost';
+    var colCls = 'm-launch-col ' + cls + (seamId === 'tone' ? ' bg-tone' : '');
+    var btns = QA.map(function (q) {
+      var lbl = L.qa[q.k];
+      return '<button type="button" class="m-lbtn" style="--c:' + q.c + '" ' +
+        (q.primary ? 'data-primary="true" ' : '') +
+        (interactive ? 'data-sim="qa:' + q.k + '" ' : '') +
+        'title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '">' + q.e + '</button>';
+    }).join('');
+    return '<div class="' + colCls + '"><div class="m-launch-rail">' + btns + '</div></div>';
+  }
+
+  function renderSeamHTML(seamId) {
+    return '<div class="m-seam seam-' + seamId + '" aria-hidden="true"></div>';
+  }
+
+  function renderTitleActionsHTML(styleId, narrowId, mode, L, interactive) {
+    var iconsOnly = styleId === 'icons-only' || narrowId === 'always-icon';
+    var editIconsOnly = iconsOnly || narrowId === 'short-new-icon-edit';
+    var addText = narrowId === 'short-new-icon-edit' ? L.addShort : L.add;
+
+    var dots = '<span class="t-dots">' + COLORS.map(function (c) {
+      return '<button type="button" class="t-dot-btn" style="--c:' + c.hex + '" ' +
+        (interactive ? 'data-sim="color:' + c.key + '" ' : '') +
+        'title="' + esc(mode === 'edit' ? L.save + ' (' + c.key + ')' : L.add + ' (' + c.key + ')') + '"><i></i></button>';
+    }).join('') + '</span>';
+
+    var btns;
+    if (mode === 'new') {
+      btns = '<button type="button" class="t-act-btn pri' + (iconsOnly ? ' icon-only' : '') + '" ' +
+        (interactive ? 'data-sim="add-hist" ' : '') +
+        'title="' + esc(L.add) + '">' + IC.add + (iconsOnly ? '' : '<span class="lbl">' + esc(addText) + '</span>') + '</button>';
+    } else {
+      btns =
+        '<button type="button" class="t-act-btn pri' + (editIconsOnly ? ' icon-only' : '') + '" ' +
+          (interactive ? 'data-sim="save-hist" ' : '') +
+          'title="' + esc(L.save) + '">' + IC.save + (editIconsOnly ? '' : '<span class="lbl">' + esc(L.save) + '</span>') + '</button>' +
+        '<button type="button" class="t-act-btn ghost icon-only" ' +
+          (interactive ? 'data-sim="save-new" ' : '') +
+          'title="' + esc(L.saveAsNew) + '">' + IC.add + '</button>' +
+        '<button type="button" class="t-act-btn ghost icon-only" ' +
+          (interactive ? 'data-sim="cancel-edit" ' : '') +
+          'title="' + esc(L.cancel) + '">' + IC.cancel + '</button>';
+    }
+
+    var sep = '<span class="t-sep" aria-hidden="true"></span>';
+    var inner = styleId === 'btn-first' ? (btns + sep + dots) : (dots + sep + btns);
+    var cls = 'm-title-actions' + (styleId === 'pill' ? ' ta-pill' : '');
+    var narrowAttr = narrowId === 'fold' ? ' data-narrow="fold"' : '';
+    return '<div class="' + cls + '"' + narrowAttr + '>' + inner + '</div>';
+  }
+
+  function renderTaskItemsHTML(count, L, interactive) {
+    var out = '';
+    for (var i = 0; i < count; i++) {
+      var t = TASKS[i];
+      var col = 'var(--rainbow-' + ((i % 6) + 1) + ')';
+      var sel = !!SELECTED[t.id];
+      out += '<div class="m-task-item' + (sel ? ' sel' : '') + '" style="--t:' + col + '" ' +
+        (interactive ? 'data-tid="' + t.id + '" ' : '') +
+        'title="Task ' + (i + 1) + (t.name ? ': ' + esc(t.name) : '') + '">' +
+        (t.active ? '<span class="m-task-dot" aria-hidden="true"></span>' : '') +
+        '<span class="m-task-num">' + (i + 1) + '</span>' +
+        '<span class="m-task-row">' +
+          '<span class="m-task-badge">' + (i + 1) + '</span>' +
+          '<span class="m-task-name' + (t.name ? '' : ' un') + '">' + esc(t.name || L.unnamed) + '</span>' +
+          (t.branch ? '<span class="m-task-branch">⎇ ' + esc(t.branch) + '</span>' : '') +
+          (t.cwd ? '<span class="m-task-cwd">' + esc(t.cwd) + '</span>' : '') +
+          (t.active ? '<span class="m-task-focus">' + esc(L.activeTag) + '</span>' : '') +
+        '</span></div>';
+    }
+    return out;
+  }
+
+  // ==================== Live Top Panoramic Workbench ====================
+  function renderLiveWorkbench() {
+    var dock = document.getElementById('live-dock');
+    if (!dock) return;
+    var L = I18N[wb.lang];
+    var launcherStyle = effectivePick('launcherStyle');
+    var seamStyle = effectivePick('seamStyle');
+    var titleBarStyle = effectivePick('titleBarStyle');
+    var narrowRule = effectivePick('narrowRule');
+
+    dock.className = 'mock-dock' + (wb.theme === 'light' ? ' light-theme' : '');
+    dock.style.setProperty('--h', wb.h + 'px');
+    dock.style.setProperty('--dock-w', wb.editorNarrow ? '720px' : '100%');
+
+    var histItems = L.hist.map(function (h, idx) {
+      var dot = h.c ? '--c:' + h.c : '--b:#484852';
+      return '<div class="hi' + (wb.mode === 'edit' && idx === 0 ? ' editing' : '') + '">' +
+        '<i style="' + dot + '"></i><div><b>' + esc(h.t) + '</b><span>' + esc(h.p) + '</span></div></div>';
+    }).join('');
+
+    var histCol = '<div class="m-hist"><div class="hh"><span>' + esc(L.histHead) + '</span><span>' + esc(L.histCount) + '</span></div>' + histItems + '</div>';
+
+    var titleText = wb.mode === 'edit' ? L.editTitle : L.titlePh;
+    var titleRow = '<div class="m-title-row">' +
+      '<div class="m-title-input' + (wb.mode === 'edit' ? ' filled' : '') + '">' + esc(titleText) + '</div>' +
+      renderTitleActionsHTML(titleBarStyle, narrowRule, wb.mode, L, true) +
+      '</div>';
+
+    var editorCol = '<div class="m-editor">' + titleRow + '<div class="m-body">' + esc(L.body) + '</div></div>';
+
+    var sender = '<div class="m-sender">' +
+      '<div class="m-tasks" style="--tw:' + wb.tw + 'px;">' + renderTaskItemsHTML(8, L, true) + '</div>' +
+      renderSeamHTML(seamStyle) +
+      renderLauncherRailHTML(launcherStyle, seamStyle, L, true) +
+      '</div>';
+
+    dock.innerHTML = histCol +
+      '<div class="m-split"></div>' +
+      editorCol +
+      '<div class="m-split drag" id="wb-resizer" title="按住左右拖动调节 Task 列宽"></div>' +
+      sender;
+
+    updateDimPill();
+    syncPresetBtns();
+  }
+
+  function updateDimPill() {
+    var seamW = effectivePick('seamStyle') === 'short' ? 5 : effectivePick('seamStyle') === 'none' ? 2 : 0;
+    var total = wb.tw + seamW + 38;
+    var pill = document.getElementById('wb-dim-pill');
+    if (pill) {
+      pill.textContent = 'Task ' + wb.tw + 'px + 发射列 38px = 右侧发送区 ' + total + 'px（最小可缩至 ~80px）';
+    }
+  }
+
+  function syncPresetBtns() {
+    var g = document.querySelector('.seg[data-wb="tw"]');
+    if (!g) return;
+    Array.prototype.forEach.call(g.querySelectorAll('button'), function (b) {
+      b.classList.toggle('on', Math.abs(parseInt(b.getAttribute('data-val'), 10) - wb.tw) <= 2);
+    });
+  }
+
+  // ==================== Render Selectable Option Grids ====================
+  function renderOptionGrids() {
+    var L = I18N[wb.lang];
+    var curSeam = effectivePick('seamStyle');
+    var curLauncher = effectivePick('launcherStyle');
+    var curNarrow = effectivePick('narrowRule');
+    var themeCls = wb.theme === 'light' ? ' light-theme' : '';
+
+    // Dim 1: Launcher styles
+    var g1 = document.getElementById('grid-launcherStyle');
+    g1.innerHTML = DIMENSIONS[0].options.map(function (opt) {
+      var isSel = picks.launcherStyle === opt.id;
+      var preview = '<div class="mini-stage tall' + themeCls + '">' +
+        '<div class="mini-stage-tasks">' + renderTaskItemsHTML(5, L, false) + '</div>' +
+        renderSeamHTML(curSeam) +
+        renderLauncherRailHTML(opt.id, curSeam, L, false) +
+        '</div>';
+      return cardWrapper('launcherStyle', opt, isSel, preview);
+    }).join('');
+
+    // Dim 2: Seam styles
+    var g2 = document.getElementById('grid-seamStyle');
+    g2.innerHTML = DIMENSIONS[1].options.map(function (opt) {
+      var isSel = picks.seamStyle === opt.id;
+      var preview = '<div class="mini-stage tall' + themeCls + '">' +
+        '<div class="mini-stage-tasks">' + renderTaskItemsHTML(5, L, false) + '</div>' +
+        renderSeamHTML(opt.id) +
+        renderLauncherRailHTML(curLauncher, opt.id, L, false) +
+        '</div>';
+      return cardWrapper('seamStyle', opt, isSel, preview);
+    }).join('');
+
+    // Dim 3: Title bar right actions (shows both New and Edit rows stacked!)
+    var g3 = document.getElementById('grid-titleBarStyle');
+    g3.innerHTML = DIMENSIONS[2].options.map(function (opt) {
+      var isSel = picks.titleBarStyle === opt.id;
+      var preview = '<div class="mini-stage' + themeCls + '" style="flex-direction:column;background:var(--bg-2);">' +
+        '<div class="m-title-row" style="padding:5px 8px 5px 10px;">' +
+          '<div class="m-title-input">' + esc(L.titlePh) + '</div>' +
+          renderTitleActionsHTML(opt.id, curNarrow, 'new', L, false) +
+        '</div>' +
+        '<div class="m-title-row" style="padding:5px 8px 5px 10px;border-bottom:0;background:color-mix(in srgb, var(--accent) 7%, var(--bg-2));">' +
+          '<div class="m-title-input filled">' + esc(L.editTitle) + '</div>' +
+          renderTitleActionsHTML(opt.id, curNarrow, 'edit', L, false) +
+        '</div>' +
+        '</div>';
+      return cardWrapper('titleBarStyle', opt, isSel, preview);
+    }).join('');
+
+    // Dim 4: Narrow editor rule
+    var g4 = document.getElementById('grid-narrowRule');
+    g4.innerHTML = DIMENSIONS[3].options.map(function (opt) {
+      var isSel = picks.narrowRule === opt.id;
+      var curTB = effectivePick('titleBarStyle');
+      var preview = '<div class="mini-stage' + themeCls + '" style="flex-direction:column;background:var(--bg-2);">' +
+        '<div style="padding:4px 10px;font-size:10.5px;color:var(--text-3);border-bottom:1px solid var(--border);">模拟极窄编辑区（260px · 编辑态）</div>' +
+        '<div style="width:260px;max-width:100%;container-type:inline-size;container-name:meditor;">' +
+          '<div class="m-title-row" style="border-bottom:0;padding:5px 6px 5px 8px;">' +
+            '<div class="m-title-input filled">' + esc(L.editTitle) + '</div>' +
+            renderTitleActionsHTML(curTB, opt.id, 'edit', L, false) +
+          '</div>' +
+        '</div>' +
+        '</div>';
+      return cardWrapper('narrowRule', opt, isSel, preview);
+    }).join('');
+
+    // Dim 5: Default width
+    var g5 = document.getElementById('grid-defaultWidth');
+    g5.innerHTML = DIMENSIONS[4].options.map(function (opt) {
+      var isSel = picks.defaultWidth === opt.id;
+      var tw = parseInt(opt.id, 10) - 40;
+      var barPct = Math.round((parseInt(opt.id, 10) / 360) * 100);
+      var preview = '<div class="mini-stage' + themeCls + '" style="padding:10px 12px;flex-direction:column;gap:6px;background:var(--bg-1);">' +
+        '<div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-2);"><span>Task 列 <b>' + tw + 'px</b></span><span>发射列 <b>38px</b></span></div>' +
+        '<div style="display:flex;height:14px;border-radius:4px;overflow:hidden;border:1px solid var(--border-strong);background:var(--bg-2);">' +
+          '<div style="width:' + Math.max(20, 100 - barPct) + '%;background:rgba(122,162,247,0.16);display:flex;align-items:center;justify-content:center;font-size:9.5px;color:#9cb8f8;">编辑区</div>' +
+          '<div style="width:' + Math.round(barPct * 0.78) + '%;background:rgba(158,206,106,0.24);border-left:1px solid var(--border-strong);"></div>' +
+          '<div style="flex:1;background:rgba(224,175,104,0.24);"></div>' +
+        '</div>' +
+        '</div>';
+      return cardWrapper('defaultWidth', opt, isSel, preview);
+    }).join('');
+  }
+
+  function cardWrapper(dimKey, opt, isSel, previewHTML) {
+    var recBadge = opt.rec ? '<span class="opt-rec">推荐</span>' : '';
+    var tags = (opt.tags || []).map(function (t) { return '<span class="opt-tag">' + esc(t) + '</span>'; }).join('');
+    return '<div class="opt-card' + (isSel ? ' selected' : '') + '" data-pick-dim="' + dimKey + '" data-pick-id="' + opt.id + '" role="radio" aria-checked="' + (isSel ? 'true' : 'false') + '" tabindex="0">' +
+      '<div class="opt-top">' +
+        '<div class="opt-title"><span class="opt-key">' + opt.code + '</span><span>' + esc(opt.name) + recBadge + '</span></div>' +
+        '<span class="opt-radio">' + (isSel ? '✓ 已选' : '选择') + '</span>' +
+      '</div>' +
+      previewHTML +
+      '<p class="opt-desc">' + esc(opt.desc) + '</p>' +
+      '<div class="opt-tags">' + tags + '</div>' +
+      '</div>';
+  }
+
+  // ==================== Auto-Generated Reply Logic ====================
+  function updateSelectionProgressAndReply() {
+    var doneCount = 0;
+    var total = DIMENSIONS.length;
+
+    DIMENSIONS.forEach(function (dim) {
+      var val = picks[dim.key];
+      var isDone = Boolean(val);
+      if (isDone) doneCount++;
+
+      // TOC dot
+      var dot = document.querySelector('.toc-dot[data-dot="' + dim.key + '"]');
+      if (dot) dot.classList.toggle('done', isDone);
+
+      // Section header tag
+      var st = document.querySelector('.status-tag[data-status="' + dim.key + '"]');
+      if (st) {
+        if (isDone) {
+          var opt = findOpt(dim.key, val);
+          st.textContent = '已选：' + opt.code + ' ' + opt.name;
+          st.classList.add('picked');
+        } else {
+          st.textContent = '未选择';
+          st.classList.remove('picked');
+        }
+      }
+    });
+
+    // TOC progress bar
+    var pct = Math.round((doneCount / total) * 100);
+    var countEl = document.getElementById('toc-count');
+    var barEl = document.getElementById('toc-bar');
+    var jumpBtn = document.getElementById('toc-jump-btn');
+    if (countEl) countEl.textContent = doneCount + ' / ' + total;
+    if (barEl) {
+      barEl.style.width = pct + '%';
+      barEl.classList.toggle('full', doneCount === total);
+    }
+    if (jumpBtn) {
+      jumpBtn.classList.toggle('ready', doneCount === total);
+      jumpBtn.textContent = doneCount === total ? '✅ 已全选 · 查看生成的回复' : '查看自动生成的回复（' + doneCount + '/' + total + '）';
+    }
+
+    // Checklist chips in section 6
+    var cl = document.getElementById('reply-checklist');
+    if (cl) {
+      cl.innerHTML = DIMENSIONS.map(function (dim) {
+        var val = picks[dim.key];
+        var opt = val ? findOpt(dim.key, val) : null;
+        return '<a href="#' + dim.sectionId + '" class="chk-chip' + (opt ? ' done' : '') + '">' +
+          (opt ? '✓ ' + dim.shortName + '：' + opt.code : '○ ' + dim.shortName + '（待选）') + '</a>';
+      }).join('');
+    }
+
+    var allDone = doneCount === total;
+    var replyBox = document.getElementById('reply-box');
+    var readyTag = document.getElementById('reply-ready-tag');
+    var outEl = document.getElementById('reply-output');
+    var copyBtn = document.getElementById('btn-copy-reply');
+
+    if (replyBox) replyBox.classList.toggle('is-ready', allDone);
+    if (copyBtn) copyBtn.disabled = !allDone;
+
+    if (!allDone) {
+      if (readyTag) {
+        readyTag.textContent = '还差 ' + (total - doneCount) + ' 项待选择';
+        readyTag.classList.remove('picked');
+      }
+      if (outEl) {
+        outEl.classList.add('locked');
+        outEl.value = '请先完成上方全部 5 项选择（已完成 ' + doneCount + ' / ' + total + ' 项），选完后此处会自动生成可直接复制发送的确认回复。';
+      }
+      return;
+    }
+
+    if (readyTag) {
+      readyTag.textContent = '✅ 5 项已全选 · 回复已自动生成';
+      readyTag.classList.add('picked');
+    }
+
+    var o1 = findOpt('launcherStyle', picks.launcherStyle);
+    var o2 = findOpt('seamStyle', picks.seamStyle);
+    var o3 = findOpt('titleBarStyle', picks.titleBarStyle);
+    var o4 = findOpt('narrowRule', picks.narrowRule);
+    var o5 = findOpt('defaultWidth', picks.defaultWidth);
+    var extra = (document.getElementById('extra-note')?.value || '').trim();
+
+    var lines = [
+      '我已看完底部停靠 Prompt 面板的选型稿，确认按以下组合实现（仅改底部停靠，左/右停靠保持不变）：',
+      '',
+      '1. 右侧发射按钮列风格：' + o1.code + ' · ' + o1.name + '（' + o1.id + '）',
+      '2. Task 列与发射列过渡方式：' + o2.code + ' · ' + o2.name + '（' + o2.id + '）',
+      '3. 标题行（Title）右侧操作区（3 颜色点 + 添加到历史 / 编辑态按钮）：' + o3.code + ' · ' + o3.name + '（' + o3.id + '）',
+      '4. 窄编辑区 / 编辑态文字规则：' + o4.code + ' · ' + o4.name + '（' + o4.id + '）',
+      '5. 右侧两竖列发送区默认总宽：' + o5.code + ' · ' + o5.name + '（默认 ' + o5.id + 'px，最小可缩至约 80px）'
+    ];
+    if (extra) {
+      lines.push('');
+      lines.push('补充要求：' + extra);
+    }
+    lines.push('');
+    lines.push('请按上述选择更新代码与对应测试，重新编译开发版并打开给我验收。');
+
+    if (outEl) {
+      outEl.classList.remove('locked');
+      outEl.value = lines.join('\n');
+    }
+  }
+
+  // ==================== Event Delegation ====================
+  document.addEventListener('click', function (e) {
+    // Pick option card
+    var card = e.target.closest('.opt-card[data-pick-dim]');
+    if (card) {
+      var dim = card.getAttribute('data-pick-dim');
+      var id = card.getAttribute('data-pick-id');
+      picks[dim] = id;
+      if (dim === 'defaultWidth') {
+        wb.tw = parseInt(id, 10) - 40;
+      }
+      renderOptionGrids();
+      renderLiveWorkbench();
+      updateSelectionProgressAndReply();
+      var opt = findOpt(dim, id);
+      var statusEl = document.getElementById('wb-status');
+      if (statusEl && opt) {
+        statusEl.firstElementChild.innerHTML = '已选择 <b>' + esc(opt.code + ' · ' + opt.name) + '</b>，上方全景预览已同步更新。';
+      }
+      return;
+    }
+
+    // Workbench segmented controls
+    var segBtn = e.target.closest('.seg[data-wb] button');
+    if (segBtn) {
+      var group = segBtn.closest('.seg[data-wb]');
+      var key = group.getAttribute('data-wb');
+      Array.prototype.forEach.call(group.querySelectorAll('button'), function (b) {
+        b.classList.toggle('on', b === segBtn);
+      });
+      var raw = segBtn.getAttribute('data-val');
+      if (key === 'tw') wb.tw = parseInt(raw, 10);
+      else if (key === 'editorNarrow') wb.editorNarrow = raw === '1';
+      else wb[key] = raw;
+      renderOptionGrids();
+      renderLiveWorkbench();
+      return;
+    }
+
+    // Interactive Task click inside live dock
+    var tItem = e.target.closest('#live-dock .m-task-item[data-tid]');
+    if (tItem) {
+      var tid = tItem.getAttribute('data-tid');
+      SELECTED[tid] = !SELECTED[tid];
+      renderLiveWorkbench();
+      return;
+    }
+
+    // Interactive buttons inside live dock
+    var sim = e.target.closest('#live-dock [data-sim]');
+    if (sim) {
+      var act = sim.getAttribute('data-sim');
+      var statusEl2 = document.getElementById('wb-status');
+      if (statusEl2) {
+        statusEl2.firstElementChild.innerHTML = '模拟触发操作：<b>' + esc(sim.getAttribute('title') || act) + '</b>';
+      }
+    }
+  });
+
+  // Keyboard accessibility for cards
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var card = e.target.closest('.opt-card[data-pick-dim]');
+    if (!card) return;
+    e.preventDefault();
+    card.click();
+  });
+
+  // Height range
+  var hSlider = document.getElementById('wb-h');
+  if (hSlider) {
+    hSlider.addEventListener('input', function () {
+      wb.h = parseInt(hSlider.value, 10);
+      document.getElementById('wb-h-val').textContent = wb.h + 'px';
+      renderLiveWorkbench();
+    });
+  }
+
+  // Extra note input live updates reply
+  var noteEl = document.getElementById('extra-note');
+  if (noteEl) {
+    noteEl.addEventListener('input', updateSelectionProgressAndReply);
+  }
+
+  // Quick buttons
+  function applyRecommended() {
+    DIMENSIONS.forEach(function (dim) { picks[dim.key] = dim.rec; });
+    wb.tw = parseInt(picks.defaultWidth, 10) - 40;
+    renderOptionGrids();
+    renderLiveWorkbench();
+    updateSelectionProgressAndReply();
+  }
+
+  document.getElementById('btn-pick-rec').addEventListener('click', applyRecommended);
+  document.getElementById('btn-rec-from-reply').addEventListener('click', applyRecommended);
+  document.getElementById('btn-reset-picks').addEventListener('click', function () {
+    DIMENSIONS.forEach(function (dim) { picks[dim.key] = null; });
+    renderOptionGrids();
+    renderLiveWorkbench();
+    updateSelectionProgressAndReply();
+  });
+
+  // Copy reply button
+  document.getElementById('btn-copy-reply').addEventListener('click', function () {
+    var outEl = document.getElementById('reply-output');
+    var fb = document.getElementById('copy-feedback');
+    if (!outEl || !outEl.value) return;
+    var text = outEl.value;
+    var done = function () {
+      if (fb) {
+        fb.textContent = '✓ 已复制到剪贴板，直接粘贴发给我即可';
+        setTimeout(function () { fb.textContent = ''; }, 3500);
+      }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        outEl.select();
+        document.execCommand('copy');
+        done();
+      });
+    } else {
+      outEl.select();
+      document.execCommand('copy');
+      done();
+    }
+  });
+
+  // Drag resizer for Task column inside live dock
+  var drag = null;
+  document.addEventListener('mousedown', function (e) {
+    var r = e.target.closest('#wb-resizer');
+    if (!r) return;
+    e.preventDefault();
+    var dock = document.getElementById('live-dock');
+    var maxTw = Math.max(40, Math.min(420, Math.floor(dock.getBoundingClientRect().width - 168 - 10 - 240 - 44)));
+    drag = { startX: e.clientX, startTw: wb.tw, maxTw: maxTw, el: r };
+    r.classList.add('dragging');
+    document.body.classList.add('is-dragging');
+  });
+
+  document.addEventListener('mousemove', function (e) {
+    if (!drag) return;
+    var next = Math.max(40, Math.min(drag.maxTw, Math.round(drag.startTw + (drag.startX - e.clientX))));
+    if (next === wb.tw) return;
+    wb.tw = next;
+    var col = document.querySelector('#live-dock .m-tasks');
+    if (col) {
+      col.style.setProperty('--tw', next + 'px');
+      col.style.width = next + 'px';
+      col.style.flexBasis = next + 'px';
+    }
+    updateDimPill();
+    syncPresetBtns();
+  });
+
+  document.addEventListener('mouseup', function () {
+    if (!drag) return;
+    drag.el.classList.remove('dragging');
+    document.body.classList.remove('is-dragging');
+    drag = null;
+  });
+
+  // Fixed TOC scroll highlight (instant jump, no animation)
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll('nav.toc ol a'));
+  var secs = tocLinks.map(function (a) { return document.querySelector(a.getAttribute('href')); });
+  function onScroll() {
+    var cur = secs[0];
+    secs.forEach(function (s) { if (s && s.getBoundingClientRect().top <= 140) cur = s; });
+    if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 4) cur = secs[secs.length - 1];
+    tocLinks.forEach(function (a) { a.classList.toggle('active', cur && a.getAttribute('href') === '#' + cur.id); });
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  // Initial render
+  renderOptionGrids();
+  renderLiveWorkbench();
+  updateSelectionProgressAndReply();
+  onScroll();
+})();
+</script>
+</body>
+</html>

@@ -4,7 +4,6 @@
  */
 
 import { useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect, memo, startTransition } from 'react'
-import { createPortal } from 'react-dom'
 import { Prompt, PromptSendRecord } from '../../types/electron'
 import type { TerminalBatchResult, TerminalInfo } from '../../types/prompt'
 import type { ResolvedLayout } from '../../utils/layout-mode'
@@ -371,9 +370,6 @@ export const PromptNotebook = memo(function PromptNotebook({
     await navigator.clipboard.writeText(text)
   }, [])
   const [editingPrompt, setEditingPrompt] = useState<Prompt | null>(null)
-  // Bottom dock: the row inside the Task sender column that hosts the editor actions.
-  // Set by PromptSender's ref callback; null in left/right docks.
-  const [editorActionsSlot, setEditorActionsSlot] = useState<HTMLDivElement | null>(null)
   const [appendContent, setAppendContent] = useState('')
   const [editorContent, setEditorContent] = useState('')
   const [editorTitle, setEditorTitle] = useState('')
@@ -2003,7 +1999,6 @@ export const PromptNotebook = memo(function PromptNotebook({
           ctxCurrentCwd={editorCwd}
           ctxCurrentBranch={editorBranch}
           ctxCurrentTaskTitle={editorTaskTitle}
-          editorActionsSlot={position === 'bottom' ? editorActionsSlot : null}
         />
 
         {position === 'bottom' && (
@@ -2023,6 +2018,7 @@ export const PromptNotebook = memo(function PromptNotebook({
           <PromptSender
             terminals={terminals}
             taskLayout={taskLayout}
+            dockPosition={position}
             tabId={tabId}
             hidden={hidden}
             activeTab={activeTab}
@@ -2036,8 +2032,8 @@ export const PromptNotebook = memo(function PromptNotebook({
             notice={inputNotice}
             onTerminalRename={onTerminalRename}
             onChangeWorkDir={onChangeWorkDir}
-            cardLabelLayout={position === 'bottom' ? 'stacked' : 'inline'}
-            editorActionsSlotRef={position === 'bottom' ? setEditorActionsSlot : undefined}
+            getTerminalBranch={getTerminalBranch}
+            cardLabelLayout={position === 'bottom' ? 'vertical-list' : 'inline'}
           />
         </div>
       </div>
@@ -2259,8 +2255,7 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
   ctxSendToTask,
   ctxCurrentCwd,
   ctxCurrentBranch,
-  ctxCurrentTaskTitle,
-  editorActionsSlot = null
+  ctxCurrentTaskTitle
 }: {
   tabId: string
   activeTab: boolean
@@ -2300,8 +2295,6 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
   ctxCurrentCwd: string | null
   ctxCurrentBranch: string | null
   ctxCurrentTaskTitle: string | null
-  /** Bottom dock: the Task sender row the editor actions are portaled into. */
-  editorActionsSlot?: HTMLElement | null
 }) {
   const { t } = useI18n()
   const [title, setTitle] = useState('')
@@ -3419,74 +3412,104 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
   )
 
   // Left/right docks: a footer row with text buttons below the inputs. Bottom dock: a
-  // compact row portaled into the Task sender column, between the Task cards and the
-  // send buttons; the primary action keeps a text label while the row is wide enough.
+  // compact icon-only inline strip on the right side of the title row (3 color tags +
+  // vertical divider + icon-only add / save / save-as-new / cancel), always icon-only
+  // across all editor widths so the title input keeps maximum room.
   const cancelLabel = t('common.cancel')
   const saveLabel = t('common.save')
   const saveAsNewLabel = t('promptNotebook.saveAsNew')
   const addToHistoryLabel = t('promptEditor.addToHistory')
   const saveShortcutTitle = t('promptNotebook.shortcutTitle', { shortcut: saveShortcutLabel })
   const saveAsShortcutTitle = t('promptNotebook.shortcutTitle', { shortcut: saveAsShortcutLabel })
-  const iconBtnClass = isBottomDock ? 'prompt-editor-btn is-icon' : 'prompt-editor-btn'
-  const labeledBtnClass = isBottomDock ? 'prompt-editor-btn is-labeled' : 'prompt-editor-btn'
-  const withIcon = (icon: React.ReactNode, label: string) => (
-    <>
-      {icon}
-      <span className="prompt-editor-btn-label">{label}</span>
-    </>
-  )
   const actionButtons = editingPrompt ? (
-    <>
-      <button
-        type="button"
-        className={`${iconBtnClass} prompt-editor-btn-cancel`}
-        data-action="cancel"
-        onClick={handleCancel}
-        title={cancelLabel}
-        aria-label={cancelLabel}
-      >
-        {isBottomDock ? ACTION_ICON_CANCEL : cancelLabel}
-      </button>
-      <button
-        type="button"
-        className={`${labeledBtnClass} prompt-editor-btn-submit`}
-        data-action="save"
-        onClick={() => handleSave(false)}
-        disabled={!hasContent}
-        title={isBottomDock ? `${saveLabel}\n${saveShortcutTitle}` : saveShortcutTitle}
-        aria-label={saveLabel}
-      >
-        {isBottomDock ? withIcon(ACTION_ICON_SAVE, saveLabel) : saveLabel}
-      </button>
-      <button
-        type="button"
-        className={`${iconBtnClass} prompt-editor-btn-submit`}
-        data-action="save-as-new"
-        onClick={() => handleSave(true)}
-        disabled={!hasContent}
-        title={isBottomDock ? `${saveAsNewLabel}\n${saveAsShortcutTitle}` : saveAsShortcutTitle}
-        aria-label={saveAsNewLabel}
-      >
-        {isBottomDock ? ACTION_ICON_ADD : saveAsNewLabel}
-      </button>
-    </>
+    isBottomDock ? (
+      <>
+        <button
+          type="button"
+          className="prompt-editor-btn is-icon prompt-editor-btn-submit"
+          data-action="save"
+          onClick={() => handleSave(false)}
+          disabled={!hasContent}
+          title={`${saveLabel}\n${saveShortcutTitle}`}
+          aria-label={saveLabel}
+        >
+          {ACTION_ICON_SAVE}
+        </button>
+        <button
+          type="button"
+          className="prompt-editor-btn is-icon prompt-editor-btn-cancel"
+          data-action="save-as-new"
+          onClick={() => handleSave(true)}
+          disabled={!hasContent}
+          title={`${saveAsNewLabel}\n${saveAsShortcutTitle}`}
+          aria-label={saveAsNewLabel}
+        >
+          {ACTION_ICON_ADD}
+        </button>
+        <button
+          type="button"
+          className="prompt-editor-btn is-icon prompt-editor-btn-cancel"
+          data-action="cancel"
+          onClick={handleCancel}
+          title={cancelLabel}
+          aria-label={cancelLabel}
+        >
+          {ACTION_ICON_CANCEL}
+        </button>
+      </>
+    ) : (
+      <>
+        <button
+          type="button"
+          className="prompt-editor-btn prompt-editor-btn-cancel"
+          data-action="cancel"
+          onClick={handleCancel}
+          title={cancelLabel}
+          aria-label={cancelLabel}
+        >
+          {cancelLabel}
+        </button>
+        <button
+          type="button"
+          className="prompt-editor-btn prompt-editor-btn-submit"
+          data-action="save"
+          onClick={() => handleSave(false)}
+          disabled={!hasContent}
+          title={saveShortcutTitle}
+          aria-label={saveLabel}
+        >
+          {saveLabel}
+        </button>
+        <button
+          type="button"
+          className="prompt-editor-btn prompt-editor-btn-submit"
+          data-action="save-as-new"
+          onClick={() => handleSave(true)}
+          disabled={!hasContent}
+          title={saveAsShortcutTitle}
+          aria-label={saveAsNewLabel}
+        >
+          {saveAsNewLabel}
+        </button>
+      </>
+    )
   ) : (
     <button
       type="button"
-      className={`${labeledBtnClass} prompt-editor-btn-submit`}
+      className={isBottomDock ? 'prompt-editor-btn is-icon prompt-editor-btn-submit' : 'prompt-editor-btn prompt-editor-btn-submit'}
       data-action="add-to-history"
       onClick={() => handleSubmit()}
       disabled={!hasContent}
       title={isBottomDock ? addToHistoryLabel : undefined}
       aria-label={addToHistoryLabel}
     >
-      {isBottomDock ? withIcon(ACTION_ICON_ADD, addToHistoryLabel) : addToHistoryLabel}
+      {isBottomDock ? ACTION_ICON_ADD : addToHistoryLabel}
     </button>
   )
   const actionsBar = (
     <div
-      className={isBottomDock ? 'prompt-editor-actions is-sender-row' : 'prompt-editor-actions'}
-      data-layout={isBottomDock ? 'sender-row' : 'row'}
+      className={isBottomDock ? 'prompt-editor-actions is-title-row' : 'prompt-editor-actions'}
+      data-layout={isBottomDock ? 'title-row' : 'row'}
       data-editing={editingPrompt ? 'true' : undefined}
       data-testid="prompt-editor-actions"
     >
@@ -3515,13 +3538,12 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
           )
         })}
       </div>
+      {isBottomDock && <div className="prompt-editor-actions-divider" aria-hidden="true" />}
       {isBottomDock ? <div className="prompt-editor-actions-buttons">{actionButtons}</div> : actionButtons}
     </div>
   )
 
-  // Portal target for the bottom dock. Until the sender column mounts its row (the
-  // first commit after a dock switch) nothing renders; the ref callback re-renders.
-  const actionsPlacement = resolvePromptEditorActionsPlacement(dockPosition, editorActionsSlot !== null)
+  const actionsPlacement = resolvePromptEditorActionsPlacement(dockPosition)
   useEffect(() => {
     perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_PROMPT_PANEL_EDITOR_ACTIONS_PLACEMENT, {
       tabId,
@@ -3568,6 +3590,7 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
             value={title}
             onChange={(e) => handleTitleChange(e.target.value)}
           />
+          {actionsPlacement === 'title-row' && actionsBar}
         </div>
         <div
           ref={editorRef}
@@ -3596,7 +3619,6 @@ const PromptEditorWithAppend = memo(function PromptEditorWithAppend({
       )}
       {isBottomDock && attachmentStrip}
       </div>
-      {actionsPlacement === 'sender-row' && editorActionsSlot && createPortal(actionsBar, editorActionsSlot)}
       {ctxMenu && (
         <PromptEditorContextMenu
           position={{ x: ctxMenu.x, y: ctxMenu.y }}

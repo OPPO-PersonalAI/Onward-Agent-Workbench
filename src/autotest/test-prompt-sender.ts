@@ -210,37 +210,44 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
     })
   }
 
-  // PS-02: the Task selector is the same shape as the Task grid.
-  // Read BOTH sides from real computed CSS rather than from the expected
-  // mapping: a table that agrees with itself proves nothing, and the failure
-  // mode we care about ("the grid moved to 4x2 and the selector stayed 2xN")
-  // only shows up when the two are compared directly.
+  // PS-02: bottom dock renders the 2-column seamless vertical sender (resizable Task
+  // list left + 2px gap + fixed 38px borderless hero-ghost command launcher rail right)
+  // with vertical single-column Task rows matching the Task grid order.
   if (!cancelled()) {
-    const api = getApi()!
-    const layout = api.getGridLayout()
-    const senderGrid = senderGridElement()
-    const taskGrid = visibleTaskGridElement()
-    const senderTracks = senderGrid ? readGridTracks(senderGrid) : null
-    const taskTracks = taskGrid ? readGridTracks(taskGrid) : null
-    const gridAutoFlow = senderGrid ? window.getComputedStyle(senderGrid).gridAutoFlow : null
-    const isRowFlow = typeof gridAutoFlow === 'string' && gridAutoFlow.startsWith('row')
-    const mirrored = senderTracks !== null
-      && taskTracks !== null
-      && senderTracks.columns === taskTracks.columns
-      && senderTracks.rows === taskTracks.rows
-    const apiAgrees = senderTracks !== null
-      && layout.columns === senderTracks.columns
-      && layout.rows === senderTracks.rows
-    _assert('PS-02-grid-layout-mirrors-task-grid', mirrored && apiAgrees && isRowFlow, {
-      dataLayout: taskGrid?.getAttribute('data-layout') ?? null,
-      layoutKind: layout.layoutKind,
-      senderTracks,
-      taskTracks,
-      apiColumns: layout.columns,
-      apiRows: layout.rows,
-      totalCards: layout.totalCards,
-      gridAutoFlow
-    })
+    const notebook = activeNotebookElement()
+    const sender = notebook?.querySelector<HTMLElement>('.prompt-sender') ?? null
+    const taskCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-task-column"]') ?? null
+    const slot = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-editor-actions-slot"]') ?? null
+    const actionsCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-actions-column"]') ?? null
+    const senderList = senderGridElement()
+    const cards = Array.from(senderList?.querySelectorAll<HTMLElement>('.prompt-sender-terminal') ?? [])
+    const gridCellIds = Array.from(
+      visibleTaskGridElement()?.querySelectorAll<HTMLElement>('.terminal-grid-cell') ?? []
+    ).map(cell => cell.dataset.terminalId ?? '')
+    const cardIds = cards.map(card => card.dataset.terminalId ?? '')
+    const cardRects = cards.map(card => card.getBoundingClientRect())
+    const singleColumnVertical = cardRects.every((rect, index) =>
+      index === 0 || (rect.top >= cardRects[index - 1].bottom - 1 && Math.abs(rect.left - cardRects[0].left) <= 1.5))
+    const tc = taskCol?.getBoundingClientRect() ?? null
+    const ac = actionsCol?.getBoundingClientRect() ?? null
+    const borderLeft = actionsCol ? Number.parseFloat(window.getComputedStyle(actionsCol).borderLeftWidth) || 0 : -1
+    const columnsOrdered = Boolean(tc && ac && !slot && tc.right <= ac.left + 3 && ac.left - tc.right >= 0.5 && borderLeft === 0)
+    const fixedRailLocked = Boolean(ac && Math.abs(ac.width - 38) <= 1.5)
+    const orderMatchesGrid = cardIds.length === gridCellIds.length
+      && cardIds.every((id, index) => id === gridCellIds[index])
+    _assert('PS-02-grid-layout-mirrors-task-grid',
+      sender?.getAttribute('data-sender-layout') === 'vertical-columns'
+        && columnsOrdered && fixedRailLocked && cards.length > 0 && singleColumnVertical && orderMatchesGrid,
+      {
+        senderLayout: sender?.getAttribute('data-sender-layout') ?? null,
+        columnsOrdered,
+        fixedRailLocked,
+        borderLeft,
+        singleColumnVertical,
+        cardIds,
+        gridCellIds,
+        widths: { task: tc ? Math.round(tc.width) : null, actions: ac ? Math.round(ac.width) : null }
+      })
   }
 
   // Drive the same card clicks a user makes, including their delayed toggle.
@@ -267,7 +274,8 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
     })
   }
 
-  // PS-05: Selection summary tracks the selected count
+  // PS-05: Selection state tracks selected cards directly in the bottom vertical list
+  // (the miniature grid swatch is only rendered in left/right docks and verified in PS-35).
   if (!cancelled()) {
     await repeat('PS-05-selection-summary', async () => {
       const api = getApi()!
@@ -278,15 +286,14 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
       const expectedActiveIds = cards.slice(0, expectedCount).map(card => card.id)
       expectedActiveIds.forEach(id => api.selectTerminal(id))
       const rendered = await waitFor('ps-selection-summary-rendered', () => activeNotebookElement()
-        ?.querySelectorAll('.prompt-sender-selection-cell.is-active').length === expectedCount, 3000, 40)
-      const cells = Array.from(activeNotebookElement()?.querySelectorAll<HTMLElement>('.prompt-sender-selection-cell') ?? [])
-      const indicatorCellIds = cells.map(cell => cell.dataset.terminalId ?? '')
-      const activeIndicatorIds = cells.filter(cell => cell.classList.contains('is-active')).map(cell => cell.dataset.terminalId ?? '')
-      return { ok: rendered && api.getSelectedCount() === expectedCount
+        ?.querySelectorAll('.prompt-sender-terminal.is-selected[aria-pressed="true"]').length === expectedCount, 3000, 40)
+      const selectedNodes = Array.from(activeNotebookElement()?.querySelectorAll<HTMLElement>('.prompt-sender-terminal.is-selected') ?? [])
+      const selectedDomIds = selectedNodes.map(node => node.dataset.terminalId ?? '')
+      const swatchAbsent = !activeNotebookElement()?.querySelector('.prompt-sender-selection-indicator')
+      return { ok: rendered && swatchAbsent && api.getSelectedCount() === expectedCount
         && api.getSelectedTerminalIds().join('|') === expectedActiveIds.join('|')
-        && indicatorCellIds.join('|') === cards.map(card => card.id).join('|')
-        && activeIndicatorIds.join('|') === expectedActiveIds.join('|'),
-        indicatorCellIds, activeIndicatorIds, expectedActiveIds }
+        && selectedDomIds.join('|') === expectedActiveIds.join('|'),
+        swatchAbsent, selectedDomIds, expectedActiveIds }
     })
     await clearSelection()
   }
@@ -476,8 +483,8 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
     }
   }
 
-  // PS-33b: side docks keep the one-line card label and the editor footer row; the
-  // bottom-dock pieces (stacked label, actions row in the sender column) are absent.
+  // PS-33b: side docks keep the one-line card label, mirrored Task grid, selection
+  // swatch, and editor footer row; bottom-dock vertical-column & title-row pieces are absent.
   if (!cancelled()) {
     const notebook = getLayoutNotebook()
     const card = notebook?.querySelector<HTMLElement>('.prompt-sender-terminal') ?? null
@@ -485,36 +492,31 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
     const detail = {
       leftDockPinned,
       inlineName: Boolean(card?.querySelector('.prompt-sender-terminal-name')),
-      stacked: Boolean(card?.querySelector('.prompt-sender-terminal-stack')),
-      senderSlot: Boolean(notebook?.querySelector('[data-testid="prompt-sender-editor-actions-slot"]')),
+      verticalRow: Boolean(card?.querySelector('.prompt-sender-terminal-row')),
+      inTitleRow: Boolean(actions?.closest('.prompt-editor-title-row')),
       actionsLayout: actions?.getAttribute('data-layout') ?? null,
       actionsInEditor: Boolean(actions?.closest('.prompt-editor'))
     }
-    _assert('PS-33b-side-dock-keeps-inline-label-and-footer', leftDockPinned && detail.inlineName && !detail.stacked
-      && !detail.senderSlot && detail.actionsLayout === 'row' && detail.actionsInEditor, detail)
+    _assert('PS-33b-side-dock-keeps-inline-label-and-footer', leftDockPinned && detail.inlineName && !detail.verticalRow
+      && !detail.inTitleRow && detail.actionsLayout === 'row' && detail.actionsInEditor, detail)
   }
 
-  // Return to the default bottom dock so the remaining cases run on the shipped layout.
-  if (!cancelled() && leftDockPinned && !await setDockPosition('bottom')) {
-    _assert('PS-33-editor-compressible-with-floor', false, { reason: 'could not restore the default bottom dock' })
-  }
-
-  // PS-34: every card sits on the rectangle its Task occupies in the grid,
-  // in the same DOM order as the Task array. This is the assertion that keeps
-  // drag-to-rearrange honest: reordering rewrites the Task array, and BOTH
-  // grids re-derive placement from it, so card N and grid cell N must always
-  // name the same terminal.
+  // PS-34: in side docks (left/right), every card sits on the rectangle its Task
+  // occupies in the grid, in the same DOM order as the Task array.
   if (!cancelled()) {
     const api = getApi()!
     const layout = api.getGridLayout()
     const senderGrid = senderGridElement()
+    const taskGrid = visibleTaskGridElement()
+    const senderTracks = senderGrid ? readGridTracks(senderGrid) : null
+    const taskTracks = taskGrid ? readGridTracks(taskGrid) : null
     const cards = senderGrid
       ? Array.from(senderGrid.querySelectorAll<HTMLElement>('.prompt-sender-terminal'))
       : []
     const cardIds = cards.map(card => card.dataset.terminalId ?? '')
     const slotIds = layout.slots.map(slot => slot.terminalId)
     const gridCellIds = Array.from(
-      visibleTaskGridElement()?.querySelectorAll<HTMLElement>('.terminal-grid-cell') ?? []
+      taskGrid?.querySelectorAll<HTMLElement>('.terminal-grid-cell') ?? []
     ).map(cell => cell.dataset.terminalId ?? '')
     const areas = cards.map(readGridArea)
     const areasMatch = areas.every((area, index) => {
@@ -525,21 +527,19 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
         && area.rowStart === slot.rowStart
         && area.rowSpan === slot.rowSpan
     })
-    // The grid can hold MORE cells than the selector shows only if the two
-    // disagree about the effective Task count, so compare the shared prefix
-    // and require the selector to cover every visible grid cell.
+    const tracksMatch = senderTracks !== null && taskTracks !== null
+      && senderTracks.columns === taskTracks.columns && senderTracks.rows === taskTracks.rows
     const orderMatchesGrid = cardIds.length === gridCellIds.length
       && cardIds.every((id, index) => id === gridCellIds[index])
     _assert(
       'PS-34-cards-mirror-grid-slots',
-      cards.length > 0 && areasMatch && orderMatchesGrid && cardIds.join('|') === slotIds.join('|'),
-      { cardIds, slotIds, gridCellIds, areas, slots: layout.slots }
+      leftDockPinned && cards.length > 0 && tracksMatch && areasMatch && orderMatchesGrid && cardIds.join('|') === slotIds.join('|'),
+      { leftDockPinned, senderTracks, taskTracks, cardIds, slotIds, gridCellIds, areas, slots: layout.slots }
     )
   }
 
-  // PS-35: the selection swatch beside the action buttons uses the same
-  // scale model — same tracks, same rectangles — so it reads as a miniature
-  // of the layout rather than a second, contradictory one.
+  // PS-35: in side docks (left/right), the selection swatch beside the action buttons
+  // uses the same scale model — same tracks, same rectangles — and reflects selection.
   if (!cancelled()) {
     const api = getApi()!
     const layout = api.getGridLayout()
@@ -560,94 +560,112 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
     })
     _assert(
       'PS-35-selection-indicator-mirrors-layout',
-      tracks !== null
+      leftDockPinned
+        && tracks !== null
         && tracks.columns === layout.columns
         && tracks.rows === layout.rows
         && cells.length === layout.slots.length
         && areasMatch,
-      { tracks, apiColumns: layout.columns, apiRows: layout.rows, cells: cells.length }
+      { leftDockPinned, tracks, apiColumns: layout.columns, apiRows: layout.rows, cells: cells.length }
     )
   }
 
-  // PS-36: bottom dock (stacked label). A slot too narrow for a name keeps only the
-  // position number; a wide slot shows "Task N" above the name. Both branches are
-  // asserted from a real layout pass — the grid is temporarily forced narrow and then
-  // wide, because the panel width alone cannot reach both sides of the threshold in
-  // one run. The override is reverted before the assertion returns.
+  // Return to the default bottom dock so the remaining cases run on the shipped 3-column layout.
+  if (!cancelled() && leftDockPinned && !await setDockPosition('bottom')) {
+    _assert('PS-33-editor-compressible-with-floor', false, { reason: 'could not restore the default bottom dock' })
+  }
+
+  // PS-36: bottom dock vertical Task column progressive disclosure across width tiers:
+  // 40px (number only), 144px (name row), 336px (full detail with compact cwd), with a
+  // uniform green underline below the active Task's number across every width.
   if (!cancelled()) {
-    const senderGrid = senderGridElement()
-    const firstCard = senderGrid?.querySelector<HTMLElement>('.prompt-sender-terminal') ?? null
-    const stack = firstCard?.querySelector<HTMLElement>('.prompt-sender-terminal-stack') ?? null
-    const numberOnly = firstCard?.querySelector<HTMLElement>('.prompt-sender-terminal-number-only') ?? null
-    const positionLong = firstCard?.querySelector<HTMLElement>('.prompt-sender-terminal-position-long') ?? null
-    if (senderGrid && firstCard && stack && numberOnly && positionLong) {
-      const originalWidth = senderGrid.style.width
+    const notebook = activeNotebookElement()
+    const taskCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-task-column"]') ?? null
+    const cards = Array.from(taskCol?.querySelectorAll<HTMLElement>('.prompt-sender-terminal') ?? [])
+    const activeCard = cards.find(card => card.classList.contains('is-active-terminal')) ?? cards[0] ?? null
+    const row = activeCard?.querySelector<HTMLElement>('.prompt-sender-terminal-row') ?? null
+    const badge = activeCard?.querySelector<HTMLElement>('.prompt-sender-terminal-badge') ?? null
+    const numberOnly = activeCard?.querySelector<HTMLElement>('.prompt-sender-terminal-number-only') ?? null
+    const cwdEl = activeCard?.querySelector<HTMLElement>('.prompt-sender-terminal-cwd') ?? null
+    if (taskCol && activeCard && row && badge && numberOnly) {
+      const originalWidth = taskCol.style.width
+      const originalFlex = taskCol.style.flex
       const restored: boolean[] = []
-      const shown = (element: HTMLElement) => window.getComputedStyle(element).display !== 'none'
-      const measure = async (width: string) => {
-        senderGrid.style.width = width
-        // Two frames: one for the style change to land, one for the container
-        // query to re-evaluate against the new layout.
+      const shown = (element: HTMLElement | null) => Boolean(element) && window.getComputedStyle(element!).display !== 'none'
+      const underlinePx = (element: HTMLElement) => {
+        const after = window.getComputedStyle(element, '::after')
+        return after.content !== 'none' ? (Number.parseFloat(after.height) || 0) : 0
+      }
+      const isActiveCard = activeCard.getAttribute('data-active-terminal') === 'true'
+      const measure = async (widthPx: number) => {
+        taskCol.style.flex = `0 0 ${widthPx}px`
+        taskCol.style.width = `${widthPx}px`
         await paintTurn()
         return {
-          cardWidth: Math.round(firstCard.getBoundingClientRect().width),
-          stackShown: shown(stack),
+          colWidth: Math.round(taskCol.getBoundingClientRect().width),
+          rowShown: shown(row),
           numberOnlyShown: shown(numberOnly),
-          longPositionShown: shown(positionLong)
+          cwdShown: shown(cwdEl),
+          numUnderline: underlinePx(numberOnly),
+          badgeUnderline: underlinePx(badge),
+          noTrailingPill: !activeCard.querySelector('.prompt-sender-terminal-focus-tag, .prompt-sender-terminal-active-dot')
         }
       }
-      // 30px leaves at most 16px of content box even for a ONE-column layout (6px
-      // padding + 1px border each side), well under the 26px number-only threshold;
-      // 640px gives every layout up to 4 columns more than the 64px "Task N" width.
       await repeat('PS-36-narrow-slot-shows-position-number', async () => {
         try {
-          const narrow = await measure('30px')
-          const wide = await measure('640px')
+          const compact = await measure(40)
+          const nameTier = await measure(144)
+          const detailTier = await measure(336)
+          const cwdOk = !cwdEl || (!nameTier.cwdShown && detailTier.cwdShown)
+          const underlineOk = !isActiveCard || (
+            Math.abs(compact.numUnderline - 2) <= 0.5
+            && Math.abs(nameTier.badgeUnderline - 2) <= 0.5
+            && Math.abs(detailTier.badgeUnderline - 2) <= 0.5
+          )
           return {
-            ok: !narrow.stackShown && narrow.numberOnlyShown
-              && wide.stackShown && !wide.numberOnlyShown && wide.longPositionShown,
-            narrow,
-            wide
+            ok: !compact.rowShown && compact.numberOnlyShown && compact.noTrailingPill
+              && nameTier.rowShown && !nameTier.numberOnlyShown && nameTier.noTrailingPill
+              && detailTier.rowShown && !detailTier.numberOnlyShown && detailTier.noTrailingPill
+              && cwdOk && underlineOk,
+            compact,
+            nameTier,
+            detailTier
           }
         } finally {
-          senderGrid.style.width = originalWidth
+          taskCol.style.width = originalWidth
+          taskCol.style.flex = originalFlex
           await paintTurn()
-          restored.push(senderGrid.style.width === originalWidth)
+          restored.push(taskCol.style.width === originalWidth && taskCol.style.flex === originalFlex)
         }
       })
-      // The override must leave nothing behind: a stuck inline width would
-      // silently break every later suite that reads this panel.
       _assert('PS-36b-width-override-reverted', restored.length === CORRECTNESS_TRIALS && restored.every(Boolean), {
-        inlineWidth: senderGrid.style.width,
+        inlineWidth: taskCol.style.width,
         originalWidth,
-        restored,
-        widthAfterRestore: Math.round(firstCard.getBoundingClientRect().width)
+        restored
       })
     } else {
-      _assert('PS-36-narrow-slot-shows-position-number', false, { reason: 'card or stacked label not found' })
+      _assert('PS-36-narrow-slot-shows-position-number', false, { reason: 'task column or vertical label not found' })
     }
   }
 
-  // PS-46: the stacked label follows the card height — number and name on one line on
-  // a short card, the number above the name from ~40px, and a real name wrapping onto up
-  // to four lines on a tall card. PS-46a: the localized placeholder of an unnamed Task
-  // never wraps. The card is renamed through its own double-click editor to reach both
-  // states; row heights are forced through inline styles. Both are reverted (PS-46b).
+  // PS-46: bottom vertical Task column inline rename behavior:
+  //   - At 40px (number-only tier), double-clicking does not open an unreadable inline input.
+  //   - At >= 80px (name tier), double-clicking renames the Task and clearing restores the
+  //     localized unnamed placeholder (on one line). Original name and styles are restored.
   if (!cancelled()) {
-    const senderGrid = senderGridElement()
-    // A custom layout may give a card two rows; probe a single-row card so the forced
-    // row height is the card height.
-    const cards = Array.from(senderGrid?.querySelectorAll<HTMLElement>('.prompt-sender-terminal') ?? [])
-    const probeCard = cards.find(card => readGridArea(card).rowSpan === 1) ?? cards[0] ?? null
+    const notebook = activeNotebookElement()
+    const taskCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-task-column"]') ?? null
+    const probeCard = taskCol?.querySelector<HTMLElement>('.prompt-sender-terminal') ?? null
     const labelOf = () => probeCard?.querySelector<HTMLElement>('.prompt-sender-terminal-label') ?? null
     const initialLabel = labelOf()
-    if (senderGrid && probeCard && initialLabel) {
+    if (taskCol && probeCard && initialLabel) {
       const probeName = 'Onward-Agent-Workbench-autotest'
       const initialName = initialLabel.classList.contains('is-unnamed') ? '' : (initialLabel.textContent ?? '').trim()
-      const keys = ['width', 'maxHeight', 'gridTemplateRows', 'gridAutoRows'] as const
-      const original = Object.fromEntries(keys.map(key => [key, senderGrid.style[key]])) as Record<typeof keys[number], string>
-      const resetStyles = async () => {
-        for (const key of keys) senderGrid.style[key] = original[key]
+      const originalWidth = taskCol.style.width
+      const originalFlex = taskCol.style.flex
+      const resetWidth = async () => {
+        taskCol.style.width = originalWidth
+        taskCol.style.flex = originalFlex
         await paintTurn()
       }
       const rename = async (name: string) => {
@@ -662,52 +680,46 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
           return name ? !label.classList.contains('is-unnamed') && label.textContent?.trim() === name : label.classList.contains('is-unnamed')
         }, 3000, 40)
       }
-      const measureAt = async (rowPx: number) => {
-        senderGrid.style.width = '640px'
-        senderGrid.style.maxHeight = 'none'
-        senderGrid.style.gridTemplateRows = `repeat(var(--task-slot-rows, 1), ${rowPx}px)`
-        senderGrid.style.gridAutoRows = `${rowPx}px`
-        await paintTurn()
-        const label = labelOf()
-        const stack = probeCard.querySelector<HTMLElement>('.prompt-sender-terminal-stack')
-        const labelStyle = label ? window.getComputedStyle(label) : null
-        return {
-          cardHeight: Math.round(probeCard.getBoundingClientRect().height),
-          direction: stack ? window.getComputedStyle(stack).flexDirection : null,
-          whiteSpace: labelStyle?.whiteSpace ?? null,
-          clamp: labelStyle?.getPropertyValue('-webkit-line-clamp').trim() ?? null
-        }
-      }
-      const probe = async () => ({ short: await measureAt(30), medium: await measureAt(44), tall: await measureAt(90) })
-      type Probe = Awaited<ReturnType<typeof probe>>
-      const sharedShape = (p: Probe) => p.short.cardHeight === 30 && p.short.direction === 'row'
-        && p.medium.cardHeight === 44 && p.medium.direction === 'column' && p.medium.whiteSpace === 'nowrap'
-        && p.tall.cardHeight === 90 && p.tall.direction === 'column'
       let nameRestored = false
       try {
-        const unnamedReady = initialName === '' || await rename('')
-        await repeat('PS-46a-placeholder-label-stays-on-one-line', async () => {
+        await repeat('PS-46a-compact-tier-suppresses-inline-rename', async () => {
           try {
-            const p = await probe()
-            return { ok: unnamedReady && sharedShape(p) && p.tall.whiteSpace === 'nowrap', ...p }
+            taskCol.style.flex = '0 0 40px'
+            taskCol.style.width = '40px'
+            await paintTurn()
+            probeCard.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }))
+            await paintTurn()
+            const inputOpened = Boolean(probeCard.querySelector('.prompt-sender-terminal-input'))
+            return { ok: !inputOpened, colWidth: Math.round(taskCol.getBoundingClientRect().width), inputOpened }
           } finally {
-            await resetStyles()
+            await resetWidth()
           }
         })
-        const namedReady = await rename(probeName)
-        await repeat('PS-46-stacked-label-follows-card-height', async () => {
+        await repeat('PS-46-name-tier-renames-and-keeps-single-line', async () => {
           try {
-            const p = await probe()
-            return { ok: namedReady && sharedShape(p) && p.tall.whiteSpace === 'normal' && p.tall.clamp === '4', ...p }
+            taskCol.style.flex = '0 0 160px'
+            taskCol.style.width = '160px'
+            await paintTurn()
+            const unnamedOk = await rename('')
+            const unnamedStyle = labelOf() ? window.getComputedStyle(labelOf()!).whiteSpace : null
+            const namedOk = await rename(probeName)
+            const namedStyle = labelOf() ? window.getComputedStyle(labelOf()!).whiteSpace : null
+            return {
+              ok: unnamedOk && namedOk && unnamedStyle === 'nowrap' && namedStyle === 'nowrap',
+              unnamedOk,
+              namedOk,
+              unnamedStyle,
+              namedStyle
+            }
           } finally {
-            await resetStyles()
+            await resetWidth()
           }
         })
       } finally {
-        await resetStyles()
+        await resetWidth()
         nameRestored = await rename(initialName)
       }
-      const stylesRestored = keys.every(key => senderGrid.style[key] === original[key])
+      const stylesRestored = taskCol.style.width === originalWidth && taskCol.style.flex === originalFlex
       _assert('PS-46b-overrides-and-name-reverted', stylesRestored && nameRestored, {
         stylesRestored,
         nameRestored,
@@ -715,72 +727,101 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
         label: labelOf()?.textContent?.trim() ?? null
       })
     } else {
-      _assert('PS-46-stacked-label-follows-card-height', false, { reason: 'card or stacked label not found' })
+      _assert('PS-46-name-tier-renames-and-keeps-single-line', false, { reason: 'task column or card not found' })
     }
   }
 
-  // PS-47: bottom dock — the Task cards fill the free height (each row between 30 and
-  // 96px) and the editor actions row sits between the cards and the send buttons.
+  // PS-47: bottom dock geometry — icon-only color tags & history action sit inline on
+  // the right of the editor title row; right sender holds two seamless vertical columns
+  // (resizable Task column + 2px gap + fixed 38px borderless hero-ghost launchers).
   if (!cancelled()) {
     const notebook = activeNotebookElement()
-    const portaled = await waitFor('ps-editor-actions-in-sender', () => Boolean(notebook?.querySelector(
-      '[data-testid="prompt-sender-editor-actions-slot"] [data-testid="prompt-editor-actions"]')), 3000, 40)
+    const inTitleRow = await waitFor('ps-editor-actions-in-title-row', () => Boolean(notebook?.querySelector(
+      '.prompt-editor-title-row [data-testid="prompt-editor-actions"]')), 3000, 40)
     await paintTurn()
-    const grid = senderGridElement()
-    const slot = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-editor-actions-slot"]') ?? null
-    const send = notebook?.querySelector<HTMLElement>('.prompt-sender-actions') ?? null
+    const titleRow = notebook?.querySelector<HTMLElement>('.prompt-editor-title-row') ?? null
+    const titleInput = notebook?.querySelector<HTMLElement>('.prompt-editor-title') ?? null
+    const actionsBar = notebook?.querySelector<HTMLElement>('[data-testid="prompt-editor-actions"]') ?? null
+    const taskCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-task-column"]') ?? null
+    const send = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-actions-column"]') ?? null
     const editor = notebook?.querySelector<HTMLElement>('.prompt-editor') ?? null
     const inputs = notebook?.querySelector<HTMLElement>('.prompt-editor-inputs') ?? null
-    if (portaled && grid && slot && send && editor && inputs) {
-      const g = grid.getBoundingClientRect()
-      const sl = slot.getBoundingClientRect()
+    const colorBtns = Array.from(actionsBar?.querySelectorAll<HTMLElement>('.prompt-editor-color-btn') ?? [])
+    const histBtns = Array.from(actionsBar?.querySelectorAll<HTMLElement>('.prompt-editor-btn') ?? [])
+    const sendBtns = Array.from(send?.querySelectorAll<HTMLElement>('.prompt-sender-btn') ?? [])
+    if (inTitleRow && titleRow && titleInput && actionsBar && taskCol && send && editor && inputs) {
+      const tr = titleRow.getBoundingClientRect()
+      const ti = titleInput.getBoundingClientRect()
+      const ab = actionsBar.getBoundingClientRect()
+      const tc = taskCol.getBoundingClientRect()
       const se = send.getBoundingClientRect()
-      const tracks = window.getComputedStyle(grid).gridTemplateRows.trim().split(/\s+/).map(Number.parseFloat)
-      const gap = Number.parseFloat(window.getComputedStyle(grid).rowGap) || 0
-      const used = tracks.reduce((sum, track) => sum + track, 0) + gap * Math.max(0, tracks.length - 1)
-      const capped = tracks.some(track => track >= 95.5)
-      const overflowing = grid.scrollHeight > grid.clientHeight + 1
+      const titleCtrlRects = [...colorBtns, ...histBtns].map(el => el.getBoundingClientRect())
+      const titleHorizontal = titleCtrlRects.length >= 4
+        && titleCtrlRects.every((r, i) => r.top >= tr.top - 1 && r.bottom <= tr.bottom + 1 && (i === 0 || r.left >= titleCtrlRects[i - 1].right - 1))
+      const sendRects = sendBtns.map(el => el.getBoundingClientRect())
+      const sendVertical = sendRects.length >= 5 && sendRects.every((r, i) => i === 0 || r.top >= sendRects[i - 1].bottom - 1)
+      const sendBorderless = sendBtns.every(btn => (Number.parseFloat(window.getComputedStyle(btn).borderTopWidth) || 0) === 0)
+      const primaryMarked = sendBtns.some(btn => btn.getAttribute('data-hero-primary') === 'true')
+      const sendBorderLeft = Number.parseFloat(window.getComputedStyle(send).borderLeftWidth) || 0
+      const textAreaToEditorRight = Math.round(editor.getBoundingClientRect().right - inputs.getBoundingClientRect().right)
       const detail = {
-        tracks,
-        gridHeight: Math.round(g.height),
-        used: Math.round(used),
-        capped,
-        overflowing,
-        gridToRow: Math.round(sl.top - g.bottom),
-        rowToSend: Math.round(se.top - sl.bottom),
-        textAreaToEditorRight: Math.round(editor.getBoundingClientRect().right - inputs.getBoundingClientRect().right)
+        actionsLayout: actionsBar.getAttribute('data-layout'),
+        titleToActions: Math.round(ab.left - ti.right),
+        taskWidth: Math.round(tc.width),
+        sendWidth: Math.round(se.width),
+        taskToSend: Math.round(se.left - tc.right),
+        sendBorderLeft,
+        titleHorizontal,
+        sendVertical,
+        sendBorderless,
+        primaryMarked,
+        textAreaToEditorRight
       }
-      const tracksInRange = tracks.length > 0 && tracks.every(track => track >= 29.5 && track <= 96.5)
-      // Uncapped and not scrolling: the rows consume the whole grid box, and the grid box
-      // reaches the actions row (only the 8px column gap in between).
-      const fills = capped || overflowing || (Math.abs(used - g.height) <= 2 && detail.gridToRow <= 10)
       _assert('PS-47-bottom-cards-fill-and-actions-row-sits-above-send-buttons',
-        tracksInRange && fills && detail.gridToRow >= -1 && detail.rowToSend >= -1 && Math.abs(detail.textAreaToEditorRight) <= 2, detail)
+        detail.actionsLayout === 'title-row'
+          && detail.titleToActions >= -1
+          && Math.abs(se.width - 38) <= 1.5
+          && detail.taskToSend >= 0 && detail.taskToSend <= 3
+          && sendBorderLeft === 0
+          && titleHorizontal && sendVertical && sendBorderless && primaryMarked
+          && Math.abs(textAreaToEditorRight) <= 2, detail)
     } else {
-      _assert('PS-47-bottom-cards-fill-and-actions-row-sits-above-send-buttons', false, { reason: 'sender row not found', portaled })
+      _assert('PS-47-bottom-cards-fill-and-actions-row-sits-above-send-buttons', false, { reason: 'title-row or 2-column sender nodes not found', inTitleRow })
     }
   }
 
-  // PS-48: the name line shows the Task's own name, or the localized placeholder for a
-  // Task without one; the number line is the 1-based slot position.
+  // PS-48: each vertical Task row shows its 1-based badge and either the Task's own
+  // name or the localized placeholder when unnamed; any rendered branch badge uses an
+  // SVG fork icon (never the confusing U+2387 glyph) and never duplicates the Task name.
   if (!cancelled()) {
     const cards = Array.from(senderGridElement()?.querySelectorAll<HTMLElement>('.prompt-sender-terminal') ?? [])
     const titles = (getApi()?.getTerminalCards() ?? []).map(card => card.title)
     const unnamedText = translated('promptSender.unnamedTask')
     const rows = cards.map((card, index) => {
       const label = card.querySelector<HTMLElement>('.prompt-sender-terminal-label')
-      const short = card.querySelector<HTMLElement>('.prompt-sender-terminal-position-short')
+      const badge = card.querySelector<HTMLElement>('.prompt-sender-terminal-badge')
+      const branchEl = card.querySelector<HTMLElement>('.prompt-sender-terminal-branch')
+      const branchText = branchEl?.querySelector<HTMLElement>('.prompt-sender-terminal-branch-text')?.textContent?.trim() ?? null
       const named = /^Task \d+: (.+)$/.exec(titles[index] ?? '')
       const expected = named ? named[1].trim() : unnamedText
+      const branchOk = !branchEl || (
+        Boolean(branchEl.querySelector('svg.prompt-sender-terminal-branch-icon'))
+        && !branchEl.textContent?.includes('\u2387')
+        && Boolean(branchText)
+        && (!named || branchText !== named[1].trim())
+      )
       return {
         index,
         title: titles[index] ?? null,
         label: label?.textContent?.trim() ?? null,
         unnamedClass: Boolean(label?.classList.contains('is-unnamed')),
-        position: short?.textContent?.trim() ?? null,
+        position: badge?.textContent?.trim() ?? null,
+        branchText,
+        branchOk,
         ok: label?.textContent?.trim() === expected
           && Boolean(label?.classList.contains('is-unnamed')) === !named
-          && short?.textContent?.trim() === String(index + 1)
+          && badge?.textContent?.trim() === String(index + 1)
+          && branchOk
       }
     })
     _assert('PS-48-stacked-label-name-or-placeholder', rows.length > 0 && rows.length === titles.length && rows.every(row => row.ok), { rows })
@@ -1172,17 +1213,39 @@ export async function testPromptSender(ctx: AutotestContext): Promise<TestResult
   })
 
   await repeat('PS-45-emoji-blocks-single-row-no-status', async () => {
-    const buttons = Array.from(activeNotebookElement()?.querySelectorAll<HTMLButtonElement>('.prompt-sender-btn') ?? [])
+    const notebook = activeNotebookElement()
+    const isBottomDock = notebook?.getAttribute('data-dock-position') === 'bottom'
+    const buttons = Array.from(notebook?.querySelectorAll<HTMLButtonElement>('.prompt-sender-btn') ?? [])
     const rects = buttons.map(button => button.getBoundingClientRect())
-    const gaps = rects.slice(1).map((rect, index) => rect.left - rects[index].right)
     const widths = rects.map(rect => rect.width)
-    const rows = new Set(rects.map(rect => rect.top))
-    return { ok: buttons.length === 6 && rows.size === 1 && rects.every(rect => rect.height === 24)
-      && Math.max(...widths) - Math.min(...widths) < 1 && Math.max(...gaps) - Math.min(...gaps) < 1
-      && buttons.every(button => button.textContent === '' && button.title.startsWith(button.getAttribute('aria-label') ?? '')
-        && Boolean(button.querySelector('img')?.naturalWidth) && button.querySelector('img')?.getBoundingClientRect().height === 18)
-      && !document.querySelector('.prompt-input-status, .prompt-input-target')
-      && !activeNotebookElement()?.querySelector('.prompt-sender-notice[role="status"]'), rows: rows.size, widths, gaps }
+    const heights = rects.map(rect => rect.height)
+    const gaps = rects.slice(1).map((rect, index) => isBottomDock
+      ? rect.top - rects[index].bottom
+      : rect.left - rects[index].right)
+    const axisCount = new Set(rects.map(rect => Math.round(isBottomDock ? rect.left : rect.top))).size
+    // In bottom dock (1B hero-ghost), the primary launcher has an extra bottom margin for its subtle rule;
+    // all remaining gaps between ghost launchers remain identical.
+    const nonHeroGaps = gaps.filter((_, index) => buttons[index]?.getAttribute('data-hero-primary') !== 'true')
+    const borderlessOk = !isBottomDock || buttons.every(button => (Number.parseFloat(window.getComputedStyle(button).borderTopWidth) || 0) === 0)
+    const geometryOk = isBottomDock
+      ? axisCount === 1
+        && rects.every(rect => Math.abs(rect.width - 28) <= 0.5 && (Math.abs(rect.height - 28) <= 0.5 || Math.abs(rect.height - 24) <= 0.5))
+        && Math.max(...heights) - Math.min(...heights) < 1
+        && gaps.every(gap => gap >= 2)
+        && (nonHeroGaps.length < 2 || Math.max(...nonHeroGaps) - Math.min(...nonHeroGaps) < 1)
+        && borderlessOk
+      : axisCount === 1
+        && rects.every(rect => rect.height === 24)
+        && Math.max(...widths) - Math.min(...widths) < 1
+        && Math.max(...gaps) - Math.min(...gaps) < 1
+    return {
+      ok: buttons.length === 6 && geometryOk
+        && buttons.every(button => button.textContent === '' && button.title.startsWith(button.getAttribute('aria-label') ?? '')
+          && Boolean(button.querySelector('img')?.naturalWidth) && button.querySelector('img')?.getBoundingClientRect().height === 18)
+        && !document.querySelector('.prompt-input-status, .prompt-input-target')
+        && !notebook?.querySelector('.prompt-sender-notice[role="status"]'),
+      isBottomDock, axisCount, widths, heights, gaps, nonHeroGaps, borderlessOk
+    }
   })
 
   // Restore the language/width for adjacent suites that may share this session.

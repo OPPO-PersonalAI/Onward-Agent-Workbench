@@ -19,19 +19,49 @@ import {
   taskSelectorGeometrySignature,
   type TaskSelectorSlot
 } from '../../utils/task-selector-geometry'
-import { getTaskCardLabel } from '../../utils/task-card-label'
+import {
+  formatCompactTaskCwd,
+  getTaskCardLabel,
+  resolveTaskBranchBadge
+} from '../../utils/task-card-label'
+import {
+  canInlineRenameBottomTask,
+  type PromptPanelPosition
+} from '../../utils/prompt-panel-layout'
 
 /** How many rainbow accent slots App.css defines (`--rainbow-1`..`--rainbow-6`). */
 const RAINBOW_SLOT_COUNT = 6
 
+/** Standard Git branch fork icon used inside the bottom-dock vertical Task row badge. */
+const GIT_BRANCH_ICON = (
+  <svg
+    className="prompt-sender-terminal-branch-icon"
+    width="11"
+    height="11"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.6"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="5" cy="3.5" r="1.75" />
+    <circle cx="5" cy="12.5" r="1.75" />
+    <circle cx="11.5" cy="5.5" r="1.75" />
+    <path d="M5 5.25v5.5" />
+    <path d="M11.5 7.25c0 2.4-2.1 3.5-6.5 3.5" />
+  </svg>
+)
+
 interface PromptSenderProps {
   terminals: TerminalInfo[]
   /**
-   * The Task layout currently rendered by TerminalGrid. The selector mirrors
-   * its shape so "the second card, top-right" means the same Task on both
-   * sides of the window.
+   * The Task layout currently rendered by TerminalGrid. Side docks mirror
+   * its shape; the bottom dock renders a resizable vertical Task column.
    */
   taskLayout: ResolvedLayout
+  dockPosition?: PromptPanelPosition
   tabId: string
   hidden: boolean
   activeTab: boolean
@@ -45,17 +75,13 @@ interface PromptSenderProps {
   notice: { text: string; error: boolean } | null
   onTerminalRename: (id: string, newTitle: string) => void
   onChangeWorkDir?: (terminalIds: string[], directory: string) => void
+  getTerminalBranch?: (terminalId: string) => string | null
   /**
    * `inline` (left/right docks): one line, the full title, or the position
-   * number when the slot is too narrow. `stacked` (bottom dock): the position
-   * number above the Task's own name; cards fill the free height.
+   * number when the slot is too narrow. `vertical-list` (bottom dock): vertical
+   * single-column list with progressive inline details as the column widens.
    */
-  cardLabelLayout?: 'inline' | 'stacked'
-  /**
-   * Bottom dock: receives the row between the Task cards and the send buttons.
-   * The editor portals its actions (color tags, add / save / cancel) into it.
-   */
-  editorActionsSlotRef?: (element: HTMLDivElement | null) => void
+  cardLabelLayout?: 'inline' | 'stacked' | 'vertical-list'
 }
 
 /** Inline grid placement for one mirrored slot. */
@@ -70,6 +96,7 @@ function slotStyle(slot: TaskSelectorSlot | undefined): CSSProperties {
 export const PromptSender = memo(function PromptSender({
   terminals,
   taskLayout,
+  dockPosition = 'left',
   tabId,
   hidden,
   activeTab,
@@ -82,14 +109,16 @@ export const PromptSender = memo(function PromptSender({
   isSubmitting,
   notice,
   onTerminalRename,
-  cardLabelLayout = 'inline',
-  editorActionsSlotRef
+  getTerminalBranch,
+  cardLabelLayout = 'inline'
 }: PromptSenderProps) {
   const { t } = useI18n()
+  const isVerticalColumns = dockPosition === 'bottom'
   const selectedTerminals = useMemo(() => new Set(selectedIds), [selectedIds])
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   const editInputRef = useRef<HTMLInputElement>(null)
+  const taskColumnRef = useRef<HTMLDivElement>(null)
   const pendingSelectionRef = useRef<{ id: string; timer: number; unavailableIds: string[] } | null>(null)
   const [pendingCardId, setPendingCardId] = useState<string | null>(null)
   // Keep debug automation on the latest state without recreating the API object.
@@ -367,31 +396,33 @@ export const PromptSender = memo(function PromptSender({
     }
   }, [tabId, hidden, activeTab, updateSelection, cancelPendingSelection, pruneUnavailableSelectionAtGesture, recordTaskSelectionTrace])
 
-  return (
-    <div className="prompt-sender" data-tab-id={tabId}>
-      <div
-        className="prompt-sender-terminals"
-        style={gridTrackStyle}
-        data-task-columns={geometry.columns}
-        data-task-rows={geometry.rows}
-        data-task-layout-kind={taskLayout.kind}
-      >
-        {terminals.length === 0 ? (
-          <div className="prompt-sender-empty">{t('promptSender.noTerminals')}</div>
-        ) : (
-          terminals.map((terminal, index) => (
+  const terminalListNode = (
+    <div
+      className="prompt-sender-terminals"
+      style={isVerticalColumns ? undefined : gridTrackStyle}
+      data-task-columns={isVerticalColumns ? 1 : geometry.columns}
+      data-task-rows={isVerticalColumns ? terminals.length : geometry.rows}
+      data-task-layout-kind={isVerticalColumns ? 'vertical-list' : taskLayout.kind}
+    >
+      {terminals.length === 0 ? (
+        <div className="prompt-sender-empty">{t('promptSender.noTerminals')}</div>
+      ) : (
+        terminals.map((terminal, index) => {
+          const branch = isVerticalColumns ? (getTerminalBranch?.(terminal.id) ?? null) : null
+          return (
             <div
               key={terminal.id}
-              className={`prompt-sender-terminal ${selectedTerminals.has(terminal.id) ? 'is-selected' : ''}${leaderTargetId === terminal.id ? ' is-leader-target' : ''}`}
+              className={`prompt-sender-terminal ${selectedTerminals.has(terminal.id) ? 'is-selected' : ''}${leaderTargetId === terminal.id ? ' is-leader-target' : ''}${terminal.isActive ? ' is-active-terminal' : ''}`}
               // Only six rainbow accents exist; an 8-Task layout would
               // otherwise resolve `var(--rainbow-7)` to nothing and drop the
               // card's border colour entirely.
               style={{
-                ...slotStyle(geometry.slots[index]),
+                ...(isVerticalColumns ? {} : slotStyle(geometry.slots[index])),
                 '--t-color': `var(--rainbow-${(index % RAINBOW_SLOT_COUNT) + 1})`
               } as React.CSSProperties}
               data-terminal-id={terminal.id}
               data-slot-index={index}
+              data-active-terminal={terminal.isActive ? 'true' : undefined}
               data-leader-target={leaderTargetId === terminal.id ? 'true' : undefined}
               role="button"
               tabIndex={0}
@@ -400,6 +431,10 @@ export const PromptSender = memo(function PromptSender({
               onDoubleClick={(event) => {
                 event.stopPropagation()
                 if (pendingSelectionRef.current?.id === terminal.id) cancelPendingSelection()
+                if (isVerticalColumns) {
+                  const colWidth = taskColumnRef.current?.clientWidth ?? 0
+                  if (!canInlineRenameBottomTask(colWidth)) return
+                }
                 handleStartEdit(terminal.id, terminal.customName)
               }}
               onKeyDown={(event) => handleCardKeyDown(event, terminal.id)}
@@ -421,102 +456,170 @@ export const PromptSender = memo(function PromptSender({
                   terminal={terminal}
                   index={index}
                   layout={cardLabelLayout}
+                  branch={branch}
                 />
               )}
             </div>
-          ))
-        )}
-      </div>
+          )
+        })
+      )}
+    </div>
+  )
 
-      {editorActionsSlotRef && (
+  const clearTargetsNode = selectedIds.some(id => !terminals.some(terminal => terminal.id === id)) ? (
+    <button type="button" className="prompt-sender-clear-targets" onClick={() => {
+      cancelPendingSelection()
+      updateSelection(new Set())
+    }}>
+      {t('promptInput.runtime.clearTargets')}
+    </button>
+  ) : null
+
+  const noticeNode = notice?.error ? (
+    <div className="prompt-sender-notice" role="alert" aria-live="assertive">
+      {notice.text}
+    </div>
+  ) : null
+
+  const visibleActions = inputSettings.actions.filter(action => action.visible)
+  const heroPrimaryActionId = isVerticalColumns
+    ? (visibleActions.find(action => action.preset === 'sendAndExecute')?.id ?? visibleActions[0]?.id ?? null)
+    : null
+
+  const actionsNode = (
+    <div
+      className="prompt-sender-actions"
+      data-testid={isVerticalColumns ? 'prompt-sender-actions-column' : undefined}
+    >
+      {!isVerticalColumns && terminals.length > 0 && (
         <div
-          ref={editorActionsSlotRef}
-          className="prompt-sender-editor-actions-slot"
-          data-testid="prompt-sender-editor-actions-slot"
-        />
+          className="prompt-sender-selection-indicator"
+          style={gridTrackStyle}
+          role="status"
+          aria-live="polite"
+          aria-label={t('promptSender.selection.aria', { count: selectedCount })}
+        >
+          {terminals.map((terminal, index) => (
+            <span
+              key={terminal.id}
+              className={`prompt-sender-selection-cell${selectedTerminals.has(terminal.id) ? ' is-active' : ''}`}
+              style={slotStyle(geometry.slots[index])}
+              data-terminal-id={terminal.id}
+              aria-hidden="true"
+            />
+          ))}
+        </div>
       )}
 
-      <div className="prompt-sender-actions">
-        {terminals.length > 0 && (
-          <div
-            className="prompt-sender-selection-indicator"
-            style={gridTrackStyle}
-            role="status"
-            aria-live="polite"
-            aria-label={t('promptSender.selection.aria', { count: selectedCount })}
-          >
-            {terminals.map((terminal, index) => (
-              <span
-                key={terminal.id}
-                className={`prompt-sender-selection-cell${selectedTerminals.has(terminal.id) ? ' is-active' : ''}`}
-                style={slotStyle(geometry.slots[index])}
-                data-terminal-id={terminal.id}
-                aria-hidden="true"
-              />
-            ))}
-          </div>
-        )}
-
-        <div className="prompt-sender-action-buttons prompt-action-rail">
-          {inputSettings.actions.filter(action => action.visible).map(action => {
-            const targets = resolvePromptTargets(action, terminals.map(terminal => terminal.id),
-              terminals.find(terminal => terminal.isActive)?.id ?? null, selectedIds)
-            const variant = action.preset === 'sendAndExecute' ? 'send-execute'
-              : action.preset === 'sendAllAndExecute' ? 'send-all-execute' : action.preset ?? 'custom'
-            return (
-              <PromptActionButton
-                key={action.id}
-                action={action} leader={inputSettings.leader}
-                className={`prompt-sender-btn prompt-sender-btn-${variant}`}
-                onMouseDown={event => event.preventDefault()}
-                onClick={() => { void onAction(action.id) }}
-                disabled={isSubmitting || (targets.ids.length === 0 && pendingCardId === null)}
-              />
-            )
-          })}
-        </div>
+      <div className="prompt-sender-action-buttons prompt-action-rail">
+        {visibleActions.map(action => {
+          const targets = resolvePromptTargets(action, terminals.map(terminal => terminal.id),
+            terminals.find(terminal => terminal.isActive)?.id ?? null, selectedIds)
+          const variant = action.preset === 'sendAndExecute' ? 'send-execute'
+            : action.preset === 'sendAllAndExecute' ? 'send-all-execute' : action.preset ?? 'custom'
+          const isHeroPrimary = isVerticalColumns && action.id === heroPrimaryActionId
+          return (
+            <PromptActionButton
+              key={action.id}
+              action={action} leader={inputSettings.leader}
+              className={`prompt-sender-btn prompt-sender-btn-${variant}`}
+              data-hero-primary={isHeroPrimary ? 'true' : undefined}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => { void onAction(action.id) }}
+              disabled={isSubmitting || (targets.ids.length === 0 && pendingCardId === null)}
+            />
+          )
+        })}
       </div>
+    </div>
+  )
 
-      {selectedIds.some(id => !terminals.some(terminal => terminal.id === id)) && (
-        <button type="button" className="prompt-sender-clear-targets" onClick={() => {
-          cancelPendingSelection()
-          updateSelection(new Set())
-        }}>
-          {t('promptInput.runtime.clearTargets')}
-        </button>
-      )}
-      {notice?.error && (
-        <div className="prompt-sender-notice" role="alert" aria-live="assertive">
-          {notice.text}
+  return (
+    <div
+      className={`prompt-sender${isVerticalColumns ? ' is-vertical-columns' : ''}`}
+      data-tab-id={tabId}
+      data-sender-layout={isVerticalColumns ? 'vertical-columns' : 'stacked'}
+    >
+      {isVerticalColumns ? (
+        <div
+          ref={taskColumnRef}
+          className="prompt-sender-task-column"
+          data-testid="prompt-sender-task-column"
+        >
+          {terminalListNode}
+          {clearTargetsNode}
+          {noticeNode}
         </div>
+      ) : (
+        terminalListNode
       )}
 
+      {isVerticalColumns && (
+        <div className="prompt-sender-seam" aria-hidden="true" />
+      )}
+
+      {actionsNode}
+
+      {!isVerticalColumns && clearTargetsNode}
+      {!isVerticalColumns && noticeNode}
     </div>
   )
 })
 
 /**
  * Label inside one Task card. Every size variant is a container query on the
- * card itself, so resizing the panel never re-renders React; all spans stay in
- * the DOM and only their display changes.
+ * card or Task column, so resizing the panel never re-renders React; all spans
+ * stay in the DOM and only their display changes.
  */
 const TaskCardLabelView = memo(function TaskCardLabelView({
   terminal,
   index,
-  layout
+  layout,
+  branch = null
 }: {
   terminal: TerminalInfo
   index: number
-  layout: 'inline' | 'stacked'
+  layout: 'inline' | 'stacked' | 'vertical-list'
+  branch?: string | null
 }) {
   const { t } = useI18n()
   const label = getTaskCardLabel(terminal, index)
+  if (layout === 'vertical-list') {
+    const compactCwd = formatCompactTaskCwd(terminal.lastCwd)
+    const trimmedBranch = branch?.trim() || null
+    const branchBadge = resolveTaskBranchBadge(label.name, trimmedBranch)
+    const tooltipLines = [label.title]
+    if (trimmedBranch) tooltipLines.push(t('promptSender.tooltipBranch', { branch: trimmedBranch }))
+    if (compactCwd) tooltipLines.push(t('promptSender.tooltipCwd', { cwd: compactCwd }))
+    if (terminal.isActive) tooltipLines.push(t('promptSender.tooltipActive'))
+    tooltipLines.push(t('promptSender.tooltipExpandToRename'))
+    const tooltip = tooltipLines.join('\n')
+
+    return (
+      <>
+        <span className="prompt-sender-terminal-number-only" title={tooltip}>{label.position}</span>
+        <span className="prompt-sender-terminal-row" title={tooltip}>
+          <span className="prompt-sender-terminal-badge">{label.position}</span>
+          <span className="prompt-sender-terminal-main">
+            <span className={label.name ? 'prompt-sender-terminal-label' : 'prompt-sender-terminal-label is-unnamed'}>
+              {label.name ?? t('promptSender.unnamedTask')}
+            </span>
+            {branchBadge && (
+              <span className="prompt-sender-terminal-branch">
+                {GIT_BRANCH_ICON}
+                <span className="prompt-sender-terminal-branch-text">{branchBadge}</span>
+              </span>
+            )}
+            {compactCwd && (
+              <span className="prompt-sender-terminal-cwd">{compactCwd}</span>
+            )}
+          </span>
+        </span>
+      </>
+    )
+  }
   const tooltip = t('promptSender.taskCardTitle', { name: label.title })
   if (layout === 'stacked') {
-    // Bottom dock: position number on top (`Task N` once the card is wide
-    // enough), the Task's own name below — wrapping onto more lines as the card
-    // grows taller, folding into one line on a short card. A slot too narrow
-    // for even a short name keeps only the number, the Cmd+N handle.
     return (
       <>
         <span className="prompt-sender-terminal-stack" title={tooltip}>
@@ -538,7 +641,7 @@ const TaskCardLabelView = memo(function TaskCardLabelView({
     <>
       {/*
         A slot too narrow for a name shows the Task's position number
-        instead: a truncated "Tas…" identifies nothing, while the number is
+        instead: a truncated "Tas..." identifies nothing, while the number is
         the same handle Cmd+N uses. The swap is a container query on the card
         itself, so it tracks the real slot width rather than the panel width —
         measured crossover for an 8-Task 4x2 layout is a panel around

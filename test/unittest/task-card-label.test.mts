@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getTaskCardLabel } from '../../src/utils/task-card-label.ts'
+import { formatCompactTaskCwd, getTaskCardLabel, resolveTaskBranchBadge } from '../../src/utils/task-card-label.ts'
 
 test('TCL-U01: a named Task keeps its position number and trimmed custom name', () => {
   assert.deepEqual(
@@ -39,4 +39,55 @@ test('TCL-U05: the position is always a 1-based integer', () => {
   assert.equal(getTaskCardLabel({ title: 'x' }, 0).position, 1)
   assert.equal(getTaskCardLabel({ title: 'x' }, 7.9).position, 8)
   assert.equal(getTaskCardLabel({ title: 'x' }, -3).position, 1)
+})
+
+test('TCL-U06: formatCompactTaskCwd collapses macOS and Linux home directories to ~', () => {
+  assert.equal(formatCompactTaskCwd('/Users/alice/Projects/app'), '~/Projects/app')
+  assert.equal(formatCompactTaskCwd('/Users/alice/Projects/app/'), '~/Projects/app')
+  assert.equal(formatCompactTaskCwd('/Users/alice'), '~')
+  assert.equal(formatCompactTaskCwd('/Users/alice/'), '~')
+  assert.equal(formatCompactTaskCwd('/home/bob/work/repo'), '~/work/repo')
+  assert.equal(formatCompactTaskCwd('/home/bob'), '~')
+})
+
+test('TCL-U07: formatCompactTaskCwd collapses Windows user profile directories to ~', () => {
+  assert.equal(formatCompactTaskCwd('C:\\Users\\alice\\Projects\\app'), '~/Projects/app')
+  assert.equal(formatCompactTaskCwd('D:/Users/bob/src/service/'), '~/src/service')
+  assert.equal(formatCompactTaskCwd('C:\\Users\\alice'), '~')
+  assert.equal(formatCompactTaskCwd('C:\\Users\\alice\\'), '~')
+})
+
+test('TCL-U08: formatCompactTaskCwd preserves non-home and root paths cleanly', () => {
+  assert.equal(formatCompactTaskCwd('/opt/services/api/'), '/opt/services/api')
+  assert.equal(formatCompactTaskCwd('/'), '/')
+  assert.equal(formatCompactTaskCwd('C:\\'), 'C:\\')
+  assert.equal(formatCompactTaskCwd('D:\\workspace\\repo\\'), 'D:\\workspace\\repo')
+})
+
+test('TCL-U09: formatCompactTaskCwd returns null for empty or missing inputs', () => {
+  assert.equal(formatCompactTaskCwd(null), null)
+  assert.equal(formatCompactTaskCwd(undefined), null)
+  assert.equal(formatCompactTaskCwd(''), null)
+  assert.equal(formatCompactTaskCwd('   '), null)
+})
+
+test('TCL-U10: resolveTaskBranchBadge suppresses duplicate branch when it matches the Task name', () => {
+  assert.equal(resolveTaskBranchBadge('main', 'main'), null)
+  assert.equal(resolveTaskBranchBadge(' master ', 'master'), null)
+  assert.equal(resolveTaskBranchBadge('feat/bottom-dock', ' feat/bottom-dock '), null)
+})
+
+test('TCL-U11: resolveTaskBranchBadge shows branch when Task is unnamed or has a different custom name', () => {
+  assert.equal(resolveTaskBranchBadge(null, 'main'), 'main')
+  assert.equal(resolveTaskBranchBadge(undefined, 'master'), 'master')
+  assert.equal(resolveTaskBranchBadge('  ', 'develop'), 'develop')
+  assert.equal(resolveTaskBranchBadge('api-server', 'fix/auth-retry'), 'fix/auth-retry')
+  assert.equal(resolveTaskBranchBadge('Main', 'main'), 'main')
+})
+
+test('TCL-U12: resolveTaskBranchBadge returns null when branch is absent or blank', () => {
+  assert.equal(resolveTaskBranchBadge('api-server', null), null)
+  assert.equal(resolveTaskBranchBadge('api-server', undefined), null)
+  assert.equal(resolveTaskBranchBadge('api-server', ''), null)
+  assert.equal(resolveTaskBranchBadge(null, '   '), null)
 })

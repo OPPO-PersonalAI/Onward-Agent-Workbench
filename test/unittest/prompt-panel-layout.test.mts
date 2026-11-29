@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  canInlineRenameBottomTask,
   computeBottomAttachmentResize,
   computeBottomHistoryResize,
   computeBottomSenderResize,
@@ -24,6 +25,7 @@ import {
   MIN_PROMPT_BOTTOM_EDITOR_COLUMN_WIDTH,
   MIN_PROMPT_BOTTOM_HISTORY_WIDTH,
   MIN_PROMPT_BOTTOM_SENDER_WIDTH,
+  MIN_PROMPT_BOTTOM_TASK_COLUMN_WIDTH,
   MIN_PROMPT_PANEL_BOTTOM_HEIGHT,
   MIN_PROMPT_BOTTOM_TERMINAL_AREA_HEIGHT,
   MIN_PROMPT_PANEL_WIDTH,
@@ -37,11 +39,19 @@ import {
   PROMPT_BOTTOM_ATTACHMENT_RESIZER_WIDTH,
   PROMPT_BOTTOM_COLUMN_RESIZER_WIDTH,
   PROMPT_BOTTOM_DIMENSION_SANITY_MAX,
+  PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD,
+  PROMPT_BOTTOM_SENDER_LAUNCHER_WIDTH,
+  PROMPT_BOTTOM_SENDER_SEAM_WIDTH,
+  PROMPT_BOTTOM_TASK_BRANCH_MIN_WIDTH,
+  PROMPT_BOTTOM_TASK_DETAIL_MIN_WIDTH,
+  PROMPT_BOTTOM_TASK_NAME_MIN_WIDTH,
   PROMPT_PANEL_BOTTOM_DEFAULT_SETTINGS_VERSION,
   PROMPT_PANEL_POSITIONS,
   resolveBottomEditorMinWidth,
   resolveBottomPanelLayout,
   resolveBottomPanelMaxHeight,
+  resolveBottomTaskColumnTier,
+  resolveBottomTaskColumnWidth,
   resolveLoadedPromptPanelPosition,
   resolveMainContentLayout,
   resolvePromptEditorActionsPlacement
@@ -99,7 +109,7 @@ test('PPL-U02: dimension normalizers preserve valid ranges [min, max] including 
 
   assert.equal(normalizePromptBottomSenderWidth(undefined), DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH)
   assert.equal(normalizePromptBottomSenderWidth(200), 200)
-  assert.equal(normalizePromptBottomSenderWidth(90), MIN_PROMPT_BOTTOM_SENDER_WIDTH)
+  assert.equal(normalizePromptBottomSenderWidth(40), MIN_PROMPT_BOTTOM_SENDER_WIDTH)
   assert.equal(normalizePromptBottomSenderWidth(900), 900)
   assert.equal(normalizePromptBottomSenderWidth(-5), DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH)
 
@@ -195,7 +205,7 @@ test('PPL-U04: bottom 3-column inner resizers clamp to min/max and preserve cent
     300
   )
   assert.equal(
-    computeBottomSenderResize({ startWidth: 240, startX: 960, clientX: 1100, containerWidth: 1200, historyWidth: 280 }),
+    computeBottomSenderResize({ startWidth: 200, startX: 960, clientX: 1200, containerWidth: 1200, historyWidth: 280 }),
     MIN_PROMPT_BOTTOM_SENDER_WIDTH
   )
   assert.equal(
@@ -352,13 +362,55 @@ test('PPL-U05: resolveMainContentLayout enforces Settings left-fixed row invaria
   }
 })
 
-test('PPL-U12: editor actions render as a footer in side docks and in the Task sender row in the bottom dock', () => {
-  // Decision table: dock position x whether the sender column has mounted its row.
-  assert.equal(resolvePromptEditorActionsPlacement('left', false), 'footer')
-  assert.equal(resolvePromptEditorActionsPlacement('left', true), 'footer')
-  assert.equal(resolvePromptEditorActionsPlacement('right', false), 'footer')
-  assert.equal(resolvePromptEditorActionsPlacement('right', true), 'footer')
-  assert.equal(resolvePromptEditorActionsPlacement('bottom', true), 'sender-row')
-  // First commit after switching to the bottom dock: nothing renders until the row exists.
-  assert.equal(resolvePromptEditorActionsPlacement('bottom', false), 'awaiting-slot')
+test('PPL-U12: editor actions render as a footer in side docks and on the title row in the bottom dock', () => {
+  assert.equal(resolvePromptEditorActionsPlacement('left'), 'footer')
+  assert.equal(resolvePromptEditorActionsPlacement('right'), 'footer')
+  assert.equal(resolvePromptEditorActionsPlacement('bottom'), 'title-row')
+})
+
+test('PPL-U13: bottom 2-column sender deducts fixed launcher rail + seamless gap and floors Task column at 40px', () => {
+  assert.equal(PROMPT_BOTTOM_SENDER_LAUNCHER_WIDTH, 38)
+  assert.equal(PROMPT_BOTTOM_SENDER_SEAM_WIDTH, 2)
+  assert.equal(MIN_PROMPT_BOTTOM_TASK_COLUMN_WIDTH, 40)
+  assert.equal(PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD, 40)
+  assert.equal(MIN_PROMPT_BOTTOM_SENDER_WIDTH, 80)
+  assert.equal(DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH, 200)
+
+  // Compact minimum sender width (80px) gives the Task column exactly 40px.
+  assert.equal(resolveBottomTaskColumnWidth(MIN_PROMPT_BOTTOM_SENDER_WIDTH), 40)
+  assert.equal(resolveBottomTaskColumnWidth(30), 40)
+  // Default 200px total width gives the Task column 160px (inside the name tier).
+  assert.equal(resolveBottomTaskColumnWidth(DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH), 160)
+  // Every extra pixel goes directly to the Task column because the launcher rail stays fixed.
+  assert.equal(resolveBottomTaskColumnWidth(264), 224)
+  assert.equal(resolveBottomTaskColumnWidth(376), 336)
+  // Non-finite input falls back to the default Task column width.
+  assert.equal(resolveBottomTaskColumnWidth(Number.NaN), DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH - PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD)
+})
+
+test('PPL-U14: progressive disclosure tiers and inline-rename gating match the Task column thresholds', () => {
+  assert.equal(PROMPT_BOTTOM_TASK_NAME_MIN_WIDTH, 80)
+  assert.equal(PROMPT_BOTTOM_TASK_BRANCH_MIN_WIDTH, 170)
+  assert.equal(PROMPT_BOTTOM_TASK_DETAIL_MIN_WIDTH, 260)
+
+  // Tier 0: number only (< 80px), inline rename disabled.
+  for (const w of [Number.NaN, 0, 40, 79]) {
+    assert.equal(resolveBottomTaskColumnTier(w), 'number', `width ${w}`)
+    assert.equal(canInlineRenameBottomTask(w), false, `rename disabled at width ${w}`)
+  }
+  // Tier 1: name (80..169px), inline rename enabled.
+  for (const w of [80, 144, 158, 169]) {
+    assert.equal(resolveBottomTaskColumnTier(w), 'name', `width ${w}`)
+    assert.equal(canInlineRenameBottomTask(w), true, `rename enabled at width ${w}`)
+  }
+  // Tier 2: name + branch (170..259px).
+  for (const w of [170, 224, 259]) {
+    assert.equal(resolveBottomTaskColumnTier(w), 'branch', `width ${w}`)
+    assert.equal(canInlineRenameBottomTask(w), true, `rename enabled at width ${w}`)
+  }
+  // Tier 3: rich detail (>= 260px).
+  for (const w of [260, 336, 600]) {
+    assert.equal(resolveBottomTaskColumnTier(w), 'detail', `width ${w}`)
+    assert.equal(canInlineRenameBottomTask(w), true, `rename enabled at width ${w}`)
+  }
 })

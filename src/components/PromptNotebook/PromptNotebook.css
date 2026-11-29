@@ -172,20 +172,24 @@ body.dragging-prompt * {
   flex-direction: column;
   flex: 0 0 auto;
   height: 100%;
-  min-width: 180px;
+  /* Matches MIN_PROMPT_BOTTOM_SENDER_WIDTH: 40px Task min + 2px seamless gap + 38px launcher rail. */
+  min-width: 80px;
   min-height: 0;
   overflow: hidden;
 }
 
-/* Bottom dock: the Task cards take the free height; the editor actions row and the send
-   buttons stay pinned to the bottom of the column. */
+/* Bottom dock: 2-column vertical sender (resizable Task list | seamless gap | borderless hero-ghost launchers). */
 .prompt-notebook[data-dock-position="bottom"] .prompt-sender {
+  flex-direction: row;
+  align-items: stretch;
   max-height: none;
   height: 100%;
   flex: 1 1 auto;
+  padding: 0;
+  gap: 0;
   border-top: none;
-  justify-content: flex-start;
-  gap: 8px;
+  background: var(--panel);
+  overflow: hidden;
 }
 
 /* Editor body wrapper: transparent in left/right docks, so the attachment grid and the
@@ -252,94 +256,6 @@ body.dragging-prompt * {
 
 .prompt-editor-images-strip.is-column .prompt-editor-image-card {
   flex: 0 0 auto;
-}
-
-/* Bottom dock: the editor actions are portaled into the Task sender column (between the
-   Task cards and the send buttons). Color tags on the left, buttons right-aligned; the
-   button group wraps onto its own line when the column is too narrow for both. */
-.prompt-sender-editor-actions-slot {
-  flex: 0 0 auto;
-  /* Takes the free space only when the Task cards have hit their height cap. */
-  margin-top: auto;
-}
-
-.prompt-editor-actions.is-sender-row {
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 0;
-  border-top: none;
-}
-
-.prompt-editor-actions.is-sender-row .prompt-editor-color-picker {
-  gap: 4px;
-  margin-right: 0;
-}
-
-.prompt-editor-actions.is-sender-row .prompt-editor-color-btn {
-  width: 26px;
-  height: 26px;
-}
-
-.prompt-editor-actions-buttons {
-  /* Own container so the labels react to the room actually left beside the tags. */
-  container: prompt-editor-actions-buttons / inline-size;
-  flex: 1 1 auto;
-  min-width: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-}
-
-/* Editing shows three buttons; keep room for all of them or wrap the group. */
-.prompt-editor-actions.is-sender-row[data-editing="true"] .prompt-editor-actions-buttons {
-  min-width: calc(3 * 26px + 2 * 4px);
-}
-
-.prompt-editor-btn.is-icon,
-.prompt-editor-btn.is-labeled {
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.prompt-editor-btn.is-icon {
-  width: 26px;
-}
-
-.prompt-editor-btn.is-labeled {
-  min-width: 26px;
-  max-width: 100%;
-  padding: 0 9px;
-  gap: 5px;
-  white-space: nowrap;
-}
-
-.prompt-editor-btn-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* ~120px fits the longer (English) label with its icon; below that keep the icon only.
-   The label stays in the tooltip and aria-label. */
-@container prompt-editor-actions-buttons (max-width: 127px) {
-  .prompt-editor-btn.is-labeled {
-    width: 26px;
-    padding: 0;
-  }
-
-  .prompt-editor-btn-label {
-    display: none;
-  }
-}
-
-.prompt-editor-btn-cancel.is-icon {
-  border: 1px solid var(--border-strong);
 }
 
 /* search box */
@@ -1933,150 +1849,472 @@ body.resizing-editor-height * {
 }
 
 /*
- * Bottom dock: the Task cards fill the free height of the sender column. Rows stay
- * equal, so a row-spanning custom cell still reads as double height. They shrink to
- * 30px before the grid scrolls, and stop growing at 96px so a one- or two-Task layout
- * does not turn into one oversized block (the leftover goes above the actions row).
+ * Bottom dock: 3-column vertical sender (left-to-right: resizable Task list |
+ * fixed 40px color+history capsule | fixed 40px 5-icon command launcher rail).
  */
-.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminals {
-  --task-slot-row-min: 30px;
-  --task-slot-row-max: 96px;
-  grid-template-rows: repeat(var(--task-slot-rows, 1), minmax(var(--task-slot-row-min), 1fr));
-  grid-auto-rows: minmax(var(--task-slot-row-min), 1fr);
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-task-column {
   flex: 1 1 auto;
-  margin-bottom: 0;
-  max-height: calc(var(--task-slot-rows, 1) * var(--task-slot-row-max) + (var(--task-slot-rows, 1) - 1) * var(--task-slot-gap));
-}
-
-/* Height-aware cards: the stacked label below reacts to the card height too. */
-.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal {
-  container-type: size;
-}
-
-/* Stacked label (bottom dock): position number, then the Task's own name. */
-.prompt-sender-terminal-stack {
-  flex: 1;
-  min-width: 0;
+  min-width: 40px;
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  cursor: default;
-  user-select: none;
-}
-
-.prompt-sender-terminal-position {
-  flex: 0 0 auto;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.2;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.prompt-sender-terminal.is-selected .prompt-sender-terminal-position,
-.prompt-sender-terminal.is-leader-target .prompt-sender-terminal-position {
-  color: color-mix(in srgb, var(--t-color, var(--accent)) 70%, var(--text-1));
-}
-
-.prompt-sender-terminal-position-long {
-  display: none;
-}
-
-.prompt-sender-terminal-label {
-  min-width: 0;
+  background: var(--panel);
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  line-height: 1.3;
+  container-type: inline-size;
+  container-name: vtaskcol;
 }
 
-/* The placeholder stays on one line (ellipsis when narrow): broken mid-word it reads as
-   noise. The higher specificity also beats the wrapping rules in the container queries. */
-.prompt-sender-terminal-label.is-unnamed {
-  display: block;
-  white-space: nowrap;
-  overflow-wrap: normal;
-  -webkit-line-clamp: none;
-  color: var(--text-3);
-  font-style: italic;
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminals {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 5px;
+  margin-bottom: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal {
+  position: relative;
+  container-type: normal;
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 24px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  gap: 6px;
 }
 
 .prompt-sender-terminal-number-only {
+  position: relative;
   display: none;
   flex: 1;
   min-width: 0;
   text-align: center;
+  font-size: var(--font-sm);
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.3;
+  line-height: 1;
   cursor: default;
   user-select: none;
 }
 
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-active-terminal .prompt-sender-terminal-number-only {
+  padding-bottom: 3px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-active-terminal .prompt-sender-terminal-number-only::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: 12px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--success);
+  pointer-events: none;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-selected .prompt-sender-terminal-number-only,
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-leader-target .prompt-sender-terminal-number-only {
+  color: color-mix(in srgb, var(--t-color, var(--accent)) 70%, var(--text-1));
+}
+
+.prompt-sender-terminal-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  cursor: default;
+  user-select: none;
+}
+
+.prompt-sender-terminal-badge {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: color-mix(in srgb, var(--t-color, var(--accent)) 85%, var(--text-1));
+  background: color-mix(in srgb, var(--t-color, var(--accent)) 16%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--t-color, var(--accent)) 36%, transparent);
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-active-terminal .prompt-sender-terminal-badge {
+  padding-bottom: 2px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-active-terminal .prompt-sender-terminal-badge::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  transform: translateX(-50%);
+  width: 10px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--success);
+  pointer-events: none;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-selected .prompt-sender-terminal-badge,
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal.is-leader-target .prompt-sender-terminal-badge {
+  background: color-mix(in srgb, var(--t-color, var(--accent)) 34%, var(--bg-1));
+  border-color: var(--t-color, var(--accent));
+  color: var(--text-1);
+}
+
+.prompt-sender-terminal-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.prompt-sender-terminal-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--font-sm);
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.prompt-sender-terminal-label.is-unnamed {
+  color: var(--text-3);
+  font-style: italic;
+  font-weight: 400;
+}
+
+.prompt-sender-terminal-branch {
+  display: none;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  max-width: 120px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--rainbow-1) 14%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--rainbow-1) 34%, transparent);
+  color: color-mix(in srgb, var(--rainbow-1) 82%, var(--text-1));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.25;
+  min-width: 0;
+}
+
+.prompt-sender-terminal-branch-icon {
+  flex: 0 0 auto;
+  display: block;
+}
+
+.prompt-sender-terminal-branch-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prompt-sender-terminal-cwd {
+  display: none;
+  flex: 0 1 auto;
+  max-width: 260px;
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /*
- * Stacked-label size variants. Content box = card minus 6px padding + 1px border per
- * side horizontally, 4px + 1px vertically. Thresholds:
- *   width >= 64px  -> "Task N" instead of "N"
- *   width <= 60px  -> name at the smaller font
- *   width <= 26px  -> number only (8 Tasks in the 180px minimum column)
- *   height <= 29px -> number and name on one line (two lines need ~30px)
- *   height >= 46 / 62 / 78px -> the name may wrap onto 2 / 3 / 4 lines
+ * Progressive disclosure thresholds for the bottom-dock vertical Task column.
+ *   width <= 79px  -> Tier 0: number only (matches the 40px minimum width)
+ *   80..169px      -> Tier 1: index badge + Task name
+ *   170..259px     -> Tier 2: + Git branch badge
+ *   width >= 260px -> Tier 3: + compact working directory
+ * Active focus is always indicated uniformly by a green underline below the Task number.
  */
-@container task-slot (min-width: 64px) {
-  .prompt-sender-terminal-position-long {
-    display: inline;
+@container vtaskcol (max-width: 79px) {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminals {
+    padding: 6px;
   }
 
-  .prompt-sender-terminal-position-short {
-    display: none;
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal {
+    width: 100%;
+    padding: 0;
+    justify-content: center;
   }
-}
 
-@container task-slot (max-width: 60px) {
-  .prompt-sender-terminal-label {
-    font-size: var(--font-xs);
-  }
-}
-
-@container task-slot (max-height: 29px) {
-  .prompt-sender-terminal-stack {
-    flex-direction: row;
-    align-items: baseline;
-    gap: 4px;
-  }
-}
-
-@container task-slot (min-height: 46px) {
-  .prompt-sender-terminal-label {
-    white-space: normal;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow-wrap: anywhere;
-  }
-}
-
-@container task-slot (min-height: 62px) {
-  .prompt-sender-terminal-label {
-    -webkit-line-clamp: 3;
-  }
-}
-
-@container task-slot (min-height: 78px) {
-  .prompt-sender-terminal-label {
-    -webkit-line-clamp: 4;
-  }
-}
-
-@container task-slot (max-width: 26px) {
-  .prompt-sender-terminal-stack {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal-row {
     display: none;
   }
 
-  .prompt-sender-terminal-number-only {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal-number-only {
     display: block;
   }
+}
+
+@container vtaskcol (min-width: 170px) {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal-branch {
+    display: inline-flex;
+  }
+}
+
+@container vtaskcol (min-width: 260px) {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal-cwd {
+    display: inline-block;
+  }
+}
+
+/* Bottom dock: title row hosts the compact icon-only color tags & history actions on the right. */
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-title-row {
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-title {
+  min-width: 64px;
+  padding: 7px 6px 7px 12px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border-top: none;
+  flex: 0 0 auto;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-color-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 0;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-color-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-color-btn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color) 20%, transparent);
+  border-color: transparent;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-color-dot {
+  width: 10px;
+  height: 10px;
+}
+
+.prompt-editor-actions-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  margin: 0 2px;
+  flex: 0 0 auto;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-actions-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn.is-icon {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-submit.is-icon {
+  background-color: color-mix(in srgb, var(--accent) 22%, var(--panel));
+  color: var(--text-1);
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-submit.is-icon:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 36%, var(--panel));
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-submit.is-icon:disabled {
+  background-color: transparent;
+  color: var(--text-3);
+  opacity: 0.42;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-cancel.is-icon {
+  background-color: transparent;
+  color: var(--text-2);
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-cancel.is-icon:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-1);
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-editor-actions.is-title-row .prompt-editor-btn-cancel.is-icon:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Seamless 2px breathing space between the Task list and the command launchers (no hard vertical line). */
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-seam {
+  flex: 0 0 2px;
+  width: 2px;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Rightmost fixed vertical column: 38px borderless hero-ghost command launchers sharing var(--panel). */
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions {
+  flex: 0 0 38px;
+  width: 38px;
+  height: 100%;
+  min-height: 0;
+  border-left: none;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  padding: 6px 0;
+  gap: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  container-type: size;
+  container-name: vfixedcol;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-rail {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  padding: 0;
+  overflow: visible;
+}
+
+/* 1B hero-ghost: no borders on any launcher; primary sendAndExecute carries a soft fill + subtle rule; rest stay pure ghost. */
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  transition: background-color 0.13s ease, transform 0.08s ease, box-shadow 0.13s ease;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"] {
+  background: color-mix(in srgb, var(--prompt-action-color) 30%, var(--bg-2));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"]:not(:last-child) {
+  margin-bottom: 4px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"]:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 6px;
+  right: 6px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border-strong) 70%, transparent);
+  pointer-events: none;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--prompt-action-color) 46%, var(--bg-2));
+  border: none;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch:not([data-hero-primary="true"]):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--prompt-action-color) 18%, transparent);
+  border: none;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+/* Short-panel height compaction: keeps all 5 launcher icons fully visible at 160px panel height. */
+@container vfixedcol (max-height: 195px) {
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions {
+    padding: 3px 0;
+  }
+
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-rail {
+    gap: 3px;
+  }
+
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch {
+    height: 24px;
+  }
+
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"]:not(:last-child) {
+    margin-bottom: 3px;
+  }
+
+  .prompt-notebook[data-dock-position="bottom"] .prompt-sender-actions .prompt-action-swatch[data-hero-primary="true"]:not(:last-child)::after {
+    bottom: -4px;
+  }
+}
+
+/* Notice & clear-targets inside the bottom Task column stay tucked at the bottom of the column. */
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-task-column .prompt-sender-clear-targets {
+  margin: 0 6px 4px;
+  flex-shrink: 0;
+  font-size: var(--font-xs);
+  text-align: left;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-task-column .prompt-sender-notice {
+  margin: 0 6px 6px;
+  flex-shrink: 0;
+  font-size: var(--font-xs);
+  max-height: 72px;
 }
 
 /* Terminal name editing input box */
@@ -2091,6 +2329,12 @@ body.resizing-editor-height * {
   width: 100%;
   flex: 1;
   min-width: 0;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminal-input {
+  height: 18px;
+  padding: 0 4px;
+  font-size: var(--font-xs);
 }
 
 .prompt-sender-actions {
@@ -2185,6 +2429,10 @@ body.resizing-editor-height * {
 .prompt-sender-terminals::-webkit-scrollbar,
 .prompt-editor-content::-webkit-scrollbar {
   width: 8px;
+}
+
+.prompt-notebook[data-dock-position="bottom"] .prompt-sender-terminals::-webkit-scrollbar {
+  width: 4px;
 }
 
 .prompt-list-items::-webkit-scrollbar-track,

@@ -34,15 +34,77 @@ export const MIN_PROMPT_BOTTOM_TERMINAL_AREA_HEIGHT = 160
 export const DEFAULT_PROMPT_BOTTOM_HISTORY_WIDTH = 280
 export const MIN_PROMPT_BOTTOM_HISTORY_WIDTH = 180
 
-export const DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH = 240
-export const MIN_PROMPT_BOTTOM_SENDER_WIDTH = 180
+/** Width of the fixed vertical command launcher rail inside the bottom-dock 2-column sender. */
+export const PROMPT_BOTTOM_SENDER_LAUNCHER_WIDTH = 38
+/** Seamless breathing gap between the Task list column and the command launcher rail (no hard divider line). */
+export const PROMPT_BOTTOM_SENDER_SEAM_WIDTH = 2
+/** Minimum width of the resizable vertical Task list column (compact number-only tier). */
+export const MIN_PROMPT_BOTTOM_TASK_COLUMN_WIDTH = 40
+/** Task column width thresholds for progressive disclosure in the bottom-dock vertical list. */
+export const PROMPT_BOTTOM_TASK_NAME_MIN_WIDTH = 80
+export const PROMPT_BOTTOM_TASK_BRANCH_MIN_WIDTH = 170
+export const PROMPT_BOTTOM_TASK_DETAIL_MIN_WIDTH = 260
+
+/** Total fixed horizontal overhead inside the bottom-dock 2-column sender (launcher rail + seamless gap). */
+export const PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD =
+  PROMPT_BOTTOM_SENDER_LAUNCHER_WIDTH + PROMPT_BOTTOM_SENDER_SEAM_WIDTH
+
+export const DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH = 200
+export const MIN_PROMPT_BOTTOM_SENDER_WIDTH =
+  MIN_PROMPT_BOTTOM_TASK_COLUMN_WIDTH + PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD
+
+export type BottomTaskColumnTier = 'number' | 'name' | 'branch' | 'detail'
+
+/**
+ * Derive the Task column width inside the bottom-dock 2-column sender.
+ * The rightmost command launcher rail stays fixed, so every pixel above
+ * the fixed overhead goes to the resizable Task list column.
+ */
+export function resolveBottomTaskColumnWidth(senderWidth: number): number {
+  if (typeof senderWidth !== 'number' || !Number.isFinite(senderWidth)) {
+    return DEFAULT_PROMPT_BOTTOM_SENDER_WIDTH - PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD
+  }
+  return Math.max(
+    MIN_PROMPT_BOTTOM_TASK_COLUMN_WIDTH,
+    Math.round(senderWidth) - PROMPT_BOTTOM_SENDER_FIXED_OVERHEAD
+  )
+}
+
+/**
+ * Progressive detail tier for the vertical Task list column in the bottom dock:
+ * - `number` (< 80px): index only (1, 2, 3...)
+ * - `name` (80..169px): index badge + Task name
+ * - `branch` (170..259px): + Git branch badge
+ * - `detail` (>= 260px): + compact working directory and active focus tag
+ */
+export function resolveBottomTaskColumnTier(taskColumnWidth: number): BottomTaskColumnTier {
+  if (!Number.isFinite(taskColumnWidth) || taskColumnWidth < PROMPT_BOTTOM_TASK_NAME_MIN_WIDTH) {
+    return 'number'
+  }
+  if (taskColumnWidth < PROMPT_BOTTOM_TASK_BRANCH_MIN_WIDTH) {
+    return 'name'
+  }
+  if (taskColumnWidth < PROMPT_BOTTOM_TASK_DETAIL_MIN_WIDTH) {
+    return 'branch'
+  }
+  return 'detail'
+}
+
+/**
+ * Whether double-clicking a Task row in the bottom vertical list should open the
+ * inline rename input. Disabled in the narrow number-only tier where an inline
+ * text field would be unreadable.
+ */
+export function canInlineRenameBottomTask(taskColumnWidth: number): boolean {
+  return Number.isFinite(taskColumnWidth) && taskColumnWidth >= PROMPT_BOTTOM_TASK_NAME_MIN_WIDTH
+}
 
 /** Minimum width of the text input area inside the bottom-docked editor column. */
 export const MIN_PROMPT_BOTTOM_CENTER_EDITOR_WIDTH = 240
 /**
  * Minimum width of the whole bottom-docked editor column without attachments. The
- * editor actions live in the Task sender column (see `resolvePromptEditorActionsPlacement`),
- * so the column is the text area alone.
+ * editor actions sit inline on the right side of the title row (see
+ * `resolvePromptEditorActionsPlacement`), so no extra side rail width is reserved.
  */
 export const MIN_PROMPT_BOTTOM_EDITOR_COLUMN_WIDTH = MIN_PROMPT_BOTTOM_CENTER_EDITOR_WIDTH
 /** Width of each vertical column resizer between History | Editor | Sender. */
@@ -424,19 +486,16 @@ export function resolveMainContentLayout(
 }
 
 /**
- * Where the editor actions (color tags, add / cancel / save / save-as-new) render.
+ * Where the editor actions (color tags, add / save / save-as-new / cancel) render.
  * - `footer`: left/right docks keep the text-button row below the inputs.
- * - `sender-row`: the bottom dock renders them in the Task sender column, between
- *   the Task cards and the send buttons.
- * - `awaiting-slot`: bottom dock, but the sender column has not mounted its row yet
- *   (first commit after a dock switch); nothing renders until it arrives.
+ * - `title-row`: the bottom dock renders a compact icon-only action strip on the
+ *   right side of the editor's title row, keeping full editor height and freeing
+ *   the right sender pane to two clean vertical columns.
  */
-export type PromptEditorActionsPlacement = 'footer' | 'sender-row' | 'awaiting-slot'
+export type PromptEditorActionsPlacement = 'footer' | 'title-row'
 
 export function resolvePromptEditorActionsPlacement(
-  position: PromptPanelPosition,
-  senderRowAvailable: boolean
+  position: PromptPanelPosition
 ): PromptEditorActionsPlacement {
-  if (position !== 'bottom') return 'footer'
-  return senderRowAvailable ? 'sender-row' : 'awaiting-slot'
+  return position === 'bottom' ? 'title-row' : 'footer'
 }

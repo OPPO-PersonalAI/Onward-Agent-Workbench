@@ -1,0 +1,2993 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<!-- SPDX-FileCopyrightText: 2026 OPPO -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>底部停靠 Prompt 面板 · 发送区三竖列交互设计稿</title>
+<style>
+:root {
+  /* Document chrome (dark) */
+  --pg-bg: #0d0e11;
+  --pg-surface: #131418;
+  --pg-card: #16181e;
+  --pg-card-2: #1c1e26;
+  --pg-line: #282b34;
+  --pg-line-strong: #383c48;
+  --pg-text: #e8eaf0;
+  --pg-dim: #a4a8b6;
+  --pg-faint: #737887;
+  --pg-acc: #7aa2f7;
+  --pg-good: #9ece6a;
+  --pg-warn: #e0af68;
+  --pg-bad: #f7768e;
+  --pg-vio: #bb9af7;
+  --pg-cyan: #7dcfff;
+  --toc-w: 256px;
+
+  /* App theme tokens aligned with src/App.css (dark) */
+  --bg-1: #161618;
+  --bg-2: #1c1c1f;
+  --panel: #212124;
+  --border: #2c2c30;
+  --border-strong: #3a3a40;
+  --text-1: #e8e8ec;
+  --text-2: #b4b4bc;
+  --text-3: #8a8a94;
+  --accent: #8b8f98;
+  --rainbow-1: #5DADE2;
+  --rainbow-2: #2E56A5;
+  --rainbow-3: #E42328;
+  --rainbow-4: #F68C23;
+  --rainbow-5: #FFD100;
+  --rainbow-6: #1B9E4B;
+}
+
+/* Instant TOC jump: strictly NO scroll animation */
+html {
+  scroll-behavior: auto;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--pg-bg);
+  color: var(--pg-text);
+  font: 14px/1.75 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+}
+
+a {
+  color: var(--pg-acc);
+}
+
+code, kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+code {
+  background: #1d1f27;
+  border: 1px solid #2b2e39;
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: #cdd5eb;
+}
+
+kbd {
+  background: #22242d;
+  border: 1px solid #3b3e4c;
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 5px;
+  color: var(--pg-text);
+}
+
+/* ==================== Fixed Left TOC ==================== */
+nav.toc {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: var(--toc-w);
+  overflow-y: auto;
+  background: #101116;
+  border-right: 1px solid var(--pg-line);
+  padding: 20px 12px 28px;
+  z-index: 40;
+}
+
+nav.toc .brand {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--pg-text);
+  padding: 0 10px 4px;
+  letter-spacing: .01em;
+}
+
+nav.toc .sub {
+  font-size: 11.5px;
+  color: var(--pg-faint);
+  padding: 0 10px 14px;
+  border-bottom: 1px solid var(--pg-line);
+  margin-bottom: 10px;
+}
+
+nav.toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+nav.toc li {
+  margin: 1px 0;
+}
+
+nav.toc a {
+  display: block;
+  padding: 5px 10px;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  color: var(--pg-dim);
+  text-decoration: none;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+nav.toc a:hover {
+  color: var(--pg-text);
+  background: #1a1c24;
+}
+
+nav.toc a.active {
+  color: var(--pg-acc);
+  border-left-color: var(--pg-acc);
+  background: rgba(122, 162, 247, 0.11);
+  font-weight: 600;
+}
+
+nav.toc a.l2 {
+  padding-left: 24px;
+  font-size: 12.5px;
+}
+
+nav.toc .grp {
+  font-size: 11px;
+  color: var(--pg-faint);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  padding: 12px 10px 4px;
+}
+
+main {
+  margin-left: var(--toc-w);
+  padding: 32px 46px 96px;
+  max-width: 1240px;
+}
+
+@media (max-width: 980px) {
+  nav.toc {
+    display: none;
+  }
+  main {
+    margin-left: 0;
+    padding: 20px 18px 72px;
+  }
+}
+
+/* ==================== Headings & Prose ==================== */
+section {
+  scroll-margin-top: 18px;
+  padding-top: 6px;
+  margin-bottom: 44px;
+}
+
+h1 {
+  font-size: 27px;
+  margin: 0 0 8px;
+  letter-spacing: .01em;
+  line-height: 1.3;
+}
+
+h2 {
+  font-size: 20px;
+  margin: 0 0 14px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--pg-line);
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+h2 .no {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(122, 162, 247, 0.14);
+  color: var(--pg-acc);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+h3 {
+  font-size: 15.5px;
+  margin: 22px 0 8px;
+  color: #d8dce8;
+}
+
+p {
+  margin: 8px 0;
+}
+
+.lead {
+  color: var(--pg-dim);
+  font-size: 14.5px;
+  margin: 0 0 16px;
+}
+
+.muted {
+  color: var(--pg-dim);
+}
+
+.faint {
+  color: var(--pg-faint);
+  font-size: 12.5px;
+}
+
+/* ==================== Reusable Rich Doc Elements ==================== */
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  border: 1px solid var(--pg-line);
+  background: var(--pg-card);
+  color: var(--pg-dim);
+}
+
+.pill b {
+  color: var(--pg-text);
+  font-weight: 600;
+}
+
+.pill.acc {
+  border-color: rgba(122, 162, 247, .45);
+  color: var(--pg-acc);
+  background: rgba(122, 162, 247, .09);
+}
+
+.pill.good {
+  border-color: rgba(158, 206, 106, .45);
+  color: var(--pg-good);
+  background: rgba(158, 206, 106, .09);
+}
+
+.pill.warn {
+  border-color: rgba(224, 175, 104, .45);
+  color: var(--pg-warn);
+  background: rgba(224, 175, 104, .09);
+}
+
+.pill.bad {
+  border-color: rgba(247, 118, 142, .45);
+  color: var(--pg-bad);
+  background: rgba(247, 118, 142, .09);
+}
+
+.pill.vio {
+  border-color: rgba(187, 154, 247, .45);
+  color: var(--pg-vio);
+  background: rgba(187, 154, 247, .09);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.card-doc {
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 13px 15px;
+}
+
+.card-doc h4 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--pg-text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-doc p,
+.card-doc li {
+  font-size: 13px;
+  color: var(--pg-dim);
+}
+
+.card-doc ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.card-doc.good { border-left: 3px solid var(--pg-good); }
+.card-doc.warn { border-left: 3px solid var(--pg-warn); }
+.card-doc.bad  { border-left: 3px solid var(--pg-bad); }
+.card-doc.acc  { border-left: 3px solid var(--pg-acc); }
+.card-doc.vio  { border-left: 3px solid var(--pg-vio); }
+
+.callout {
+  border: 1px solid var(--pg-line);
+  border-left: 3px solid var(--pg-acc);
+  background: #141720;
+  border-radius: 8px;
+  padding: 11px 15px;
+  margin: 14px 0;
+  font-size: 13.5px;
+}
+
+.callout.good { border-left-color: var(--pg-good); background: #131914; }
+.callout.warn { border-left-color: var(--pg-warn); background: #1b1812; }
+.callout.bad  { border-left-color: var(--pg-bad);  background: #1b1317; }
+.callout .t {
+  font-weight: 600;
+  color: var(--pg-text);
+  margin-bottom: 3px;
+}
+
+table.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 14px 0;
+  font-size: 13px;
+}
+
+table.tbl th,
+table.tbl td {
+  border: 1px solid var(--pg-line);
+  padding: 8px 11px;
+  text-align: left;
+  vertical-align: top;
+}
+
+table.tbl th {
+  background: #171922;
+  color: #d6dae6;
+  font-weight: 600;
+}
+
+table.tbl td {
+  background: #12141a;
+  color: var(--pg-dim);
+}
+
+table.tbl td.c,
+table.tbl th.c {
+  text-align: center;
+}
+
+table.tbl tr.rec td {
+  background: #141c28;
+}
+
+.y { color: var(--pg-good); font-weight: 600; }
+.m { color: var(--pg-warn); font-weight: 600; }
+.n { color: var(--pg-bad);  font-weight: 600; }
+
+/* Before/After schematic grid */
+.ba-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 16px;
+  margin: 16px 0;
+}
+
+.ba-box {
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ba-box.before { border-top: 3px solid var(--pg-bad); }
+.ba-box.after  { border-top: 3px solid var(--pg-good); }
+
+.ba-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ba-head b {
+  font-size: 14.5px;
+  color: var(--pg-text);
+}
+
+.schema-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+  background: #111216;
+  border: 1px solid var(--pg-line);
+}
+
+/* Flow steps */
+.flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0;
+  margin: 14px 0;
+}
+
+.flow .step {
+  flex: 1 1 180px;
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 11px 13px;
+  font-size: 12.5px;
+  color: var(--pg-dim);
+}
+
+.flow .step b {
+  display: block;
+  color: var(--pg-text);
+  font-size: 13px;
+  margin-bottom: 3px;
+}
+
+.flow .step .h {
+  display: inline-block;
+  font-size: 11.5px;
+  color: var(--pg-acc);
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 4px;
+}
+
+.flow .arrow {
+  flex: 0 0 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pg-faint);
+  font-size: 16px;
+}
+
+/* Decision cards */
+ol.decide {
+  padding-left: 0;
+  list-style: none;
+  counter-reset: q;
+}
+
+ol.decide > li {
+  counter-increment: q;
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 13px 15px 13px 54px;
+  margin: 11px 0;
+  position: relative;
+}
+
+ol.decide > li::before {
+  content: "Q" counter(q);
+  position: absolute;
+  left: 13px;
+  top: 13px;
+  width: 32px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(122, 162, 247, 0.16);
+  color: var(--pg-acc);
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+ol.decide .q {
+  font-weight: 600;
+  color: var(--pg-text);
+  font-size: 14px;
+}
+
+ol.decide .desc {
+  font-size: 13px;
+  color: var(--pg-dim);
+  margin: 4px 0 8px;
+}
+
+ol.decide .opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 6px;
+}
+
+ol.decide .rec {
+  color: var(--pg-good);
+  font-size: 13px;
+}
+
+/* ==================== Interactive Workbench Controls ==================== */
+.workbench-shell {
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-line-strong);
+  border-radius: 14px;
+  padding: 16px;
+  margin: 16px 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.ctrl-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: center;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--pg-line);
+  margin-bottom: 14px;
+}
+
+.ctrl-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--pg-dim);
+}
+
+.ctrl-group > .k {
+  color: var(--pg-faint);
+  white-space: nowrap;
+}
+
+.seg-ctl {
+  display: inline-flex;
+  border: 1px solid var(--pg-line-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #121318;
+}
+
+.seg-ctl button {
+  background: transparent;
+  border: 0;
+  color: var(--pg-dim);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-ctl button + button {
+  border-left: 1px solid var(--pg-line);
+}
+
+.seg-ctl button:hover {
+  background: #1d2029;
+  color: var(--pg-text);
+}
+
+.seg-ctl button.on {
+  background: rgba(122, 162, 247, 0.2);
+  color: var(--pg-acc);
+  font-weight: 600;
+}
+
+.ctrl-group input[type=range] {
+  width: 120px;
+  accent-color: var(--pg-acc);
+}
+
+.ctrl-group .val {
+  color: var(--pg-text);
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  font-weight: 600;
+}
+
+/* Live column width ruler aligned directly above the interactive dock */
+.ruler-wrap {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.ruler-bar {
+  display: flex;
+  align-items: stretch;
+  min-width: 780px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  gap: 0;
+}
+
+.ruler-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px dashed var(--pg-line-strong);
+  background: #14161d;
+  color: var(--pg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ruler-seg.task-seg {
+  border-color: rgba(122, 162, 247, 0.55);
+  background: rgba(122, 162, 247, 0.12);
+  color: var(--pg-acc);
+  font-weight: 600;
+}
+
+.ruler-seg.fixed-seg {
+  border-style: solid;
+  border-color: rgba(224, 175, 104, 0.45);
+  background: rgba(224, 175, 104, 0.1);
+  color: var(--pg-warn);
+  padding: 3px 2px;
+  font-size: 10.5px;
+}
+
+.ruler-gap {
+  flex: 0 0 5px;
+}
+
+.ruler-sep {
+  flex: 0 0 1px;
+}
+
+/* ==================== Realistic App Bottom Dock Mock ==================== */
+.mock-stage {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.app-window {
+  min-width: 780px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #111114;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+
+/* Miniature terminal area hint above bottom dock */
+.mini-terminal-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: #131317;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.mini-terminal-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.mini-tchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.mini-tchip.is-sel {
+  border-color: var(--tc);
+  background: color-mix(in srgb, var(--tc) 14%, var(--bg-1));
+  color: var(--text-1);
+}
+
+.mini-tchip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tc);
+}
+
+/* Bottom-docked PromptNotebook */
+.dock {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  height: var(--h, 240px);
+  width: 100%;
+  background: var(--bg-2);
+  font: 12px/1.35 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.dock button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.dock svg {
+  display: block;
+}
+
+/* Column 1: History list */
+.d-hist {
+  flex: 0 0 176px;
+  width: 176px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-1);
+  overflow: hidden;
+}
+
+.d-hist .hh {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 11px;
+  display: flex;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.d-hist .hlist {
+  flex: 1;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.d-hist .hi {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  padding: 6px 10px;
+  border-bottom: 1px solid #222226;
+}
+
+.d-hist .hi.editing {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-1));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.d-hist .hi i {
+  flex: 0 0 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 4px;
+  background: var(--c, transparent);
+  box-shadow: inset 0 0 0 1px var(--b, transparent);
+}
+
+.d-hist .hi div {
+  min-width: 0;
+}
+
+.d-hist .hi b {
+  display: block;
+  color: var(--text-1);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.d-hist .hi span {
+  display: block;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Column resizers */
+.d-split {
+  flex: 0 0 5px;
+  width: 5px;
+  position: relative;
+  background: var(--bg-2);
+}
+
+.d-split::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border);
+}
+
+.d-split.interactive {
+  cursor: col-resize;
+  z-index: 10;
+}
+
+.d-split.interactive::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 3px;
+  height: 36px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: rgba(122, 162, 247, 0.45);
+  transition: background-color 0.12s ease, height 0.12s ease;
+}
+
+.d-split.interactive:hover::before,
+.d-split.interactive.dragging::before {
+  background: var(--pg-acc);
+  width: 2px;
+  left: 1.5px;
+}
+
+.d-split.interactive:hover::after,
+.d-split.interactive.dragging::after {
+  background: var(--pg-acc);
+  height: 64px;
+}
+
+body.dragging-col {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+/* Column 2: Prompt Editor */
+.d-editor {
+  flex: 1 1 0;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-2);
+  overflow: hidden;
+}
+
+.d-title {
+  padding: 8px 11px 6px;
+  color: var(--text-3);
+  border-bottom: 1px solid #26262a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.d-title.filled {
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.d-text {
+  flex: 1;
+  padding: 8px 11px;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  user-select: text;
+}
+
+/* ==================== NEW: 3-Column Vertical Sender ==================== */
+.v-sender {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row;
+  height: 100%;
+  background: var(--panel);
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Column divider inside sender (non-resizable fixed border) */
+.v-fixed-sep {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 100%;
+  background: var(--border);
+  position: relative;
+}
+
+/* --- Leftmost vertical column inside sender: Resizable Task Column --- */
+.v-col-tasks {
+  flex: 0 0 var(--tw, 148px);
+  width: var(--tw, 148px);
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: vtaskcol;
+}
+
+.v-task-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-3);
+  min-height: 22px;
+  background: color-mix(in srgb, var(--bg-1) 45%, var(--panel));
+}
+
+.v-task-head .h-full {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v-task-head .h-short {
+  display: none;
+  width: 100%;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.v-task-head .h-act {
+  border: 0;
+  background: transparent;
+  color: var(--pg-acc);
+  font-size: 10.5px;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.v-task-head .h-act:hover {
+  text-decoration: underline;
+}
+
+@container vtaskcol (max-width: 79px) {
+  .v-task-head {
+    padding: 3px 2px;
+  }
+  .v-task-head .h-full,
+  .v-task-head .h-act {
+    display: none;
+  }
+  .v-task-head .h-short {
+    display: block;
+  }
+}
+
+.v-task-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 5px;
+  scrollbar-width: thin;
+}
+
+.v-task-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-2);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  overflow: hidden;
+}
+
+.v-task-item:hover {
+  border-color: var(--t);
+  color: var(--text-1);
+}
+
+.v-task-item.sel {
+  border-color: var(--t);
+  background: color-mix(in srgb, var(--t) 14%, var(--bg-2));
+  color: var(--text-1);
+}
+
+/* Active focus dot (default target when none manually selected) */
+.v-task-active-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--pg-good);
+  box-shadow: 0 0 0 1px var(--bg-2);
+}
+
+/* Compact number-only presentation (width <= 64px, e.g. 40px minimum) */
+.v-task-num-only {
+  display: none;
+  width: 100%;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.v-task-item.sel .v-task-num-only {
+  color: color-mix(in srgb, var(--t) 65%, white);
+}
+
+/* Regular content presentation */
+.v-task-body {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.v-task-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--t) 85%, white);
+  background: color-mix(in srgb, var(--t) 16%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--t) 36%, transparent);
+}
+
+.v-task-item.sel .v-task-badge {
+  background: color-mix(in srgb, var(--t) 34%, var(--bg-1));
+  border-color: var(--t);
+  color: #fff;
+}
+
+.v-task-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v-task-title-line {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v-task-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.v-task-name.unnamed {
+  color: var(--text-3);
+  font-style: italic;
+  font-weight: 400;
+}
+
+.v-task-branch {
+  display: none;
+  flex: 0 1 auto;
+  max-width: 112px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(122, 162, 247, 0.12);
+  border: 1px solid rgba(122, 162, 247, 0.28);
+  color: #9bb8fa;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v-task-cwd {
+  display: none;
+  flex: 0 1 auto;
+  max-width: 150px;
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v-task-focus-tag {
+  display: none;
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--pg-good);
+  background: rgba(158, 206, 106, 0.12);
+  border: 1px solid rgba(158, 206, 106, 0.35);
+}
+
+.v-task-meta-row {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+/* Inline rename input */
+.v-task-edit {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 19px;
+  border: 1px solid var(--pg-acc);
+  background: var(--bg-1);
+  color: var(--text-1);
+  border-radius: 4px;
+  padding: 0 5px;
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+
+/* ---- Container Query Tier 0: Minimum width (40px ~ 79px) -> Number only ---- */
+@container vtaskcol (max-width: 79px) {
+  .v-task-list {
+    padding: 6px 6px;
+    align-items: stretch;
+  }
+  .v-task-item {
+    width: 100%;
+    height: 24px;
+    padding: 0;
+    justify-content: center;
+  }
+  .v-task-body {
+    display: none;
+  }
+  .v-task-num-only {
+    display: block;
+  }
+}
+
+/* ---- Container Query Tier 1: Name tier (80px ~ 169px) ---- */
+/* Default rules above show [badge] + [name] */
+
+/* ---- Container Query Tier 2: Branch / context tier (170px ~ 259px) ---- */
+@container vtaskcol (min-width: 170px) {
+  .v-col-tasks[data-detail-mode="inline"] .v-task-branch {
+    display: inline-block;
+  }
+
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-item {
+    align-items: flex-start;
+    padding: 5px 7px;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-body {
+    align-items: flex-start;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-main {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 1px;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-meta-row {
+    display: flex;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-meta-row .v-task-branch {
+    display: inline-block;
+    max-width: 100%;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-focus-tag {
+    display: inline-block;
+  }
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-active-dot {
+    display: none;
+  }
+}
+
+/* ---- Container Query Tier 3: Rich detail tier (>= 260px) ---- */
+@container vtaskcol (min-width: 260px) {
+  .v-col-tasks[data-detail-mode="inline"] .v-task-cwd {
+    display: inline-block;
+  }
+  .v-col-tasks[data-detail-mode="inline"] .v-task-focus-tag {
+    display: inline-block;
+  }
+  .v-col-tasks[data-detail-mode="inline"] .v-task-active-dot {
+    display: none;
+  }
+
+  .v-col-tasks[data-detail-mode="two-line"] .v-task-meta-row .v-task-cwd {
+    display: inline-block;
+    flex: 1 1 auto;
+    max-width: none;
+  }
+}
+
+/* --- Middle fixed vertical column: 3 Color Tags + Add to History (40px fixed) --- */
+.v-col-history {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 0;
+  gap: 5px;
+  background: color-mix(in srgb, var(--bg-2) 45%, var(--panel));
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  container-type: size;
+  container-name: vfixedcol;
+}
+
+.v-hist-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 30px;
+}
+
+.v-hist-group.is-capsule {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-2);
+  padding: 3px 0;
+  gap: 2px;
+}
+
+.v-hist-sep {
+  width: 18px;
+  height: 1px;
+  background: var(--border-strong);
+  margin: 2px 0;
+  flex: 0 0 auto;
+}
+
+.v-dot-btn {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.v-dot-btn i {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+.v-dot-btn:hover {
+  background: color-mix(in srgb, var(--c) 22%, transparent);
+  border-color: color-mix(in srgb, var(--c) 55%, transparent);
+}
+
+.v-hist-btn {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.v-hist-btn.pri {
+  background: color-mix(in srgb, var(--accent) 32%, var(--panel));
+  color: var(--text-1);
+}
+
+.v-hist-btn.pri:hover {
+  background: color-mix(in srgb, var(--accent) 52%, var(--panel));
+}
+
+.v-hist-btn.ghost {
+  border-color: var(--border-strong);
+  color: var(--text-2);
+}
+
+.v-hist-btn.ghost:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+/* --- Rightmost fixed vertical column: 5 Icon Command Launchers (40px fixed) --- */
+.v-col-actions {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 0;
+  gap: 5px;
+  background: var(--panel);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  container-type: size;
+  container-name: vfixedcol;
+}
+
+.v-qa-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, var(--border));
+  background: color-mix(in srgb, var(--c) 14%, var(--panel));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  flex: 0 0 auto;
+  transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.v-qa-btn:hover {
+  border-color: var(--c);
+  background: color-mix(in srgb, var(--c) 28%, var(--panel));
+}
+
+.v-qa-btn:active {
+  transform: scale(0.94);
+}
+
+/* Short panel adaptive height compaction so all 5 launcher icons & 6 edit icons fit at 160px */
+@container vfixedcol (max-height: 205px) {
+  .v-col-actions,
+  .v-col-history {
+    gap: 3px;
+    padding: 2px 0;
+  }
+  .v-qa-btn {
+    height: 24px;
+    font-size: 13px;
+  }
+  .v-dot-btn,
+  .v-hist-btn {
+    height: 21px;
+  }
+  .v-hist-group {
+    gap: 2px;
+  }
+  .v-hist-group.is-capsule {
+    padding: 2px 0;
+    gap: 2px;
+  }
+  .v-hist-sep {
+    margin: 1px 0;
+  }
+}
+
+/* Simulated toast feedback below workbench */
+.sim-toast {
+  margin-top: 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: #141720;
+  border: 1px solid var(--pg-line);
+  font-size: 12.5px;
+  color: var(--pg-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+}
+
+.sim-toast b {
+  color: var(--pg-text);
+}
+
+.metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.metrics-row .pill {
+  font-size: 12px;
+  padding: 2px 9px;
+}
+
+/* ==================== Current Baseline Mini Preview (Section 2) ==================== */
+.cur-sender {
+  flex: 0 0 240px;
+  width: 240px;
+  height: 100%;
+  padding: 8px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.cur-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(30px, 1fr));
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.cur-card {
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  padding: 4px 5px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+  font-size: 11px;
+}
+
+.cur-card.sel {
+  border-color: var(--t);
+  background: color-mix(in srgb, var(--t) 12%, var(--bg-2));
+  color: var(--text-1);
+}
+
+.cur-card .ci {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--text-3);
+}
+
+.cur-card .cn {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cur-hrow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cur-hrow .cdot {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cur-hrow .cdot i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--c);
+}
+
+.cur-hrow .cadd {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 30%, var(--panel));
+  color: var(--text-1);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.cur-qrow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cur-mini {
+  display: grid;
+  grid-template-columns: repeat(4, 3px);
+  grid-auto-rows: 5px;
+  gap: 2px;
+}
+
+.cur-mini span {
+  border-radius: 1px;
+  background: rgba(138, 138, 148, 0.25);
+}
+
+.cur-mini span.on {
+  background: color-mix(in srgb, var(--accent) 60%, white);
+}
+
+.cur-qa {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+}
+
+.cur-qa span {
+  flex: 1;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--c) 42%, var(--border));
+  background: color-mix(in srgb, var(--c) 12%, var(--panel));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+
+/* ==================== Progressive Width Matrix (Section 4) ==================== */
+.tier-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+  margin: 14px 0;
+}
+
+.tier-card {
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tier-head b {
+  font-size: 13px;
+  color: var(--pg-text);
+}
+
+.tier-frame {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  height: 240px;
+  display: flex;
+  background: var(--panel);
+}
+
+/* ==================== Height Stress Grid (Section 5) ==================== */
+.stress-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  align-items: flex-end;
+  margin: 14px 0;
+}
+
+.stress-item {
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stress-item .cap {
+  font-size: 12px;
+  color: var(--pg-dim);
+}
+
+.stress-item .cap b {
+  color: var(--pg-text);
+}
+
+.stress-frame {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  background: var(--panel);
+}
+
+/* ==================== Meta ==================== */
+.meta-grid {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 5px 14px;
+  font-size: 13px;
+  background: var(--pg-card);
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+
+.meta-grid div:nth-child(odd) {
+  color: var(--pg-faint);
+}
+
+footer.note {
+  color: var(--pg-faint);
+  font-size: 12px;
+  margin-top: 20px;
+}
+</style>
+</head>
+<body>
+
+<nav class="toc" aria-label="目录">
+  <div class="brand">发送区三竖列交互稿</div>
+  <div class="sub">底部停靠 Prompt 面板 · 竖排重构</div>
+  <ol>
+    <li><a href="#overview">1. 设计目标与总览</a></li>
+    <li><a href="#before-after">2. 现状痛点 vs 三竖列架构</a></li>
+    <li class="grp">核心交互原型</li>
+    <li><a class="l2" href="#workbench">3. 可拖拽实时交互沙盒</a></li>
+    <li><a class="l2" href="#tiers">4. Task 列四档宽度渐变</a></li>
+    <li><a class="l2" href="#fixed-cols">5. 固定列解剖与高度压测</a></li>
+    <li class="grp">细节设计与决策</li>
+    <li><a href="#detail-styles">6. 宽态详情的两种呈现方式</a></li>
+    <li><a href="#edge-cases">7. 边界场景与保护规则</a></li>
+    <li><a href="#decisions">8. 需要你确认的设计细节</a></li>
+    <li><a href="#impact">9. 确认后的代码改动范围</a></li>
+    <li><a href="#meta">10. 文档信息与更新记录</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<!-- ================================ 1 ================================ -->
+<section id="overview">
+  <h1>底部停靠 Prompt 面板 · 发送区三竖列交互设计稿</h1>
+  <p class="lead">
+    取消底部停靠发送区里「按终端网格横竖拼排」的旧结构，将右侧发送区整体改为<strong>三个并排竖列</strong>：从右往左依次为<strong>指令发射器（5 图标，固定宽）</strong>、<strong>3 色标记 + 添加到历史（固定宽）</strong>、<strong>Task 终端竖排列表（可调宽，随宽度渐进展示更多细节）</strong>。
+  </p>
+
+  <div class="pills">
+    <span class="pill acc">结构方向：<b>全员竖排 · 三列并置</b></span>
+    <span class="pill good">极简总宽：<b>122px</b>（比现状最小 180px 再省 <b>58px</b> 给编辑区）</span>
+    <span class="pill warn">右侧两列：<b>40px × 2 固定宽度</b>（不可拉宽）</span>
+    <span class="pill vio">左侧 Task 列：<b>40px → 400px+ 自由拉宽</b>（四档信息密度）</span>
+    <span class="pill good">默认 240px 高：<b>8 个 Task 一屏全可见，无需滚动</b></span>
+  </div>
+
+  <div class="callout good">
+    <div class="t">已定稿决策（v2 · 2026-11-29）</div>
+    已确认全部采用本稿推荐方案并落地实现：<strong>样式 A（单行横向渐进展开）</strong>、四阶字段（<strong>名称 → Git 分支 → 工作目录与焦点标记</strong>）、中间列<strong>胶囊分组 + 颜色在上按钮在下</strong>、关闭顶部计数头（8 个 Task 在 240px 默认高度下一屏全可见）、<strong>40px 极简态禁用就地双击重命名</strong>、保留默认总宽 <code>240px</code>（最小下限降至 <code>122px</code>），左 / 右停靠保持原样不变。
+  </div>
+
+  <div class="callout">
+    <div class="t">这份交互稿能直接上手试什么？</div>
+    第 3 节是一个<strong>可实时拖拽</strong>的交互沙盒：你可以直接用鼠标按住「编辑器」和「Task 列」之间的蓝色高亮分隔条左右拖动，实时观察 Task 列从最窄 <code>40px</code>（仅显示 1、2、3…）平滑过渡到「完整名称」「名称 + 分支」「完整详情」的过程；也可以单击勾选 Task、双击重命名、切换新建 / 编辑状态、调节面板高度（最低 160px）和中英文文案。
+  </div>
+</section>
+
+<!-- ================================ 2 ================================ -->
+<section id="before-after">
+  <h2><span class="no">02</span>现状痛点 vs 三竖列架构</h2>
+  <p>在同样的 <code>240px</code> 面板高度、8 个 Task 的场景下，把「现状（横排三层 + 4×2 网格镜像）」和「新方案（三竖列）」做直接对照，空间利用率的差异非常直观。</p>
+
+  <div class="ba-grid">
+    <div class="ba-box before">
+      <div class="ba-head">
+        <b>现状（v2 方案 D · 横排三层 + 4×2 网格）</b>
+        <span class="pill bad" style="margin:0;padding:1px 8px;font-size:11.5px">最小宽 180px · 默认 240px</span>
+      </div>
+      <div style="height:220px;border:1px solid var(--border-strong);border-radius:8px;overflow:hidden;display:flex;background:var(--bg-2);">
+        <div style="flex:1;padding:10px;display:flex;flex-direction:column;justify-content:center;color:var(--text-3);font-size:12px;">
+          <div style="color:var(--text-2);font-weight:600;margin-bottom:4px;">← Prompt 编辑器区域</div>
+          <div>在 240px 发送区宽度下，8 个 Task 拆成 4 列 × 2 行，每格仅宽 ~51px，名称被严重挤压截断。</div>
+        </div>
+        <div class="d-split"></div>
+        <div class="cur-sender" id="baseline-cur-sender"></div>
+      </div>
+      <ul class="muted" style="margin:2px 0 0;padding-left:18px;font-size:12.5px;">
+        <li>4 列并排导致单张卡片宽度被四等分，长名称只能看到开头几个字母。</li>
+        <li>发送区最窄不能低于 180px，且 180px 时底部 5 个发送按钮会横向溢出。</li>
+        <li>Task 布局每次切换（2×2 / 3×2 / 4×2 / 自定义），选择器形态和可读性都在变。</li>
+      </ul>
+    </div>
+
+    <div class="ba-box after">
+      <div class="ba-head">
+        <b>新方案（三竖列 · 从右往左全竖排）</b>
+        <span class="pill good" style="margin:0;padding:1px 8px;font-size:11.5px">最小宽 122px · 默认 222px</span>
+      </div>
+      <div style="height:220px;border:1px solid var(--border-strong);border-radius:8px;overflow:hidden;display:flex;background:var(--bg-2);">
+        <div style="flex:1;padding:10px;display:flex;flex-direction:column;justify-content:center;color:var(--text-3);font-size:12px;">
+          <div style="color:var(--text-2);font-weight:600;margin-bottom:4px;">← Prompt 编辑器区域</div>
+          <div>同样 222px 发送区总宽，Task 列独享 140px 宽度，8 个名称全部清晰可读；若只需看编号，还能一路缩到 122px 总宽！</div>
+        </div>
+        <div class="d-split"></div>
+        <div id="baseline-new-sender" style="height:100%;display:flex;"></div>
+      </div>
+      <ul class="muted" style="margin:2px 0 0;padding-left:18px;font-size:12.5px;">
+        <li>每个 Task 独享整列宽度，纵向顺序永远是 1 → N，不受主界面网格形态干扰。</li>
+        <li>右侧两列操作条锁定 40px 等宽，不再占用垂直空间，也不再出现横向溢出。</li>
+        <li>想专注写 Prompt 时拉到最窄 122px（40+40+40）；想核对分支/路径时拉宽即可展开细节。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- SVG horizontal space comparison -->
+  <svg class="schema-svg" viewBox="0 0 920 148" role="img" aria-label="横向空间结构对比图">
+    <defs>
+      <pattern id="diagLock" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line x1="0" y1="0" x2="0" y2="8" stroke="#e0af68" stroke-opacity="0.22" stroke-width="2"/>
+      </pattern>
+    </defs>
+    <!-- Row 1: Current -->
+    <text x="16" y="26" fill="#a4a8b6" font-size="12" font-weight="600">现状 · 最小总宽 180px（每卡仅 ~36px，仅剩编号）</text>
+    <rect x="16" y="36" width="180" height="30" rx="5" fill="#1c1e26" stroke="#383c48"/>
+    <text x="106" y="55" fill="#a4a8b6" font-size="11.5" text-anchor="middle">历史列 (180px)</text>
+    <rect x="202" y="36" width="516" height="30" rx="5" fill="#1b2232" stroke="#3e5178"/>
+    <text x="460" y="55" fill="#cdd9f7" font-size="11.5" text-anchor="middle">Prompt 编辑器（516px）</text>
+    <rect x="724" y="36" width="180" height="30" rx="5" fill="#2c1d23" stroke="#f7768e"/>
+    <text x="814" y="55" fill="#f7768e" font-size="11.5" font-weight="600" text-anchor="middle">现状发送区最小 180px</text>
+
+    <!-- Row 2: New Minimum -->
+    <text x="16" y="94" fill="#9ece6a" font-size="12" font-weight="600">新方案 · 最小总宽 122px（三竖列等宽 40+40+40，编辑区多出 +58px）</text>
+    <rect x="16" y="104" width="180" height="30" rx="5" fill="#1c1e26" stroke="#383c48"/>
+    <text x="106" y="123" fill="#a4a8b6" font-size="11.5" text-anchor="middle">历史列 (180px)</text>
+    <rect x="202" y="104" width="574" height="30" rx="5" fill="#18271c" stroke="#5b8a44"/>
+    <text x="489" y="123" fill="#b8e58b" font-size="11.5" font-weight="600" text-anchor="middle">Prompt 编辑器（574px，+58px）</text>
+    <rect x="782" y="104" width="40" height="30" rx="5" fill="#1a263e" stroke="#7aa2f7"/>
+    <text x="802" y="123" fill="#7aa2f7" font-size="10.5" font-weight="700" text-anchor="middle">Task</text>
+    <rect x="823" y="104" width="40" height="30" rx="5" fill="url(#diagLock)" stroke="#e0af68"/>
+    <text x="843" y="123" fill="#e0af68" font-size="10" font-weight="600" text-anchor="middle">色+存</text>
+    <rect x="864" y="104" width="40" height="30" rx="5" fill="url(#diagLock)" stroke="#e0af68"/>
+    <text x="884" y="123" fill="#e0af68" font-size="10" font-weight="600" text-anchor="middle">发射</text>
+  </svg>
+</section>
+
+<!-- ================================ 3 ================================ -->
+<section id="workbench">
+  <h2><span class="no">03</span>可拖拽实时交互沙盒</h2>
+  <p>直接按住编辑器与 Task 列之间的<strong>蓝色竖向分隔条</strong>左右拖动，感受 Task 列宽从 <code>40px</code> 到 <code>360px+</code> 的渐进变化；右侧两个固定列始终锁定 <code>40px</code>。也可以直接点击 Task 卡片勾选、双击重命名，或点击右侧按钮测试交互反馈。</p>
+
+  <div class="workbench-shell">
+    <div class="ctrl-grid" id="wb-controls">
+      <div class="ctrl-group">
+        <span class="k">Task 列宽档位</span>
+        <div class="seg-ctl" data-key="twPreset">
+          <button data-val="40">40px 仅编号</button>
+          <button data-val="144" class="on">144px 名称</button>
+          <button data-val="224">224px +分支</button>
+          <button data-val="336">336px 详尽</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">面板高度</span>
+        <input type="range" id="wb-height" min="160" max="360" step="10" value="240">
+        <span class="val" id="wb-height-val">240px</span>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">Task 数</span>
+        <div class="seg-ctl" data-key="taskCount">
+          <button data-val="1">1</button>
+          <button data-val="2">2</button>
+          <button data-val="4">4</button>
+          <button data-val="6">6</button>
+          <button data-val="8" class="on">8</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">编辑状态</span>
+        <div class="seg-ctl" data-key="mode">
+          <button data-val="new" class="on">新建草稿</button>
+          <button data-val="edit">编辑已有 Prompt</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">宽态详情风格</span>
+        <div class="seg-ctl" data-key="detailMode">
+          <button data-val="inline" class="on">样式 A · 单行横向展开</button>
+          <button data-val="two-line">样式 B · 双行卡片展开</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">中间列样式</span>
+        <div class="seg-ctl" data-key="histStyle">
+          <button data-val="capsule" class="on">胶囊分组</button>
+          <button data-val="plain">独立按钮</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">中间列顺序</span>
+        <div class="seg-ctl" data-key="histOrder">
+          <button data-val="dots-top" class="on">颜色在上 · 按钮在下</button>
+          <button data-val="btn-top">按钮在上 · 颜色在下</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">顶部计数头</span>
+        <div class="seg-ctl" data-key="showHeader">
+          <button data-val="0" class="on">关闭（零占位）</button>
+          <button data-val="1">显示（已选计数）</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="k">语言</span>
+        <div class="seg-ctl" data-key="lang">
+          <button data-val="zh" class="on">中文</button>
+          <button data-val="en">English</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live aligned ruler bar -->
+    <div class="ruler-wrap">
+      <div class="ruler-bar" id="wb-ruler">
+        <div class="ruler-seg" style="flex:0 0 176px;">历史 176px</div>
+        <div class="ruler-gap"></div>
+        <div class="ruler-seg" id="ruler-editor" style="flex:1 1 0;">编辑器</div>
+        <div class="ruler-gap"></div>
+        <div class="ruler-seg task-seg" id="ruler-tasks" style="flex:0 0 144px;">⇄ Task 144px</div>
+        <div class="ruler-sep"></div>
+        <div class="ruler-seg fixed-seg" style="flex:0 0 40px;" title="固定宽度，不可调节">🔒40</div>
+        <div class="ruler-sep"></div>
+        <div class="ruler-seg fixed-seg" style="flex:0 0 40px;" title="固定宽度，不可调节">🔒40</div>
+      </div>
+    </div>
+
+    <!-- Live interactive mock window -->
+    <div class="mock-stage">
+      <div class="app-window">
+        <div class="mini-terminal-strip">
+          <span>上方终端区（点击下方 Task 列中的条目，此处实时同步高亮目标终端）</span>
+          <div class="mini-terminal-chips" id="wb-top-chips"></div>
+        </div>
+        <div class="dock" id="wb-dock" style="--h:240px;">
+          <!-- rendered by JS -->
+        </div>
+      </div>
+    </div>
+
+    <!-- Real-time feedback & telemetry -->
+    <div class="sim-toast" id="wb-toast">
+      <span>提示：按住蓝色分隔条左右拖动可自由调宽 Task 列；单击 Task 切换目标，双击可重命名。</span>
+      <span class="faint">绿色圆点 = 当前焦点终端（未手动勾选时的默认目标）</span>
+    </div>
+    <div class="metrics-row" id="wb-metrics"></div>
+  </div>
+</section>
+
+<!-- ================================ 4 ================================ -->
+<section id="tiers">
+  <h2><span class="no">04</span>Task 列四档宽度渐变总览</h2>
+  <p>Task 列基于 CSS Container Query（<code>@container vtaskcol</code>）随自身宽度无级切换展示层次，拖动时不触发 React 重渲染。下面把四种典型宽度下的右侧发送区并排呈现，便于一次看清完整渐变阶梯（以默认 240px 高度、8 个 Task、样式 A 单行展开为例）。</p>
+
+  <div class="tier-grid" id="tier-showcase"></div>
+
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th style="width:155px">宽度档位</th>
+        <th style="width:120px">Task 列宽</th>
+        <th style="width:120px">发送区总宽</th>
+        <th>Task 条目展示内容</th>
+        <th style="width:240px">典型使用场景</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>档位 0 · 极简编号</strong></td>
+        <td><code>40px</code>（最小，40–79px）</td>
+        <td><code>122px</code></td>
+        <td>与右侧两固定列完全等宽（40 / 40 / 40）；仅居中显示 <code>1</code>、<code>2</code>、<code>3</code>…，保留彩虹选中边框与焦点绿点；完整信息放在悬停提示中。</td>
+        <td>专注撰写长 Prompt，把最多水平空间让给中间编辑区，靠数字和位置盲选目标。</td>
+      </tr>
+      <tr class="rec">
+        <td><strong>档位 1 · 名称模式</strong>（默认推荐）</td>
+        <td><code>80–169px</code>（默认 <code>144px</code>）</td>
+        <td><code>226px</code></td>
+        <td>左侧彩色序号徽章 <code>1</code> + 单行 Task 名称（超长尾部省略），无自定义名时显示斜体「未命名」。</td>
+        <td>日常高频状态：总宽比现状 240px 还窄，却能看清所有 8 个 Task 的完整短名。</td>
+      </tr>
+      <tr>
+        <td><strong>档位 2 · 名称 + 上下文</strong></td>
+        <td><code>170–259px</code>（示例 <code>224px</code>）</td>
+        <td><code>306px</code></td>
+        <td>在名称之外亮出 <strong>Git 分支标签</strong>（如 <code>⎇ master</code>、<code>⎇ feat/bottom-dock</code>）；双行样式下同时显式标出 <code>Active</code> 当前焦点。</td>
+        <td>多 worktree 并行开发，仓库同名但分支不同时，防止把 Prompt 发错分支。</td>
+      </tr>
+      <tr>
+        <td><strong>档位 3 · 详尽总览</strong></td>
+        <td><code>≥ 260px</code>（示例 <code>336px</code>）</td>
+        <td><code>418px</code></td>
+        <td>展示 <strong>序号 + 名称 + 当前焦点标记 + Git 分支 + 缩略工作目录</strong>（<code>~/Projects/...</code>），均来自现有 <code>TerminalInfo</code> 与 <code>getTerminalBranch</code>。</td>
+        <td>宽屏多仓库并行、批量编排 6–8 个 Agent 时，把 Task 列当成终端状态清单核对。</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ================================ 5 ================================ -->
+<section id="fixed-cols">
+  <h2><span class="no">05</span>固定列解剖与高度压测（160px ~ 300px）</h2>
+  <p>最右侧的「指令发射列」与中间的「颜色 + 历史操作列」内容本质上都是纯图标操作，加宽后不会多出任何有用信息，因此<strong>宽度统一锁定为 <code>40px</code></strong>（按钮宽 <code>28px</code>，左右留白各 <code>6px</code>），两列之间及与 Task 列之间以 <code>1px</code> 细线隔开，不支持拖拽缩放。</p>
+
+  <div class="callout warn">
+    <div class="t">关键边界验证：面板最矮 160px 时，编辑态的 6 个按钮放得下吗？</div>
+    底部停靠面板允许的最小高度是 <code>160px</code>（<code>MIN_PROMPT_PANEL_BOTTOM_HEIGHT</code>）。此时：<br>
+    • <strong>指令发射列（5 按钮）</strong>：当列高 ≤ 205px 时，按钮高度自动从 <code>28px</code> 收敛至 <code>24px</code>、间距从 <code>5px</code> 收敛至 <code>3px</code>，5 个按钮总高 <code>24×5 + 3×4 + 8 = 140px &lt; 160px</code>，<strong>零截断、无需滚动</strong>。<br>
+    • <strong>历史与颜色列（新建 4 按钮 / 编辑态 6 按钮）</strong>：在 160px 高度下按钮收敛至 <code>21px</code>、间距 <code>2px</code>，即便在按钮最多的<strong>编辑态</strong>（3 颜色点 + 取消 + 保存 + 另存为新 = 6 个），总高 <code>21×6 + 2×6 + 13 = 151px &lt; 160px</code>，<strong>依然 100% 全部可见可点！</strong>
+  </div>
+
+  <div class="stress-row" id="height-stress-showcase"></div>
+
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th style="width:170px">固定列</th>
+        <th style="width:90px">固定宽度</th>
+        <th>按钮清单（从上到下）</th>
+        <th style="width:150px">240px 默认高度</th>
+        <th style="width:150px">160px 极矮高度</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>最右列 · 指令发射器</strong></td>
+        <td class="c"><code>40px</code></td>
+        <td><code>🚀</code> 发送并执行 · <code>⚡</code> 执行 · <code>📤</code> 发送 · <code>📣</code> 全部发送并执行 · <code>⏳</code> 排队发送（若用户在设置中自定义 &gt; 5 个动作，自动启用列内垂直滚动）</td>
+        <td>28×28px，间距 5px，总高 172px（居中舒展）</td>
+        <td>28×24px，间距 3px，总高 140px（全部可见）</td>
+      </tr>
+      <tr>
+        <td><strong>中间列 · 颜色与历史</strong>（新建态）</td>
+        <td class="c"><code>40px</code></td>
+        <td>3 个颜色点（<code>🔴</code> 红 / <code>🟡</code> 黄 / <code>🟢</code> 绿：带颜色存入历史）+ 分隔线 + <code>＋</code> 添加到历史</td>
+        <td>28×26px，总高 130px（胶囊分组居中）</td>
+        <td>28×21px，总高 104px（全部可见）</td>
+      </tr>
+      <tr>
+        <td><strong>中间列 · 颜色与历史</strong>（编辑态）</td>
+        <td class="c"><code>40px</code></td>
+        <td>3 个颜色点（保存并改色）+ 分隔线 + <code>✓</code> 保存 + <code>＋</code> 另存为新 + <code>×</code> 取消</td>
+        <td>28×26px，总高 186px（全部可见）</td>
+        <td>28×21px，总高 151px（全部可见）</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ================================ 6 ================================ -->
+<section id="detail-styles">
+  <h2><span class="no">06</span>宽态详情的两种呈现方式对比</h2>
+  <p>当用户把 Task 列拉宽到 <code>170px</code> 以上时，多出来的水平空间有两种利用策略。这两种都已在第 3 节的交互沙盒中内置切换开关，可以在上面反复试拖比较。</p>
+
+  <div class="cards">
+    <div class="card-doc good">
+      <h4>样式 A · 单行横向渐进展开（推荐）</h4>
+      <ul>
+        <li>每一条 Task 始终保持单行紧凑高度（约 <code>24px</code>），宽度增加后依次向右展开：<code>[序号] 名称</code> → <code>+ ⎇ 分支</code> → <code>+ ~/工作目录</code> + <code>Active</code>。</li>
+        <li><strong>核心优点</strong>：在 240px 默认高度下，<strong>8 个 Task 无论拉多宽都不会出现滚动条</strong>，信息密度最高、视觉扫描路径最短。</li>
+        <li><strong>取舍</strong>：如果同时有极长的自定义名称和极长的目录路径，同一行内会对分支和路径做适度省略。</li>
+      </ul>
+    </div>
+    <div class="card-doc acc">
+      <h4>样式 B · 双行卡片展开</h4>
+      <ul>
+        <li>宽度 &lt; 170px 时仍是单行；宽度 ≥ 170px 时展开为双行卡片：第一行放 <code>[序号] 完整名称 + Active</code>，第二行放 <code>⎇ 分支 · ~/工作目录</code>。</li>
+        <li><strong>核心优点</strong>：Task 名称拥有整行完整宽度，分支和目录也有独立一行，阅读最宽松清晰。</li>
+        <li><strong>取舍</strong>：单条高度增至约 <code>44px</code>，在 240px 默认高度下放 6–8 个 Task 时需要垂直滚动；且跨过 170px 阈值时行高会有一次跃变。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================ 7 ================================ -->
+<section id="edge-cases">
+  <h2><span class="no">07</span>边界场景与保护规则</h2>
+  <div class="flow">
+    <div class="step">
+      <span class="h">拖拽拉窄到底</span>
+      <b>自动贴合 40px 极简态</b>
+      Task 列最小宽度锁定为 <code>40px</code>（发送区总宽 <code>122px</code>），与右侧两列对齐形成整洁的三条等宽窄栏，仅显示数字 1–8。
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <span class="h">拖拽拉宽上限</span>
+      <b>保护编辑器最小宽度</b>
+      延续现有 <code>resolveBottomPanelLayout</code> 保护逻辑：拉宽发送区时，中间 Prompt 文本区始终保留至少 <code>240px</code>（有图片附件时另保附件列）。
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <span class="h">主窗口缩窄</span>
+      <b>先压 Task 列，不动固定列</b>
+      窗口变窄时，历史列和 Task 列按比例临时让出宽度，但右侧两条 40px 固定操作条<strong>绝不压缩、绝不被挤出屏幕</strong>；窗口拉宽后自动恢复记忆宽度。
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <span class="h">无损快捷键与重命名</span>
+      <b>原有交互全部保留</b>
+      序号 1–8 仍与 <code>Cmd+1..8</code> / Leader 数字键严格对应；双击条目就地重命名（仅 40px 极简态双击可改为不触发或弹小气泡，避免 40px 框里打字看不见）。
+    </div>
+  </div>
+
+  <div class="cards">
+    <div class="card-doc warn">
+      <h4>原微型网格指示器（selection-indicator）的去留</h4>
+      <p>现状里发送按钮左侧有一个缩微点阵（表示 4×2 网格中选中了哪几格）。改成竖排列表后，网格形态不再存在，保留点阵反而会与竖排列表脱节。建议改为<strong>移除点阵</strong>，如需要看已选数量，可选配第 3 节中可开关的「顶部极简计数头（<code>2/8</code>）」。</p>
+    </div>
+    <div class="card-doc acc">
+      <h4>旧配置平滑兼容</h4>
+      <p>已有用户本地保存的 <code>bottomSenderWidth</code> 默认值是 <code>240px</code>。直接复用该字段作为整个三竖列发送区总宽（最小下限从 180px 降至 122px）：老用户升级后，<code>240px</code> 总宽自动分配为 <code>Task 列 158px + 40px + 40px + 2px</code>，开箱就是清爽的「完整名称档位」，无需数据迁移。</p>
+    </div>
+    <div class="card-doc vio">
+      <h4>左 / 右停靠面板不受影响</h4>
+      <p>左、右停靠时 Prompt 面板本身就是纵向窄条，发送区位于编辑器下方、水平空间充裕，原有网格镜像与横向按钮栏依然合理，本次改动仅作用于<strong>底部停靠（<code>position === 'bottom'</code>）</strong>。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================================ 8 ================================ -->
+<section id="decisions">
+  <h2><span class="no">08</span>需要你确认的设计细节</h2>
+  <p>以上核心方向已按你的描述完整还原，下面 6 个影响日常手感的交互细节请你在体验完第 3 节沙盒后拍板：</p>
+  <ol class="decide">
+    <li>
+      <div class="q">宽态详情（Task 列 ≥ 170px）采用哪种呈现方式？</div>
+      <div class="desc">可在第 3 节沙盒切「宽态详情风格」对比。</div>
+      <div class="opts">
+        <span class="pill good">样式 A · 单行横向展开（推荐）</span>
+        <span class="pill">样式 B · 双行卡片展开</span>
+      </div>
+      <div class="rec">建议选样式 A：行高稳定、拖动拉宽不跳动，8 个 Task 在默认 240px 高度下全程无需滚动。</div>
+    </li>
+    <li>
+      <div class="q">Task 列拉宽到充裕空间后，最想看到的「详细信息」是哪几项？</div>
+      <div class="desc">目前代码中现成可用的终端数据包括：自定义名称、Git 分支名（<code>getTerminalBranch</code>）、当前工作目录（<code>lastCwd</code>）、当前焦点终端标记（<code>isActive</code>）。</div>
+      <div class="opts">
+        <span class="pill good">名称 → +Git 分支 → +工作目录与焦点标记（推荐）</span>
+        <span class="pill">名称 → +工作目录（不显示分支）</span>
+        <span class="pill">还想增加其他字段（请说明，如运行状态 / 最近命令等）</span>
+      </div>
+      <div class="rec">建议采用「名称 → 分支 → 工作目录 + 焦点」三阶展开：零额外后台开销，且能直接避免发错分支或目录。</div>
+    </li>
+    <li>
+      <div class="q">中间竖条（3 个颜色点 + 添加到历史）的视觉包裹与上下顺序？</div>
+      <div class="desc">在沙盒中可切换「胶囊分组 / 独立按钮」和「颜色在上 / 按钮在上」。</div>
+      <div class="opts">
+        <span class="pill good">胶囊分组 + 颜色在上、按钮在下（推荐）</span>
+        <span class="pill">胶囊分组 + 按钮在上、颜色在下</span>
+        <span class="pill">独立按钮 + 中间细分隔线</span>
+      </div>
+      <div class="rec">建议「胶囊分组」：因为这列夹在 Task 和发射器中间，用外框把 3 个颜色点和「添加到历史」包成一体，能明确表达「颜色是用来标记历史记录的，而不是标记 Task 的」。</div>
+    </li>
+    <li>
+      <div class="q">Task 竖列顶部要不要显示极简计数头（如 <code>2/8</code> 与「清空」按钮）？</div>
+      <div class="desc">可在沙盒中切「顶部计数头」对比。</div>
+      <div class="opts">
+        <span class="pill good">关闭，留出全部垂直高度给 Task（推荐）</span>
+        <span class="pill">始终显示顶部计数头</span>
+        <span class="pill">仅在 Task 列表需要滚动时自动显示</span>
+      </div>
+      <div class="rec">建议关闭（或仅滚动时显示）：关闭后 8 个 Task 在 240px 默认高度下无需滚动，直接扫一眼就能看全所有选中项。</div>
+    </li>
+    <li>
+      <div class="q">Task 列在 40px 极简态下，双击重命名怎么处理？</div>
+      <div class="desc">40px 宽的框放不下文字输入框。</div>
+      <div class="opts">
+        <span class="pill good">极简态禁用就地输入（保留单击勾选，拉宽后可双击重命名）（推荐）</span>
+        <span class="pill">双击时弹出轻量浮层输入框重命名</span>
+      </div>
+      <div class="rec">建议先采用极简态保留单击勾选、拉宽后双击重命名（实现简洁稳定）；若高频在极简态重命名则做浮层输入。</div>
+    </li>
+    <li>
+      <div class="q">发送区默认宽度设为多少更趁手？</div>
+      <div class="desc">总宽 = Task 列宽 + 40px（颜色/历史）+ 40px（发射器）+ 2px 分隔线。</div>
+      <div class="opts">
+        <span class="pill">122px（开箱极简 40px 编号）</span>
+        <span class="pill good">226px ~ 240px（开箱显示 Task 名称，且与旧默认值兼容）（推荐）</span>
+        <span class="pill">306px（开箱直接带分支）</span>
+      </div>
+      <div class="rec">建议维持默认总宽 <code>240px</code>（Task 列分得 <code>158px</code>）：老用户升级无跳变，新用户开箱就能看到完整的 Task 名称，想更省空间时往右一拉即到 122px。</div>
+    </li>
+  </ol>
+</section>
+
+<!-- ================================ 9 ================================ -->
+<section id="impact">
+  <h2><span class="no">09</span>确认后的代码改动范围预估</h2>
+  <p class="muted">本阶段仅出交互设计稿，尚未改动任何业务源码。等你确认上述方案后，预计涉及以下文件与配套双层测试（单元测试 + 自动化测试）：</p>
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th style="width:330px">文件</th>
+        <th>预计改动内容</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>src/utils/prompt-panel-layout.ts</code></td>
+        <td>下调 <code>MIN_PROMPT_BOTTOM_SENDER_WIDTH</code>（180px → 122px）；导出固定列常量与 Task 列宽计算纯函数。</td>
+      </tr>
+      <tr>
+        <td><code>src/components/PromptNotebook/PromptSender.tsx</code></td>
+        <td>底部停靠时渲染三竖列容器：左侧竖排 Task 列表（接入 <code>getTerminalBranch</code> 与 <code>lastCwd</code>）、中间 <code>editorActionsSlot</code> 竖条、右侧竖排 <code>PromptActionButton</code>；左右停靠路径保持不变。</td>
+      </tr>
+      <tr>
+        <td><code>src/components/PromptNotebook/PromptNotebook.tsx</code></td>
+        <td>将 <code>getTerminalBranch</code> 透传至 <code>PromptSender</code>；底部停靠下的 <code>actionsBar</code> 切换为纯图标竖条模式（编辑态含 6 图标）。</td>
+      </tr>
+      <tr>
+        <td><code>src/components/PromptNotebook/PromptNotebook.css</code> &amp; <code>PromptActionButton.css</code></td>
+        <td>新增底部停靠三竖列样式、<code>@container vtaskcol</code> 四档渐进查询与 <code>@container vfixedcol</code> 极矮高度收敛规则。</td>
+      </tr>
+      <tr>
+        <td><code>src/i18n/</code>（en &amp; zh-CN）</td>
+        <td>同步补充新增文案（如当前焦点标记 / 计数头 / 清空选中等，确保中英文双语完整）。</td>
+      </tr>
+      <tr>
+        <td><code>test/unittest/prompt-panel-layout.test.mts</code></td>
+        <td>更新并新增底部最小宽、固定列扣除与 Task 列有效宽度计算的单元测试。</td>
+      </tr>
+      <tr>
+        <td><code>src/autotest/test-prompt-sender.ts</code>（及对应 runner）</td>
+        <td>新增端到端校验：三竖列从右到左 DOM 顺序、40px/144px/224px/336px 宽度下渐进内容显隐、160px 极矮高度编辑态 6 按钮零截断、中英文双语校验。</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ================================ 10 ================================ -->
+<section id="meta">
+  <h2><span class="no">10</span>文档信息与更新记录</h2>
+  <div class="meta-grid">
+    <div>生成分支</div><div><code>master</code></div>
+    <div>对应提交</div><div><code>2652ae7</code></div>
+    <div>应用版本</div><div><code>2.0.1</code></div>
+    <div>文档版本</div><div><code>v2</code></div>
+    <div>前序相关设计稿</div><div><code>docs/html/prompt-bottom-dock-sender-redesign.html</code>（v2 · 2026-11-25 横排三层方案）</div>
+  </div>
+
+  <h3>更新记录（只追加，不改写）</h3>
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th style="width:70px">版本</th>
+        <th style="width:110px">日期</th>
+        <th style="width:90px">分支</th>
+        <th>更新说明</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>v1</td>
+        <td>2026-11-29</td>
+        <td>master</td>
+        <td>初版：提出底部停靠发送区三竖列重构方案（右指令发射 40px 固定 / 中颜色与历史 40px 固定 / 左 Task 竖列 40px+ 可调宽）；内建可实时拖拽调宽的交互沙盒、四档宽度渐变矩阵、160px 极矮高度压测与 6 项待确认决策。</td>
+      </tr>
+      <tr>
+        <td>v2</td>
+        <td>2026-11-29</td>
+        <td>master</td>
+        <td>记录最终定稿：确认采用全部 6 项推荐配置（样式 A 单行渐进展开、名称/分支/目录+焦点四阶信息、中间列胶囊分组+颜色在上按钮在下、关闭顶部计数头、40px 极简态禁用就地双击重命名、默认总宽 240px / 最小 122px），并完成源码实现与配套双层测试更新。</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <footer class="note">
+    本文件完全自包含（无外部依赖），主题颜色与控件尺寸对齐 <code>src/App.css</code>、<code>PromptNotebook.css</code> 与 <code>PromptActionButton.css</code>；所有终端详情字段均对应当前应用已有的 <code>TerminalInfo</code> 与 <code>getTerminalBranch</code> 数据。
+  </footer>
+</section>
+
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var FIXED_COL_W = 40;
+  var SEP_W = 1;
+  var MIN_TASK_W = 40;
+  var MAX_TASK_W = 440;
+  var MIN_EDITOR_W = 240;
+
+  var TASKS = [
+    { id: 't1', name: 'Onward-Agent-Workbench', branch: 'master', cwd: '~/Projects/Onward-Agent-Workbench', active: true },
+    { id: 't2', name: 'git-diff-cache', branch: 'feat/cache-v2', cwd: '~/Projects/Onward-Agent-Workbench', active: false },
+    { id: 't3', name: null, branch: 'main', cwd: '~/workspace/scratch', active: false },
+    { id: 't4', name: 'api-server', branch: 'fix/auth-retry', cwd: '~/Projects/api-server', active: false },
+    { id: 't5', name: 'docs-site', branch: 'docs/v2-guide', cwd: '~/Projects/docs-site', active: false },
+    { id: 't6', name: '前端重构', branch: 'feat/bottom-dock', cwd: '~/Projects/web-console', active: false },
+    { id: 't7', name: null, branch: null, cwd: '~/Downloads', active: false },
+    { id: 't8', name: 'release-notes', branch: 'release/2.0.1', cwd: '~/Projects/release-tools', active: false }
+  ];
+
+  var SELECTED = { t1: true, t4: true };
+
+  var COLORS = [
+    { key: 'red', hex: '#e74c3c' },
+    { key: 'yellow', hex: '#f1c40f' },
+    { key: 'green', hex: '#27ae60' }
+  ];
+
+  var QA = [
+    { k: 'sendAndExecute', e: '🚀', c: 'var(--rainbow-2)', sc: 'Enter' },
+    { k: 'execute',        e: '⚡', c: 'var(--rainbow-6)', sc: 'E' },
+    { k: 'send',           e: '📤', c: 'var(--rainbow-1)', sc: 'S' },
+    { k: 'sendAll',        e: '📣', c: 'var(--rainbow-3)', sc: 'A' },
+    { k: 'queue',          e: '⏳', c: 'var(--rainbow-5)', sc: 'Q' }
+  ];
+
+  var I18N = {
+    zh: {
+      add: '添加到历史',
+      save: '保存修改',
+      cancel: '取消编辑',
+      saveAsNew: '另存为新记录',
+      addWith: { red: '标记为红色并添加到历史', yellow: '标记为黄色并添加到历史', green: '标记为绿色并添加到历史' },
+      saveWith: { red: '保存并标记为红色', yellow: '保存并标记为黄色', green: '保存并标记为绿色' },
+      qa: {
+        sendAndExecute: '发送并执行',
+        execute: '执行（仅发送回车）',
+        send: '仅发送文本',
+        sendAll: '全部发送并执行',
+        queue: '排队发送（Tab）'
+      },
+      unnamed: '未命名',
+      activeTag: '焦点',
+      dblHint: '单击切换发送目标，双击重命名',
+      headTargets: function (sel, n) { return '目标 ' + sel + '/' + n; },
+      clearSel: '清空',
+      titlePh: '标题（可选）',
+      histHead: '历史记录',
+      histCount: '5 条',
+      text: '帮我把底部停靠的发送区改成三竖列：\n1. 最右列：5 个指令发射图标（固定宽）\n2. 中间列：3 个颜色标记 + 添加到历史（固定宽）\n3. 左侧列：竖排 Task 列表（可拉宽看名称与详情）',
+      hist: [
+        { t: '重构 Git Diff 缓存层', p: '先确认失效粒度和触发时机…', c: '#e74c3c' },
+        { t: '补全 Windows 自动化测试', p: '对照 .sh 补齐 .ps1…', c: null },
+        { t: '整理每日构建说明', p: '按发布模板汇总提交…', c: '#f1c40f' },
+        { t: '排查终端重绘闪烁', p: '先采集 trace 定位瓶颈…', c: '#27ae60' },
+        { t: '审查本周分支改动', p: '重点关注状态一致性…', c: null }
+      ]
+    },
+    en: {
+      add: 'Add to history',
+      save: 'Save changes',
+      cancel: 'Cancel editing',
+      saveAsNew: 'Save as new',
+      addWith: { red: 'Add with red tag', yellow: 'Add with yellow tag', green: 'Add with green tag' },
+      saveWith: { red: 'Save with red tag', yellow: 'Save with yellow tag', green: 'Save with green tag' },
+      qa: {
+        sendAndExecute: 'Send and execute',
+        execute: 'Execute (Enter only)',
+        send: 'Send text only',
+        sendAll: 'Send all and execute',
+        queue: 'Queue (Tab)'
+      },
+      unnamed: 'Unnamed',
+      activeTag: 'Active',
+      dblHint: 'Click to toggle target, double-click to rename',
+      headTargets: function (sel, n) { return 'Targets ' + sel + '/' + n; },
+      clearSel: 'Clear',
+      titlePh: 'Title (optional)',
+      histHead: 'History',
+      histCount: '5 items',
+      text: 'Switch the bottom-dock sender to 3 vertical columns:\n1. Rightmost: 5 command launcher icons (fixed width)\n2. Middle: 3 color tags + Add to History (fixed width)\n3. Left: vertical Task list (resizable progressive detail)',
+      hist: [
+        { t: 'Refactor Git Diff cache', p: 'Confirm invalidation granularity first…', c: '#e74c3c' },
+        { t: 'Complete Windows autotests', p: 'Mirror .sh runners in .ps1…', c: null },
+        { t: 'Draft daily release notes', p: 'Summarize commits by area…', c: '#f1c40f' },
+        { t: 'Investigate terminal flicker', p: 'Capture trace before guessing…', c: '#27ae60' },
+        { t: 'Review weekly branch changes', p: 'Focus on state consistency…', c: null }
+      ]
+    }
+  };
+
+  var IC = {
+    add: '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.25 2h1.5v5.25H14v1.5H8.75V14h-1.5V8.75H2v-1.5h5.25z"/></svg>',
+    save: '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.2 11.4 2.8 8l-1.06 1.06L6.2 13.5l8.06-8.06L13.2 4.38z"/></svg>',
+    cancel: '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.1 3 8 6.9 11.9 3 13 4.1 9.1 8l3.9 3.9-1.1 1.1L8 9.1 4.1 13 3 11.9 6.9 8 3 4.1z"/></svg>'
+  };
+
+  var state = {
+    h: 240,
+    tw: 144,
+    taskCount: 8,
+    mode: 'new',
+    detailMode: 'inline',
+    histStyle: 'capsule',
+    histOrder: 'dots-top',
+    showHeader: false,
+    lang: 'zh',
+    editingTaskId: null
+  };
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+
+  function tierInfo(tw) {
+    if (tw < 80)  return { id: 0, label: '档位 0 · 极简编号', cls: 'acc' };
+    if (tw < 170) return { id: 1, label: '档位 1 · Task 名称', cls: 'good' };
+    if (tw < 260) return { id: 2, label: '档位 2 · 名称 + 分支', cls: 'vio' };
+    return { id: 3, label: '档位 3 · 详尽总览', cls: 'warn' };
+  }
+
+  function getSelectedCount(n) {
+    var count = 0;
+    for (var i = 0; i < n; i++) {
+      if (SELECTED[TASKS[i].id]) count++;
+    }
+    return count;
+  }
+
+  function renderVerticalSenderHTML(opts) {
+    var L = I18N[opts.lang];
+    var n = opts.taskCount;
+    var selCount = getSelectedCount(n);
+
+    // 1. Task vertical list (leftmost inside sender, resizable)
+    var headHTML = '';
+    if (opts.showHeader) {
+      headHTML = '<div class="v-task-head">' +
+        '<span class="h-full">' + esc(L.headTargets(selCount, n)) + '</span>' +
+        '<span class="h-short">' + selCount + '/' + n + '</span>' +
+        (selCount > 0 ? '<button type="button" class="h-act" data-sim="clear-sel">' + esc(L.clearSel) + '</button>' : '') +
+        '</div>';
+    }
+
+    var taskRows = '';
+    for (var i = 0; i < n; i++) {
+      var t = TASKS[i];
+      var num = i + 1;
+      var isSel = !!SELECTED[t.id];
+      var displayName = t.name ? t.name : L.unnamed;
+      var fullTitle = 'Task ' + num + (t.name ? ': ' + t.name : '');
+      var tipParts = [fullTitle];
+      if (t.branch) tipParts.push('Branch: ' + t.branch);
+      if (t.cwd) tipParts.push('CWD: ' + t.cwd);
+      if (t.active) tipParts.push('[' + L.activeTag + ']');
+      tipParts.push(L.dblHint);
+      var tooltip = tipParts.join('\n');
+      var colorVar = 'var(--rainbow-' + ((i % 6) + 1) + ')';
+
+      var isEditingThis = opts.interactive && state.editingTaskId === t.id && opts.tw >= 80;
+      var innerBody;
+      if (isEditingThis) {
+        innerBody = '<span class="v-task-badge">' + num + '</span>' +
+          '<input class="v-task-edit" type="text" data-edit-id="' + t.id + '" value="' + esc(t.name || '') + '" placeholder="Task ' + num + '">';
+      } else {
+        var branchBadge = t.branch ? '<span class="v-task-branch">⎇ ' + esc(t.branch) + '</span>' : '';
+        var cwdSpan = t.cwd ? '<span class="v-task-cwd">' + esc(t.cwd) + '</span>' : '';
+        var focusBadge = t.active ? '<span class="v-task-focus-tag">' + esc(L.activeTag) + '</span>' : '';
+
+        if (opts.detailMode === 'two-line') {
+          innerBody = '<span class="v-task-badge">' + num + '</span>' +
+            '<div class="v-task-main">' +
+              '<div class="v-task-title-line">' +
+                '<span class="v-task-name' + (t.name ? '' : ' unnamed') + '">' + esc(displayName) + '</span>' +
+                focusBadge +
+              '</div>' +
+              '<div class="v-task-meta-row">' + branchBadge + cwdSpan + '</div>' +
+            '</div>';
+        } else {
+          innerBody = '<span class="v-task-badge">' + num + '</span>' +
+            '<div class="v-task-main">' +
+              '<span class="v-task-name' + (t.name ? '' : ' unnamed') + '">' + esc(displayName) + '</span>' +
+              branchBadge +
+              cwdSpan +
+              focusBadge +
+            '</div>';
+        }
+      }
+
+      taskRows += '<div class="v-task-item' + (isSel ? ' sel' : '') + '" style="--t:' + colorVar + '" ' +
+        (opts.interactive ? 'data-task-id="' + t.id + '" ' : '') +
+        'title="' + esc(tooltip) + '">' +
+        (t.active ? '<span class="v-task-active-dot" aria-hidden="true"></span>' : '') +
+        '<span class="v-task-num-only">' + num + '</span>' +
+        '<div class="v-task-body">' + innerBody + '</div>' +
+        '</div>';
+    }
+
+    var taskCol = '<div class="v-col-tasks" style="--tw:' + opts.tw + 'px;" data-detail-mode="' + opts.detailMode + '">' +
+      headHTML +
+      '<div class="v-task-list">' + taskRows + '</div>' +
+      '</div>';
+
+    // 2. Middle fixed vertical column: 3 Color Tags + History buttons (40px fixed)
+    var dots = COLORS.map(function (c) {
+      var label = opts.mode === 'edit' ? L.saveWith[c.key] : L.addWith[c.key];
+      return '<button type="button" class="v-dot-btn" style="--c:' + c.hex + '" data-sim="color:' + c.key + '" title="' + esc(label) + '" aria-label="' + esc(label) + '"><i></i></button>';
+    }).join('');
+
+    var histBtns;
+    if (opts.mode === 'new') {
+      histBtns = '<button type="button" class="v-hist-btn pri" data-sim="add-history" title="' + esc(L.add) + '" aria-label="' + esc(L.add) + '">' + IC.add + '</button>';
+    } else {
+      histBtns =
+        '<button type="button" class="v-hist-btn pri" data-sim="save-history" title="' + esc(L.save) + '" aria-label="' + esc(L.save) + '">' + IC.save + '</button>' +
+        '<button type="button" class="v-hist-btn ghost" data-sim="save-as-new" title="' + esc(L.saveAsNew) + '" aria-label="' + esc(L.saveAsNew) + '">' + IC.add + '</button>' +
+        '<button type="button" class="v-hist-btn ghost" data-sim="cancel-edit" title="' + esc(L.cancel) + '" aria-label="' + esc(L.cancel) + '">' + IC.cancel + '</button>';
+    }
+
+    var middleInner = opts.histOrder === 'btn-top'
+      ? histBtns + '<div class="v-hist-sep"></div>' + dots
+      : dots + '<div class="v-hist-sep"></div>' + histBtns;
+
+    var middleCol = '<div class="v-col-history" title="' + (opts.lang === 'zh' ? '固定宽 40px（颜色标记与历史操作）' : 'Fixed 40px (color tags & history actions)') + '">' +
+      '<div class="v-hist-group' + (opts.histStyle === 'capsule' ? ' is-capsule' : '') + '">' +
+      middleInner +
+      '</div></div>';
+
+    // 3. Rightmost fixed vertical column: 5 Icon Command Launchers (40px fixed)
+    var qaBtns = QA.map(function (q) {
+      var label = L.qa[q.k] + '  [' + q.sc + ']';
+      return '<button type="button" class="v-qa-btn" style="--c:' + q.c + '" data-sim="qa:' + q.k + '" title="' + esc(label) + '" aria-label="' + esc(label) + '">' + q.e + '</button>';
+    }).join('');
+
+    var actionsCol = '<div class="v-col-actions" title="' + (opts.lang === 'zh' ? '固定宽 40px（5 个指令发射器）' : 'Fixed 40px (5 command launchers)') + '">' +
+      qaBtns + '</div>';
+
+    return '<div class="v-sender">' +
+      taskCol +
+      '<div class="v-fixed-sep" data-sim="fixed-sep" title="固定分隔线（右侧两列锁定 40px 不可调宽）"></div>' +
+      middleCol +
+      '<div class="v-fixed-sep" data-sim="fixed-sep" title="固定分隔线（右侧两列锁定 40px 不可调宽）"></div>' +
+      actionsCol +
+      '</div>';
+  }
+
+  function renderBaselineComparison() {
+    // Current 4x2 baseline mock
+    var curEl = document.getElementById('baseline-cur-sender');
+    if (curEl) {
+      var cards = '';
+      var mini = '';
+      for (var i = 0; i < 8; i++) {
+        var t = TASKS[i];
+        var sel = !!SELECTED[t.id];
+        var col = 'var(--rainbow-' + ((i % 6) + 1) + ')';
+        cards += '<div class="cur-card' + (sel ? ' sel' : '') + '" style="--t:' + col + '">' +
+          '<span class="ci">' + (i + 1) + '</span>' +
+          '<span class="cn">' + esc(t.name || '未命名') + '</span></div>';
+        mini += '<span' + (sel ? ' class="on"' : '') + '></span>';
+      }
+      var dots = COLORS.map(function (c) {
+        return '<span class="cdot"><i style="--c:' + c.hex + '"></i></span>';
+      }).join('');
+      var qas = QA.map(function (q) {
+        return '<span style="--c:' + q.c + '">' + q.e + '</span>';
+      }).join('');
+      curEl.innerHTML = '<div class="cur-grid">' + cards + '</div>' +
+        '<div class="cur-hrow">' + dots + '<span class="cadd">' + IC.add + '添加</span></div>' +
+        '<div class="cur-qrow"><div class="cur-mini">' + mini + '</div><div class="cur-qa">' + qas + '</div></div>';
+    }
+
+    // New 3-column mock at 222px total (140 + 40 + 40 + 2)
+    var newEl = document.getElementById('baseline-new-sender');
+    if (newEl) {
+      newEl.innerHTML = renderVerticalSenderHTML({
+        tw: 140,
+        taskCount: 8,
+        mode: 'new',
+        detailMode: 'inline',
+        histStyle: 'capsule',
+        histOrder: 'dots-top',
+        showHeader: false,
+        lang: 'zh',
+        interactive: false
+      });
+    }
+  }
+
+  function renderTierShowcase() {
+    var container = document.getElementById('tier-showcase');
+    if (!container) return;
+    var specs = [
+      { tw: 40,  title: '档位 0 · 极简编号', sub: 'Task 40px / 总宽 122px' },
+      { tw: 144, title: '档位 1 · Task 名称', sub: 'Task 144px / 总宽 226px' },
+      { tw: 224, title: '档位 2 · 名称 + 分支', sub: 'Task 224px / 总宽 306px' },
+      { tw: 336, title: '档位 3 · 详尽总览', sub: 'Task 336px / 总宽 418px' }
+    ];
+    container.innerHTML = specs.map(function (sp) {
+      var senderHTML = renderVerticalSenderHTML({
+        tw: sp.tw,
+        taskCount: 8,
+        mode: 'new',
+        detailMode: 'inline',
+        histStyle: 'capsule',
+        histOrder: 'dots-top',
+        showHeader: false,
+        lang: 'zh',
+        interactive: false
+      });
+      return '<div class="tier-card">' +
+        '<div class="tier-head"><b>' + sp.title + '</b><span class="faint">' + sp.sub + '</span></div>' +
+        '<div class="tier-frame">' + senderHTML + '</div>' +
+        '</div>';
+    }).join('');
+  }
+
+  function renderHeightStress() {
+    var container = document.getElementById('height-stress-showcase');
+    if (!container) return;
+    var cases = [
+      { h: 240, mode: 'new',  label: '240px 默认 · 新建态（4 按钮）' },
+      { h: 240, mode: 'edit', label: '240px 默认 · 编辑态（6 按钮）' },
+      { h: 160, mode: 'new',  label: '160px 最矮 · 新建态（零截断）' },
+      { h: 160, mode: 'edit', label: '160px 最矮 · 编辑态（6 按钮零截断）' }
+    ];
+    container.innerHTML = cases.map(function (c) {
+      var senderHTML = renderVerticalSenderHTML({
+        tw: 140,
+        taskCount: 8,
+        mode: c.mode,
+        detailMode: 'inline',
+        histStyle: 'capsule',
+        histOrder: 'dots-top',
+        showHeader: false,
+        lang: 'zh',
+        interactive: false
+      });
+      return '<div class="stress-item">' +
+        '<div class="cap"><b>' + c.label + '</b></div>' +
+        '<div class="stress-frame" style="height:' + c.h + 'px;">' + senderHTML + '</div>' +
+        '</div>';
+    }).join('');
+  }
+
+  function setToast(html) {
+    var el = document.getElementById('wb-toast');
+    if (el) el.innerHTML = html;
+  }
+
+  function syncPresetButtons() {
+    var group = document.querySelector('#wb-controls .seg-ctl[data-key="twPreset"]');
+    if (!group) return;
+    Array.prototype.forEach.call(group.querySelectorAll('button'), function (btn) {
+      var v = parseInt(btn.getAttribute('data-val'), 10);
+      btn.classList.toggle('on', Math.abs(v - state.tw) <= 2);
+    });
+  }
+
+  function renderWorkbench() {
+    var L = I18N[state.lang];
+    var dock = document.getElementById('wb-dock');
+    if (!dock) return;
+    dock.style.setProperty('--h', state.h + 'px');
+
+    // Top mini terminal chips
+    var chipsEl = document.getElementById('wb-top-chips');
+    if (chipsEl) {
+      var chips = '';
+      for (var i = 0; i < state.taskCount; i++) {
+        var t = TASKS[i];
+        var sel = !!SELECTED[t.id];
+        var col = 'var(--rainbow-' + ((i % 6) + 1) + ')';
+        chips += '<span class="mini-tchip' + (sel ? ' is-sel' : '') + '" style="--tc:' + col + '">' +
+          '<i></i>' + (i + 1) + (t.name ? ' · ' + esc(t.name) : '') + '</span>';
+      }
+      chipsEl.innerHTML = chips;
+    }
+
+    // History left column
+    var histItems = L.hist.map(function (item, idx) {
+      var dot = item.c ? '--c:' + item.c : '--b:#484852';
+      return '<div class="hi' + (state.mode === 'edit' && idx === 0 ? ' editing' : '') + '">' +
+        '<i style="' + dot + '"></i><div><b>' + esc(item.t) + '</b><span>' + esc(item.p) + '</span></div></div>';
+    }).join('');
+    var histHTML = '<div class="d-hist"><div class="hh"><span>' + esc(L.histHead) + '</span><span>' + esc(L.histCount) + '</span></div>' +
+      '<div class="hlist">' + histItems + '</div></div>';
+
+    // Editor middle column
+    var titleHTML = state.mode === 'edit'
+      ? '<div class="d-title filled">' + esc(L.hist[0].t) + '</div>'
+      : '<div class="d-title">' + esc(L.titlePh) + '</div>';
+    var editorHTML = '<div class="d-editor">' + titleHTML + '<div class="d-text">' + esc(L.text) + '</div></div>';
+
+    // Right vertical 3-column sender
+    var senderHTML = renderVerticalSenderHTML({
+      tw: state.tw,
+      taskCount: state.taskCount,
+      mode: state.mode,
+      detailMode: state.detailMode,
+      histStyle: state.histStyle,
+      histOrder: state.histOrder,
+      showHeader: state.showHeader,
+      lang: state.lang,
+      interactive: true
+    });
+
+    dock.innerHTML = histHTML +
+      '<div class="d-split"></div>' +
+      editorHTML +
+      '<div class="d-split interactive" id="wb-resizer" title="按住左右拖动调节 Task 列宽度"></div>' +
+      senderHTML;
+
+    // Focus inline edit input if active
+    var editInput = dock.querySelector('.v-task-edit');
+    if (editInput) {
+      editInput.focus();
+      editInput.select();
+    }
+
+    syncPresetButtons();
+    requestAnimationFrame(updateMetricsAndRuler);
+  }
+
+  function updateMetricsAndRuler() {
+    var dock = document.getElementById('wb-dock');
+    if (!dock) return;
+    var editorEl = dock.querySelector('.d-editor');
+    var taskListEl = dock.querySelector('.v-task-list');
+    var histColEl = dock.querySelector('.v-col-history');
+    var actColEl = dock.querySelector('.v-col-actions');
+    var editorW = editorEl ? Math.round(editorEl.getBoundingClientRect().width) : 0;
+    var senderTotalW = state.tw + FIXED_COL_W * 2 + SEP_W * 2;
+    var ti = tierInfo(state.tw);
+
+    // Update ruler widths & labels
+    var rEditor = document.getElementById('ruler-editor');
+    var rTasks = document.getElementById('ruler-tasks');
+    if (rEditor) rEditor.textContent = '编辑器 ' + editorW + 'px';
+    if (rTasks) {
+      rTasks.style.flex = '0 0 ' + state.tw + 'px';
+      rTasks.style.width = state.tw + 'px';
+      rTasks.textContent = state.tw < 76 ? ('⇄ ' + state.tw) : ('⇄ Task ' + state.tw + 'px');
+    }
+
+    // Overflow measurements
+    var taskScrolls = taskListEl ? (taskListEl.scrollHeight > taskListEl.clientHeight + 1) : false;
+    var histClipped = histColEl ? (histColEl.scrollHeight > histColEl.clientHeight + 1) : false;
+    var actClipped = actColEl ? (actColEl.scrollHeight > actColEl.clientHeight + 1) : false;
+
+    var pills = [
+      '<span class="pill ' + ti.cls + '">当前档位：<b>' + ti.label + '</b></span>',
+      '<span class="pill">Task 列宽：<b>' + state.tw + 'px</b></span>',
+      '<span class="pill">发送区总宽：<b>' + senderTotalW + 'px</b>（含 40×2 固定列）</span>',
+      '<span class="pill">编辑器宽度：<b>' + editorW + 'px</b></span>',
+      taskScrolls
+        ? '<span class="pill warn">Task 列：纵向滚动</span>'
+        : '<span class="pill good">Task 列：一屏全可见</span>',
+      (histClipped || actClipped)
+        ? '<span class="pill bad">固定列出现滚动</span>'
+        : '<span class="pill good">固定两列：全部可见无截断</span>'
+    ];
+    var mEl = document.getElementById('wb-metrics');
+    if (mEl) mEl.innerHTML = pills.join('');
+  }
+
+  // ---------- Drag Resizer (real-time width adjustment for Task column) ----------
+  var dragCtx = null;
+  document.addEventListener('mousedown', function (e) {
+    var resizer = e.target.closest('#wb-resizer');
+    if (!resizer) return;
+    e.preventDefault();
+    var dock = document.getElementById('wb-dock');
+    var dockRect = dock.getBoundingClientRect();
+    // Available width for Task col = dockWidth - history(176) - 2*resizer(10) - minEditor(240) - fixedCols(82)
+    var maxAllowed = Math.max(MIN_TASK_W, Math.min(MAX_TASK_W, Math.floor(dockRect.width - 176 - 10 - MIN_EDITOR_W - (FIXED_COL_W * 2 + SEP_W * 2))));
+    dragCtx = { startX: e.clientX, startTw: state.tw, maxTw: maxAllowed, resizer: resizer };
+    resizer.classList.add('dragging');
+    document.body.classList.add('dragging-col');
+  });
+
+  document.addEventListener('mousemove', function (e) {
+    if (!dragCtx) return;
+    // Dragging left increases sender/task column width
+    var delta = dragCtx.startX - e.clientX;
+    var nextTw = Math.max(MIN_TASK_W, Math.min(dragCtx.maxTw, Math.round(dragCtx.startTw + delta)));
+    if (nextTw === state.tw) return;
+    state.tw = nextTw;
+    var taskCol = document.querySelector('#wb-dock .v-col-tasks');
+    if (taskCol) {
+      taskCol.style.setProperty('--tw', nextTw + 'px');
+      taskCol.style.width = nextTw + 'px';
+      taskCol.style.flexBasis = nextTw + 'px';
+    }
+    syncPresetButtons();
+    updateMetricsAndRuler();
+  });
+
+  document.addEventListener('mouseup', function () {
+    if (!dragCtx) return;
+    dragCtx.resizer.classList.remove('dragging');
+    document.body.classList.remove('dragging-col');
+    var ti = tierInfo(state.tw);
+    setToast('<span>已调整 Task 列宽至 <b>' + state.tw + 'px</b>（' + ti.label + '），右侧两列保持 <b>40px 固定</b>。</span><span class="faint">发送区总宽 ' + (state.tw + 82) + 'px</span>');
+    dragCtx = null;
+  });
+
+  // ---------- Workbench Click / Double-Click Interactions ----------
+  var wbDock = document.getElementById('wb-dock');
+  if (wbDock) {
+    wbDock.addEventListener('click', function (e) {
+      if (e.target.closest('.v-task-edit')) return;
+
+      // Clear selection button
+      var simBtn = e.target.closest('[data-sim]');
+      if (simBtn) {
+        var act = simBtn.getAttribute('data-sim');
+        var L = I18N[state.lang];
+        if (act === 'fixed-sep') {
+          setToast('<span><b>🔒 宽度锁定</b>：右侧两列（颜色/历史 与 指令发射器）固定为 40px 不可调节，请拖动 Task 列左侧的蓝色分隔条。</span>');
+          return;
+        }
+        if (act === 'clear-sel') {
+          SELECTED = {};
+          renderWorkbench();
+          setToast('<span>已清空手动选择的 Task，发送动作将默认发往当前焦点终端（Task 1）。</span>');
+          return;
+        }
+        if (act === 'add-history') {
+          setToast('<span><b>＋ ' + esc(L.add) + '</b>：已将当前草稿存入历史记录（无颜色标记）。</span>');
+          return;
+        }
+        if (act === 'save-history') {
+          setToast('<span><b>✓ ' + esc(L.save) + '</b>：已更新当前正在编辑的历史 Prompt。</span>');
+          return;
+        }
+        if (act === 'save-as-new') {
+          setToast('<span><b>＋ ' + esc(L.saveAsNew) + '</b>：已另存为一条新的历史记录。</span>');
+          return;
+        }
+        if (act === 'cancel-edit') {
+          state.mode = 'new';
+          syncSegControl('mode', 'new');
+          renderWorkbench();
+          setToast('<span><b>× ' + esc(L.cancel) + '</b>：已退出编辑态，切回新建草稿。</span>');
+          return;
+        }
+        if (act.indexOf('color:') === 0) {
+          var ck = act.slice(6);
+          var txt = state.mode === 'edit' ? L.saveWith[ck] : L.addWith[ck];
+          setToast('<span><b>● 颜色操作</b>：触发「' + esc(txt) + '」。</span>');
+          return;
+        }
+        if (act.indexOf('qa:') === 0) {
+          var qk = act.slice(3);
+          var qObj = QA.filter(function (x) { return x.k === qk; })[0];
+          var targetNames = [];
+          if (qk === 'sendAll') {
+            for (var i = 0; i < state.taskCount; i++) targetNames.push('Task ' + (i + 1));
+          } else {
+            for (var j = 0; j < state.taskCount; j++) {
+              if (SELECTED[TASKS[j].id]) targetNames.push('Task ' + (j + 1) + (TASKS[j].name ? ' (' + TASKS[j].name + ')' : ''));
+            }
+            if (!targetNames.length) targetNames.push('Task 1（当前焦点）');
+          }
+          setToast('<span><b>' + (qObj ? qObj.e + ' ' : '') + esc(L.qa[qk]) + '</b> → 目标：' + esc(targetNames.join('、')) + '</span>');
+          return;
+        }
+      }
+
+      // Toggle Task selection
+      var taskItem = e.target.closest('.v-task-item[data-task-id]');
+      if (taskItem) {
+        var tid = taskItem.getAttribute('data-task-id');
+        SELECTED[tid] = !SELECTED[tid];
+        renderWorkbench();
+        var tObj = TASKS.filter(function (x) { return x.id === tid; })[0];
+        var idx = TASKS.indexOf(tObj) + 1;
+        setToast('<span>' + (SELECTED[tid] ? '已勾选' : '已取消勾选') + ' <b>Task ' + idx + (tObj && tObj.name ? ' · ' + esc(tObj.name) : '') + '</b>（当前共选 ' + getSelectedCount(state.taskCount) + '/' + state.taskCount + '）。</span>');
+      }
+    });
+
+    // Double-click to inline rename when wide enough
+    wbDock.addEventListener('dblclick', function (e) {
+      var taskItem = e.target.closest('.v-task-item[data-task-id]');
+      if (!taskItem) return;
+      var tid = taskItem.getAttribute('data-task-id');
+      if (state.tw < 80) {
+        setToast('<span>当前处于 <b>40px 极简编号态</b>，请先向左拖动蓝色分隔条拉宽 Task 列至 ≥ 80px 再双击重命名。</span>');
+        return;
+      }
+      state.editingTaskId = tid;
+      renderWorkbench();
+    });
+
+    // Commit or cancel rename
+    wbDock.addEventListener('keydown', function (e) {
+      var inp = e.target.closest('.v-task-edit');
+      if (!inp) return;
+      if (e.key === 'Enter') {
+        commitRename(inp);
+      } else if (e.key === 'Escape') {
+        state.editingTaskId = null;
+        renderWorkbench();
+      }
+    });
+    wbDock.addEventListener('focusout', function (e) {
+      var inp = e.target.closest('.v-task-edit');
+      if (!inp) return;
+      commitRename(inp);
+    });
+  }
+
+  function commitRename(inp) {
+    var id = inp.getAttribute('data-edit-id');
+    var val = inp.value.trim();
+    TASKS.forEach(function (t) {
+      if (t.id === id) t.name = val || null;
+    });
+    state.editingTaskId = null;
+    renderWorkbench();
+    renderBaselineComparison();
+    renderTierShowcase();
+    setToast('<span>已重命名为：<b>' + esc(val || '（恢复未命名）') + '</b>，上方对比图与四档矩阵已同步更新。</span>');
+  }
+
+  // ---------- Controls Wiring ----------
+  function syncSegControl(key, val) {
+    var group = document.querySelector('#wb-controls .seg-ctl[data-key="' + key + '"]');
+    if (!group) return;
+    Array.prototype.forEach.call(group.querySelectorAll('button'), function (b) {
+      b.classList.toggle('on', b.getAttribute('data-val') === String(val));
+    });
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('#wb-controls .seg-ctl'), function (group) {
+    var key = group.getAttribute('data-key');
+    group.addEventListener('click', function (e) {
+      var btn = e.target.closest('button');
+      if (!btn) return;
+      Array.prototype.forEach.call(group.querySelectorAll('button'), function (b) {
+        b.classList.toggle('on', b === btn);
+      });
+      var raw = btn.getAttribute('data-val');
+      if (key === 'twPreset') {
+        state.tw = parseInt(raw, 10);
+      } else if (key === 'taskCount') {
+        state.taskCount = parseInt(raw, 10);
+      } else if (key === 'showHeader') {
+        state.showHeader = raw === '1';
+      } else {
+        state[key] = raw;
+      }
+      state.editingTaskId = null;
+      renderWorkbench();
+    });
+  });
+
+  var hRange = document.getElementById('wb-height');
+  if (hRange) {
+    hRange.addEventListener('input', function () {
+      state.h = parseInt(hRange.value, 10);
+      document.getElementById('wb-height-val').textContent = state.h + 'px';
+      renderWorkbench();
+    });
+  }
+
+  // ---------- Fixed TOC Active Section Highlight (No Animation) ----------
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll('nav.toc a'));
+  var sections = tocLinks.map(function (a) { return document.querySelector(a.getAttribute('href')); });
+
+  function updateActiveToc() {
+    var current = sections[0];
+    sections.forEach(function (sec) {
+      if (sec && sec.getBoundingClientRect().top <= 140) current = sec;
+    });
+    if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 4) {
+      current = sections[sections.length - 1];
+    }
+    tocLinks.forEach(function (a) {
+      a.classList.toggle('active', current && a.getAttribute('href') === '#' + current.id);
+    });
+  }
+
+  window.addEventListener('scroll', updateActiveToc, { passive: true });
+  window.addEventListener('resize', function () {
+    updateMetricsAndRuler();
+  });
+
+  // Initial render
+  renderBaselineComparison();
+  renderTierShowcase();
+  renderHeightStress();
+  renderWorkbench();
+  updateActiveToc();
+})();
+</script>
+</body>
+</html>

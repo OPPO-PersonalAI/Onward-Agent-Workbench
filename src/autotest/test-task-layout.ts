@@ -145,15 +145,8 @@ export async function testTaskLayout(ctx: AutotestContext): Promise<TestResult[]
     record('TLM-14-task-selector-mirrors-layout', false, { reason: 'grid-never-flipped-to-eight' })
   }
 
-  // ── TLM-19: bottom dock — with two Task rows the selector cards fill the free
-  // height of the sender column ──
-  // Rows are equal `minmax(30px, 1fr)` tracks capped at 96px. At the default 240px
-  // panel two rows land well under the cap, so the strict branch applies: the tracks
-  // consume the whole grid box and the grid reaches the editor actions row (only the
-  // 8px column gap in between). Every card must render its label (stacked, or the
-  // number alone in a very narrow column). This suite starts with the Prompt panel
-  // closed: open it through the sidebar for the measurement and close it again so the
-  // later file-drop cases see the same Task area as before.
+  // ── TLM-19: bottom dock — all 8 Tasks render in a single vertical column left of
+  // the fixed 38px borderless launcher rail, fitting without scrolling at 240px height ──
   if (flippedToEight) {
     const visibleNotebook = () => document.querySelector<HTMLElement>('.prompt-notebook:not(.prompt-notebook-hidden)')
     const promptButton = () => document.querySelector<HTMLButtonElement>('[data-testid="sidebar-prompt-button"]')
@@ -164,49 +157,50 @@ export async function testTaskLayout(ctx: AutotestContext): Promise<TestResult[]
     }
     const measureSelector = () => {
       const notebook = document.querySelector<HTMLElement>('.prompt-notebook:not(.prompt-notebook-hidden)')
-      const grid = notebook?.querySelector<HTMLElement>('.prompt-sender-terminals') ?? null
-      const slot = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-editor-actions-slot"]') ?? null
-      if (!notebook || !grid || !slot) return null
-      const gridStyle = window.getComputedStyle(grid)
-      const tracks = gridStyle.gridTemplateRows.trim().split(/\s+/).map(Number.parseFloat)
-      const gap = Number.parseFloat(gridStyle.rowGap) || 0
-      const gridRect = grid.getBoundingClientRect()
-      const cards = Array.from(grid.querySelectorAll<HTMLElement>('.prompt-sender-terminal'))
+      const sender = notebook?.querySelector<HTMLElement>('.prompt-sender') ?? null
+      const taskCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-task-column"]') ?? null
+      const list = notebook?.querySelector<HTMLElement>('.prompt-sender-terminals') ?? null
+      const actionsCol = notebook?.querySelector<HTMLElement>('[data-testid="prompt-sender-actions-column"]') ?? null
+      if (!notebook || !sender || !taskCol || !list || !actionsCol) return null
+      const cards = Array.from(list.querySelectorAll<HTMLElement>('.prompt-sender-terminal'))
+      const cardRects = cards.map(card => card.getBoundingClientRect())
+      const verticalStacked = cardRects.every((r, i) => i === 0 || (r.top >= cardRects[i - 1].bottom - 1 && Math.abs(r.left - cardRects[0].left) <= 1.5))
       const shown = (element: Element | null) => element !== null && window.getComputedStyle(element).display !== 'none'
+      const tc = taskCol.getBoundingClientRect()
+      const ac = actionsCol.getBoundingClientRect()
       return {
         dock: notebook.getAttribute('data-dock-position'),
-        tracks,
-        used: Math.round(tracks.reduce((sum, track) => sum + track, 0) + gap * Math.max(0, tracks.length - 1)),
-        gridHeight: Math.round(gridRect.height),
-        gridToRow: Math.round(slot.getBoundingClientRect().top - gridRect.bottom),
-        overflowing: grid.scrollHeight > grid.clientHeight + 1,
+        senderLayout: sender.getAttribute('data-sender-layout'),
+        taskWidth: Math.round(tc.width),
+        actionsWidth: Math.round(ac.width),
+        columnsOrdered: tc.right <= ac.left + 3 && ac.left - tc.right >= 0.5,
+        overflowing: list.scrollHeight > list.clientHeight + 1,
+        verticalStacked,
         cards: cards.length,
-        labelled: cards.filter(card => shown(card.querySelector('.prompt-sender-terminal-stack'))
+        labelled: cards.filter(card => shown(card.querySelector('.prompt-sender-terminal-row'))
           || shown(card.querySelector('.prompt-sender-terminal-number-only'))).length
       }
     }
-    const fillReady = await waitFor(
-      'task-selector-fills-sender-column',
+    const listReady = await waitFor(
+      'task-selector-vertical-eight-tasks',
       () => {
         const m = measureSelector()
-        return m !== null && m.cards === 8 && m.tracks.length === 2
+        return m !== null && m.cards === 8
       },
       8000,
       120
     )
     const m = measureSelector()
-    const tracks = m?.tracks ?? []
-    const equalRows = tracks.length === 2 && Math.abs(tracks[0] - tracks[1]) <= 1
-    const uncapped = tracks.length > 0 && tracks.every(track => track >= 29.5 && track < 95.5)
-    const fills = m !== null && !m.overflowing && Math.abs(m.used - m.gridHeight) <= 2 && m.gridToRow >= -1 && m.gridToRow <= 10
+    const fixedWidthsOk = m !== null && Math.abs(m.actionsWidth - 38) <= 1.5
     let restored = true
     if (openedForCheck) {
       promptButton()?.click()
       restored = await waitFor('prompt-panel-closed-after-selector-fill', () => visibleNotebook() === null, 4000, 60)
     }
     record('TLM-19-bottom-selector-cards-fill-sender-column',
-      fillReady && m?.dock === 'bottom' && equalRows && uncapped && fills && m?.labelled === 8 && restored,
-      { ...(m ?? { reason: 'selector-not-found' }), equalRows, uncapped, fills, openedForCheck, restored })
+      listReady && m?.dock === 'bottom' && m?.senderLayout === 'vertical-columns' && m?.columnsOrdered
+        && fixedWidthsOk && m?.verticalStacked && !m?.overflowing && m?.labelled === 8 && restored,
+      { ...(m ?? { reason: 'selector-not-found' }), fixedWidthsOk, openedForCheck, restored })
   }
 
   // ── TLM-04: switching back to single shrinks the grid ──
