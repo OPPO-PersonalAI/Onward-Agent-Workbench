@@ -23,14 +23,32 @@
 }
 
 .terminal-container .xterm-viewport {
-  overflow-y: auto !important;
+  overflow: hidden !important;
+  background-color: transparent;
+  pointer-events: none;
 }
 
 .terminal-container .xterm-screen {
   height: 100%;
 }
 
-/* Scrollbar styling */
+/* Scrollbar styling (xterm 6.0 SmoothScrollableElement + legacy fallback) */
+.terminal-container .xterm .xterm-scrollable-element > .scrollbar.vertical {
+  width: 8px !important;
+}
+
+.terminal-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 8px !important;
+  left: 0 !important;
+  background: var(--border-strong) !important;
+  border-radius: 6px;
+}
+
+.terminal-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider:hover,
+.terminal-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider.active {
+  background: var(--text-3) !important;
+}
+
 .terminal-container .xterm-viewport::-webkit-scrollbar {
   width: 8px;
 }

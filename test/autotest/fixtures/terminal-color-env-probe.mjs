@@ -6,11 +6,18 @@
 
 const wantedKeys = [
   'TERM',
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
   'COLORTERM',
   'CLICOLOR',
   'CLICOLOR_FORCE',
   'FORCE_COLOR',
   'NO_COLOR',
+  'ITERM_SESSION_ID',
+  'VSCODE_PID',
+  'ANTIGRAVITY_CLI_ALIAS',
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
 ]
 
 function readEnvCaseInsensitive(key) {

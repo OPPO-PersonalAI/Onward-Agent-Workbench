@@ -15,16 +15,48 @@
  *   TP-03  Input latency under load — write roundtrip while terminals produce output
  *   TP-04  Terminal output integrity — buffered data is not lost or corrupted
  *   TP-05  Terminal dispose cleanup — buffers are flushed and released on dispose
+ *   TP-06  DEC Mode 2026 DECRQM (?2026$p -> ;2$y / ;1$y) & protocol-reply filter
+ *   TP-07  DEC Mode 2026 multi-chunk redraw — N=5 trials, zero blank/torn onRender frames
+ *   TP-08  Unsynced short-erase coalescing under interactiveBoost — N=5 trials, zero blank frames
+ *   TP-09  DEC Mode 2026 single-frame commit-to-render latency (< 50 ms, N=3 trials, >=1 within budget)
  */
 import type { AutotestContext, TestResult } from './types'
+
+// User-confirmed Mode 2026 synchronized frame commit-to-render latency budget (< 50 ms).
+const MODE_2026_SYNC_FRAME_BUDGET_MS = 50
 
 type PerfMonitorLike = {
   recordInputLatency: (latencyMs: number) => void
 }
 
+type XTermBufferLineLike = {
+  translateToString: (trimRight?: boolean) => string
+}
+
+type XTermLike = {
+  input: (data: string, wasUserInput?: boolean) => void
+  write: (data: string, callback?: () => void) => void
+  onData: (listener: (data: string) => void) => { dispose: () => void }
+  onRender: (listener: (range: { start: number; end: number }) => void) => { dispose: () => void }
+  rows: number
+  cols: number
+  buffer: {
+    active: {
+      baseY: number
+      viewportY: number
+      getLine: (y: number) => XTermBufferLineLike | undefined
+    }
+  }
+}
+
+type ManagedSessionLike = {
+  terminal: XTermLike
+  interactiveBoostUntil?: number
+}
+
 type TerminalSessionManagerLike = {
   focusIfNeeded: (id: string) => boolean
-  getSession: (id: string) => { terminal: { input: (data: string, wasUserInput?: boolean) => void } } | undefined
+  getSession: (id: string) => ManagedSessionLike | undefined
 }
 
 function getPerfMonitor(): PerfMonitorLike | null {
@@ -103,8 +135,36 @@ function computeLatencyStats(latencies: number[]) {
   }
 }
 
+function readViewportRow(xterm: XTermLike, oneBasedRow: number): string {
+  const active = xterm.buffer.active
+  return active.getLine(active.baseY + (oneBasedRow - 1))?.translateToString(true) ?? ''
+}
+
+function inspectProbeRows(xterm: XTermLike): {
+  allPresent: boolean
+  uniformGen: number | null
+  rowGens: Array<number | null>
+} {
+  const rowGens: Array<number | null> = []
+  for (let row = 4; row <= 10; row++) {
+    const line = readViewportRow(xterm, row)
+    const match = /AGY_SYNC_ROW_\d+_GEN_(\d+)_/.exec(line)
+    rowGens.push(match ? Number.parseInt(match[1], 10) : null)
+  }
+  const allPresent = rowGens.every((g): g is number => g !== null)
+  if (!allPresent) {
+    return { allPresent: false, uniformGen: null, rowGens }
+  }
+  const unique = new Set(rowGens as number[])
+  return {
+    allPresent: true,
+    uniformGen: unique.size === 1 ? (rowGens[0] as number) : null,
+    rowGens
+  }
+}
+
 export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult[]> {
-  const { log, sleep, assert, cancelled, terminalId } = ctx
+  const { log, sleep, waitFor, assert, cancelled, terminalId, rootPath } = ctx
   const results: TestResult[] = []
   const _assert = (name: string, ok: boolean, detail?: Record<string, unknown>) => {
     assert(name, ok, detail)
@@ -429,6 +489,517 @@ export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult
       allOk
     })
     await sleep(500)
+  }
+
+  const probeSeparator = platform === 'win32' ? '\\' : '/'
+  const probeScriptPath = `${rootPath}${probeSeparator}agy-sync-probe.mjs`
+  const lineEnding = platform === 'win32' ? '\r\n' : '\n'
+
+  // TP-06: DEC Mode 2026 DECRQM (?2026$p -> ;2$y / ;1$y) and automated protocol-reply filter
+  if (!cancelled()) {
+    log('TP-06:begin')
+    const sessionManager = getSessionManager()
+    const perfMonitor = getPerfMonitor()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached && perfMonitor) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const emittedReplies: string[] = []
+      const onDataSub = attached.terminal.onData((data) => {
+        emittedReplies.push(data)
+      })
+      const originalRecord = perfMonitor.recordInputLatency.bind(perfMonitor)
+      let recordedLatencyCount = 0
+      perfMonitor.recordInputLatency = (ms: number) => {
+        recordedLatencyCount += 1
+        originalRecord(ms)
+      }
+      const boostBefore = attached.interactiveBoostUntil ?? 0
+
+      try {
+        await new Promise<void>((resolve) => attached.terminal.write('\x1b[?2026$p', () => resolve()))
+        await sleep(50)
+        await new Promise<void>((resolve) =>
+          attached.terminal.write('\x1b[?2026h\x1b[?2026$p\x1b[?2026l', () => resolve())
+        )
+        await sleep(50)
+      } finally {
+        onDataSub.dispose()
+        perfMonitor.recordInputLatency = originalRecord
+        // Flush any echoed protocol bytes cleanly from the shell line buffer
+        await window.electronAPI.terminal.write(terminalId, '\x03')
+        await sleep(150)
+      }
+
+      const joinedReplies = emittedReplies.join('')
+      const hasResetReply = joinedReplies.includes('\x1b[?2026;2$y')
+      const hasSetReply = joinedReplies.includes('\x1b[?2026;1$y')
+      const boostUnchanged = (attached.interactiveBoostUntil ?? 0) === boostBefore
+      const noLatencyPollution = recordedLatencyCount === 0
+
+      // On POSIX PTYs, also verify end-to-end child stdin roundtrip via agy-sync-probe.mjs.
+      // (Windows Inbox ConPTY may filter unknown DECRQM unless bundled ConPTY DLL is opted in.)
+      let ptyRoundtripOk = platform === 'win32'
+      let ptyReplyLine = 'skipped-on-win32-inbox-conpty'
+      if (platform !== 'win32') {
+        let rawPtyOut = ''
+        const unsub = window.electronAPI.terminal.onData((id, chunk) => {
+          if (id === terminalId) rawPtyOut += chunk
+        })
+        try {
+          await window.electronAPI.terminal.write(
+            terminalId,
+            `node "${probeScriptPath}" --mode decrqm${lineEnding}`
+          )
+          const sawReply = await waitFor(
+            'tp06-pty-decrqm-reply',
+            () => /__AGY_DECRQM_REPLY__:[0-9a-f]*:[^\r\n]*/.test(rawPtyOut),
+            6000,
+            60
+          )
+          const match = /__AGY_DECRQM_REPLY__:([0-9a-f]*):([^\r\n]*)/.exec(rawPtyOut)
+          ptyReplyLine = match ? match[0] : rawPtyOut.slice(-200)
+          ptyRoundtripOk = sawReply && Boolean(match && match[2].includes('<ESC>[?2026;2$y'))
+        } finally {
+          unsub()
+        }
+        await sleep(150)
+      }
+
+      _assert(
+        'TP-06-mode-2026-decrqm-and-protocol-reply-filter',
+        hasResetReply && hasSetReply && boostUnchanged && noLatencyPollution && ptyRoundtripOk,
+        {
+          hasResetReply,
+          hasSetReply,
+          boostUnchanged,
+          recordedLatencyCount,
+          ptyRoundtripOk,
+          ptyReplyLine
+        }
+      )
+    } else {
+      _assert('TP-06-mode-2026-decrqm-and-protocol-reply-filter', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
+    await sleep(250)
+  }
+
+  // Helper for TP-07 (Mode 2026 sync-frames) and TP-08 (unsynced short-erase under interactiveBoost):
+  // Runs N=5 redraw trials inside the probe and asserts ZERO blank or torn onRender frames.
+  const runMultiChunkRedrawGate = async (opts: {
+    caseId: string
+    withSync: boolean
+    chunkDelayMs: number
+    triggerViaUserInput: boolean
+  }) => {
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+    if (!terminalId || !attached) {
+      _assert(opts.caseId, false, { reason: 'attached terminal session unavailable', terminalId })
+      return
+    }
+
+    sessionManager?.focusIfNeeded(terminalId)
+    await window.electronAPI.terminal.write(terminalId, '\x03')
+    await sleep(200)
+
+    const tag = opts.withSync ? 'SYNC' : 'UNSYNC'
+    const modeArg = opts.withSync ? 'sync-frames' : 'unsynced-burst'
+    const readyMarker = `__AGY_PROBE_READY_${tag}__`
+    const doneMarker = `__AGY_PROBE_DONE_${tag}_5__`
+
+    let renderSub: { dispose: () => void } | null = null
+    let renderFrames = 0
+    let blankFrames = 0
+    let tornFrames = 0
+    const observedGenerations = new Set<number>()
+
+    try {
+      await window.electronAPI.terminal.write(
+        terminalId,
+        `node "${probeScriptPath}" --mode ${modeArg} --trials 5 --chunk-delay-ms ${opts.chunkDelayMs} --handshake${lineEnding}`
+      )
+
+      const readyObserved = await waitFor(
+        `${opts.caseId}-ready`,
+        () => {
+          const statusRow = readViewportRow(attached.terminal, 12)
+          const inspection = inspectProbeRows(attached.terminal)
+          return statusRow.includes(readyMarker) && inspection.allPresent && inspection.uniformGen === 0
+        },
+        7000,
+        40
+      )
+
+      if (!readyObserved) {
+        _assert(opts.caseId, false, {
+          reason: 'probe ready marker not observed',
+          row12: readViewportRow(attached.terminal, 12),
+          rows: inspectProbeRows(attached.terminal)
+        })
+        return
+      }
+
+      renderSub = attached.terminal.onRender(() => {
+        renderFrames += 1
+        const check = inspectProbeRows(attached.terminal)
+        if (!check.allPresent) {
+          blankFrames += 1
+          return
+        }
+        if (check.uniformGen === null) {
+          tornFrames += 1
+          return
+        }
+        observedGenerations.add(check.uniformGen)
+      })
+
+      if (opts.triggerViaUserInput) {
+        // Arms interactiveBoost on both renderer and main process while unsynced erase chunks arrive
+        attached.terminal.input('G', true)
+      } else {
+        await window.electronAPI.terminal.write(terminalId, 'G')
+      }
+
+      const doneObserved = await waitFor(
+        `${opts.caseId}-done`,
+        () => {
+          const statusRow = readViewportRow(attached.terminal, 12)
+          const check = inspectProbeRows(attached.terminal)
+          return statusRow.includes(doneMarker) && check.allPresent && check.uniformGen === 5
+        },
+        10000,
+        40
+      )
+
+      // Disarm onRender BEFORE letting the probe exit so the shell prompt cannot scroll rows 4..10
+      renderSub.dispose()
+      renderSub = null
+
+      // On Windows Inbox ConPTY, also verify multi-chunk ?2026h ... ?2026l parser hold directly on
+      // xterm 6.0.0 across 5 trials with 12 ms inter-chunk splits (> 8 ms cadence).
+      let directSyncHoldOk = true
+      if (opts.withSync && platform === 'win32') {
+        let directBlankOrTorn = 0
+        const directSub = attached.terminal.onRender(() => {
+          const check = inspectProbeRows(attached.terminal)
+          if (!check.allPresent || check.uniformGen === null) {
+            directBlankOrTorn += 1
+          }
+        })
+        try {
+          for (let t = 1; t <= 5; t++) {
+            const gen = 50 + t
+            attached.terminal.write('\x1b[?2026h\x1b[4;1H\x1b[J')
+            await sleep(12)
+            let body = ''
+            for (let row = 4; row <= 10; row++) {
+              body += `\x1b[${row};1HAGY_SYNC_ROW_${row}_GEN_${gen}_${'x'.repeat(32)}`
+            }
+            await new Promise<void>((resolve) =>
+              attached.terminal.write(`${body}\x1b[?2026l`, () => resolve())
+            )
+            await sleep(25)
+          }
+        } finally {
+          directSub.dispose()
+        }
+        directSyncHoldOk = directBlankOrTorn === 0
+      }
+
+      const finalCheck = inspectProbeRows(attached.terminal)
+      const ok =
+        doneObserved &&
+        blankFrames === 0 &&
+        tornFrames === 0 &&
+        directSyncHoldOk &&
+        (observedGenerations.has(5) || finalCheck.uniformGen === 5)
+
+      _assert(opts.caseId, ok, {
+        trials: 5,
+        withSync: opts.withSync,
+        chunkDelayMs: opts.chunkDelayMs,
+        triggerViaUserInput: opts.triggerViaUserInput,
+        doneObserved,
+        renderFrames,
+        blankFrames,
+        tornFrames,
+        directSyncHoldOk,
+        observedGenerations: Array.from(observedGenerations).sort((a, b) => a - b)
+      })
+    } finally {
+      renderSub?.dispose()
+      await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+      await sleep(220)
+    }
+  }
+
+  // TP-07: DEC Mode 2026 multi-chunk redraw (4 intervals * 3 ms = 12 ms > 8 ms focused cadence on POSIX)
+  if (!cancelled()) {
+    log('TP-07:begin')
+    await runMultiChunkRedrawGate({
+      caseId: 'TP-07-mode-2026-sync-redraw-zero-blank-frames',
+      withSync: true,
+      chunkDelayMs: platform === 'win32' ? 1 : 3,
+      triggerViaUserInput: false
+    })
+  }
+
+  // TP-07b: Oversized (> 85 KB > 64 KB FORCE_FLUSH_BYTES) + back-to-back (?2026l + ?2026h in same write)
+  // DEC Mode 2026 redraw — N=5 trials, zero blank or torn intermediate frames across 64 KB IPC splits.
+  if (!cancelled()) {
+    log('TP-07b:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+    if (terminalId && attached) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      if (platform !== 'win32') {
+        let renderSub: { dispose: () => void } | null = null
+        let renderFrames = 0
+        let blankFrames = 0
+        let tornFrames = 0
+        const observedGenerations = new Set<number>()
+
+        try {
+          await window.electronAPI.terminal.write(
+            terminalId,
+            `node "${probeScriptPath}" --mode oversized-back-to-back --trials 5 --chunk-delay-ms 4 --handshake${lineEnding}`
+          )
+          const readyObserved = await waitFor(
+            'TP-07b-ready',
+            () => {
+              const statusRow = readViewportRow(attached.terminal, 12)
+              const check = inspectProbeRows(attached.terminal)
+              return statusRow.includes('__AGY_PROBE_READY_OVERSIZED__') && check.allPresent && check.uniformGen === 0
+            },
+            7000,
+            40
+          )
+
+          if (readyObserved) {
+            renderSub = attached.terminal.onRender(() => {
+              renderFrames += 1
+              const check = inspectProbeRows(attached.terminal)
+              if (!check.allPresent) {
+                blankFrames += 1
+                return
+              }
+              if (check.uniformGen === null) {
+                tornFrames += 1
+                return
+              }
+              observedGenerations.add(check.uniformGen)
+            })
+
+            await window.electronAPI.terminal.write(terminalId, 'G')
+            const doneObserved = await waitFor(
+              'TP-07b-done',
+              () => {
+                const statusRow = readViewportRow(attached.terminal, 12)
+                const check = inspectProbeRows(attached.terminal)
+                return statusRow.includes('__AGY_PROBE_DONE_OVERSIZED_5__') && check.allPresent && check.uniformGen === 5
+              },
+              12000,
+              40
+            )
+            renderSub.dispose()
+            renderSub = null
+
+            const finalCheck = inspectProbeRows(attached.terminal)
+            _assert(
+              'TP-07b-mode-2026-oversized-and-back-to-back-sync-frames',
+              doneObserved &&
+                blankFrames === 0 &&
+                tornFrames === 0 &&
+                (observedGenerations.has(5) || finalCheck.uniformGen === 5),
+              {
+                trials: 5,
+                doneObserved,
+                renderFrames,
+                blankFrames,
+                tornFrames,
+                observedGenerations: Array.from(observedGenerations).sort((a, b) => a - b)
+              }
+            )
+          } else {
+            _assert('TP-07b-mode-2026-oversized-and-back-to-back-sync-frames', false, {
+              reason: 'oversized probe ready marker not observed'
+            })
+          }
+        } finally {
+          renderSub?.dispose()
+          await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+          await sleep(220)
+        }
+      } else {
+        // On Windows Inbox ConPTY (where ConPTY may strip unknown ?2026h before bundled DLL opt-in),
+        // exercise > 85 KB multi-chunk + back-to-back ?2026l+?2026h Mode 2026 frames directly on xterm 6.0.0.
+        let blankFrames = 0
+        let tornFrames = 0
+        const filler = `\x1b[11;1HSTATUS_WIN_OVERSIZED_${'='.repeat(48)}`
+        let seed = '\x1b[2J\x1b[H\x1b[?2026h\x1b[4;1H\x1b[J'
+        for (let row = 4; row <= 10; row++) {
+          seed += `\x1b[${row};1HAGY_SYNC_ROW_${row}_GEN_0_${'x'.repeat(32)}`
+        }
+        seed += '\x1b[?2026l'
+        await new Promise<void>((resolve) => attached.terminal.write(seed, () => resolve()))
+        await sleep(30)
+
+        const sub = attached.terminal.onRender(() => {
+          const check = inspectProbeRows(attached.terminal)
+          if (!check.allPresent) blankFrames += 1
+          else if (check.uniformGen === null) tornFrames += 1
+        })
+        try {
+          let prefix = '\x1b[?2026h\x1b[4;1H\x1b[J'
+          for (let t = 1; t <= 5; t++) {
+            let p1 = prefix
+            for (let row = 4; row <= 7; row++) {
+              p1 += `\x1b[${row};1HAGY_SYNC_ROW_${row}_GEN_${t}_${'x'.repeat(32)}`
+            }
+            while (p1.length < 69 * 1024) p1 += filler
+            attached.terminal.write(p1)
+            await sleep(12)
+
+            let p2 = ''
+            while (p2.length < 16 * 1024) p2 += filler
+            for (let row = 8; row <= 10; row++) {
+              p2 += `\x1b[${row};1HAGY_SYNC_ROW_${row}_GEN_${t}_${'x'.repeat(32)}`
+            }
+            p2 += '\x1b[?2026l'
+            if (t < 5) {
+              p2 += '\x1b[?2026h\x1b[4;1H\x1b[J'
+              prefix = ''
+            }
+            await new Promise<void>((resolve) => attached.terminal.write(p2, () => resolve()))
+            await sleep(25)
+          }
+        } finally {
+          sub.dispose()
+        }
+        const finalCheck = inspectProbeRows(attached.terminal)
+        _assert(
+          'TP-07b-mode-2026-oversized-and-back-to-back-sync-frames',
+          blankFrames === 0 && tornFrames === 0 && finalCheck.uniformGen === 5,
+          { trials: 5, blankFrames, tornFrames, finalGen: finalCheck.uniformGen }
+        )
+      }
+    } else {
+      _assert('TP-07b-mode-2026-oversized-and-back-to-back-sync-frames', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
+  }
+
+  // TP-08: Unsynced short-erase + multi-chunk body with active interactiveBoost (1 ms inter-chunk)
+  if (!cancelled()) {
+    log('TP-08:begin')
+    await runMultiChunkRedrawGate({
+      caseId: 'TP-08-unsynced-short-erase-coalescing-under-boost',
+      withSync: false,
+      chunkDelayMs: 1,
+      triggerViaUserInput: true
+    })
+  }
+
+  // TP-09: DEC Mode 2026 single-frame commit-to-render latency (< 50 ms budget, N=3 trials, >=1 within budget)
+  if (!cancelled()) {
+    log('TP-09:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const LATENCY_TRIALS = 3
+      const trialSamples: Array<{ trial: number; elapsedMs: number | null; withinBudget: boolean }> = []
+
+      try {
+        await window.electronAPI.terminal.write(
+          terminalId,
+          `node "${probeScriptPath}" --mode latency --trials ${LATENCY_TRIALS} --chunk-delay-ms 1 --handshake${lineEnding}`
+        )
+
+        const readyObserved = await waitFor(
+          'tp09-latency-ready',
+          () => readViewportRow(attached.terminal, 12).includes('__AGY_LATENCY_READY__'),
+          7000,
+          40
+        )
+
+        if (readyObserved) {
+          for (let trial = 1; trial <= LATENCY_TRIALS; trial++) {
+            const expectedGen = 100 + trial
+            const elapsedMs = await new Promise<number | null>((resolve) => {
+              let settled = false
+              const finish = (val: number | null) => {
+                if (settled) return
+                settled = true
+                window.clearTimeout(timeoutId)
+                sub.dispose()
+                resolve(val)
+              }
+              const startedAt = performance.now()
+              const sub = attached.terminal.onRender(() => {
+                const check = inspectProbeRows(attached.terminal)
+                if (check.allPresent && check.uniformGen === expectedGen) {
+                  finish(+(performance.now() - startedAt).toFixed(1))
+                }
+              })
+              const timeoutId = window.setTimeout(() => {
+                const fallbackCheck = inspectProbeRows(attached.terminal)
+                if (fallbackCheck.allPresent && fallbackCheck.uniformGen === expectedGen) {
+                  finish(+(performance.now() - startedAt).toFixed(1))
+                } else {
+                  finish(null)
+                }
+              }, 1500)
+              void window.electronAPI.terminal.write(terminalId, 'T')
+            })
+
+            trialSamples.push({
+              trial,
+              elapsedMs,
+              withinBudget: elapsedMs !== null && elapsedMs < MODE_2026_SYNC_FRAME_BUDGET_MS
+            })
+            await sleep(70)
+          }
+        }
+
+        const withinBudgetCount = trialSamples.filter((s) => s.withinBudget).length
+        _assert(
+          'TP-09-mode-2026-sync-frame-latency',
+          readyObserved && trialSamples.length === LATENCY_TRIALS && withinBudgetCount >= 1,
+          {
+            budgetMs: MODE_2026_SYNC_FRAME_BUDGET_MS,
+            trials: LATENCY_TRIALS,
+            withinBudgetCount,
+            samples: trialSamples,
+            rule: `pass if >=1 of ${LATENCY_TRIALS} Mode 2026 sync frames commits & renders in < ${MODE_2026_SYNC_FRAME_BUDGET_MS} ms`
+          }
+        )
+      } finally {
+        await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+        await sleep(220)
+      }
+    } else {
+      _assert('TP-09-mode-2026-sync-frame-latency', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
   }
 
   log('terminal-perf:done', {

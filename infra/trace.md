@@ -141,21 +141,21 @@ Task track (per terminalId)                                         Event name
       │
       ▼
   ipc-handlers.ts:635  TerminalDataBuffer.push
-      │ (buffer:  fast≤128B direct / boost flush / batched 100 ms)
+      │ (buffer:  pure echo <=64B no-ESC direct / 8 ms focused / 16 ms visible / ?2026l early flush)
       ▼
-  ipc-handlers.ts:600  webContents.send(TERMINAL_DATA)               main:terminal-data.ipc-send  (X, path=fast|boost|batched, bufferAgeMs, bytes)
+  ipc-handlers.ts:600  webContents.send(TERMINAL_DATA)               main:terminal-data.ipc-send  (X, path=fast|boost|batched, flushReason, syncOutput, bufferAgeMs, bytes)
 ════════════════════════════════════════════════════════════════════════ IPC boundary
   preload/index.ts:1082   ipcRenderer.on(TERMINAL_DATA)
       │
       ▼
   terminal-session-manager.ts:207  onData listener                   renderer:terminal-data.ipc-recv  (i, bytes)
       │
-      ├─ fast path (≤128B / boost active, no pending):              renderer:terminal-data.fast-path  (i, bytes, interactiveBoost)
+      ├─ fast path (<=64B pure echo, no ESC, no pending):            renderer:terminal-data.fast-path  (i, bytes, interactiveBoost)
       │      ─► writeTerminalData                                    renderer:terminal-data.xterm-write (X, bytes, durationMs)
       │
-      └─ slow path (bufferred):
+      └─ slow path (frame-aligned rAF coalescing):
              pendingData.push + markDirty                             renderer:terminal-data.scheduler-enqueue  (i, bytes, pendingBytes)
-             OutputScheduler.flush (frame-budget loop)                renderer:terminal-data.scheduler-flush  (X, bytes, durationMs)
+             OutputScheduler.flush (single-stage rAF loop)            renderer:terminal-data.scheduler-flush  (X, bytes, durationMs)
                  ─► target.writeData → session.terminal.write         renderer:terminal-data.xterm-write  (X, bytes, durationMs)
 
   (input)   xterm onData → electronAPI.terminal.write                renderer:terminal.send-input  (i, kind, bytes)
@@ -621,10 +621,16 @@ Routed onto per-Task virtual tid (`task-<shortId>` on main, `-rnd` suffix on ren
 
 | Constant | Name | Phase | Call site |
 |---|---|---|---|
-| `MAIN_TERMINAL_DATA_IPC_SEND` | `main:terminal-data.ipc-send` | `X` (has `bufferAgeMs`; dur unused) | `electron/main/ipc-handlers.ts` — every merged send; tagged `path=fast|boost|batched` |
+| `MAIN_TERMINAL_DATA_IPC_SEND` | `main:terminal-data.ipc-send` | `X` (has `bufferAgeMs`; dur unused) | `electron/main/ipc-handlers.ts` — every merged send; tagged `path=fast|boost|batched`, `flushReason`, `syncOutput`, `chunkCount` |
+| `MAIN_TERMINAL_DATA_BUFFER_SYNC_TIMEOUT` | `main:terminal-data.sync-timeout` | `i` | `electron/main/ipc-handlers.ts` via `TerminalDataBuffer` (`terminal-data-buffer.ts`) — an unclosed DEC Mode 2026 (`?2026h`) block hit the 24 ms hold ceiling (`reason=hold-ceiling`) or the 1000 ms stale reset (`reason=stale-reset`). Tagged `terminalId`, `reason`, `heldMs`, `bufferedBytes`. |
+| `MAIN_TERMINAL_DATA_BUFFER_FOCUS_CHANGED` | `main:terminal-data.focus-cadence-changed` | `i` | `electron/main/ipc-handlers.ts` (`GIT_NOTIFY_TERMINAL_FOCUS` / `TERMINAL_NOTIFY_INTERACTIVE_INPUT`) — focused terminal switched, flipping micro-batch cadence between 8 ms (focused) and 16 ms (unfocused visible). Tagged `terminalId`, `previousTerminalId`, `focusedCadenceMs`, `unfocusedCadenceMs`. |
+| `MAIN_TERMINAL_ENV_SANITIZED` | `main:terminal.env-sanitized` | `i` | `electron/main/pty-manager.ts::create` and `electron/main/ipc-handlers.ts` (`CODING_AGENT_LAUNCH`) — `sanitizeTerminalEnvWithReport` cleaned inherited host/IDE/agent env vars and advertised `TERM_PROGRAM=Onward`. Counts/booleans only (`strippedCount`, `termNormalized`, `termProgram`, `userOverrideCount`, optional `useConptyDll` on win32), never raw env values. |
 | `RENDERER_TERMINAL_DATA_IPC_RECV` | `renderer:terminal-data.ipc-recv` | `i` | `src/terminal/terminal-session-manager.ts::registerGlobalDataListener` |
-| `RENDERER_TERMINAL_DATA_FAST_PATH` | `renderer:terminal-data.fast-path` | `i` | Same file, fast-path branch (small chunk or interactive boost) |
-| `RENDERER_TERMINAL_DATA_SCHEDULER_ENQUEUE` | `renderer:terminal-data.scheduler-enqueue` | `i` | Slow-path branch — bytes entered the per-task queue |
+| `RENDERER_TERMINAL_DATA_FAST_PATH` | `renderer:terminal-data.fast-path` | `i` | Same file, fast-path branch (pure short echo `<= 64 B` with no escape sequence and empty pending queue) |
+| `RENDERER_TERMINAL_DATA_SCHEDULER_ENQUEUE` | `renderer:terminal-data.scheduler-enqueue` | `i` | Slow-path branch — bytes entered the per-task frame-aligned queue |
+| `RENDERER_TERMINAL_SCHEDULER_PREEMPTED` | `renderer:terminal-data.scheduler-preempted` | `i` | `src/terminal/terminal-output-scheduler.ts::schedule` — `schedule(true)` cancelled a pending slow batch timer (`batchIntervalMs > 0`) to align focused/interactive output with the immediate `requestAnimationFrame`. Tagged `batchIntervalMs`, `focusedQueueDepth`. |
+| `RENDERER_TERMINAL_CHUNK_BOUNDARY_GUARDED` | `renderer:terminal-data.chunk-boundary-guarded` | `i` | `src/terminal/terminal-session-manager.ts::noteChunkBoundaryGuarded` (from `consumePendingDataChunk` when `findSafeTerminalChunkSplitIndex` backs off to avoid splitting a trailing UTF-16 high surrogate or incomplete `ESC`/`CSI` sequence) — aggregated per >= 1 s per terminal. Tagged `terminalId`, `adjustedCount`, `backoffBytes`, `lastReason`. |
+| `RENDERER_TERMINAL_PROTOCOL_REPLY_FILTERED` | `renderer:terminal.protocol-reply-filtered` | `i` | `src/terminal/terminal-session-manager.ts::noteFilteredProtocolReply` (from `terminal.onData` when `classifyAutomatedTerminalProtocolReply` matches DECRPM/DA/CPR/DSR/XTWINOPS/Kitty-KB-query/focus/mouse/DCS/OSC replies) — forwarded to PTY without triggering `interactiveBoost` or keystroke latency sampling; aggregated per >= 1 s per terminal. Tagged `terminalId`, `count`, `lastKind`. |
 | `RENDERER_TERMINAL_DATA_SCHEDULER_FLUSH` | `renderer:terminal-data.scheduler-flush` | `X` (has `durationMs`) | `src/terminal/terminal-output-scheduler.ts::flush` — aggregate slice (no terminalId) + per-Task slice (with bytes consumed) |
 | `RENDERER_TERMINAL_DATA_XTERM_WRITE` | `renderer:terminal-data.xterm-write` | `X` (has `durationMs`) | `src/terminal/terminal-session-manager.ts::writeTerminalData` — actual `session.terminal.write()` cost |
 | `MAIN_BROWSER_ZOOM_CHANGED` | `main:browser.zoom-changed` | `i` | `electron/main/browser-view-manager.ts` — Open Browser Ctrl/Cmd+wheel (and macOS pinch) zoom. Fires inside the `zoom-changed` handler after re-clamping to the 50–200%/10% ladder. Tags `direction`, `zoomPercent`. |

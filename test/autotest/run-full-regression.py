@@ -1001,6 +1001,17 @@ def force_kill_tree(proc: "subprocess.Popen") -> None:
 # several. If the addon is version-bumped and the patch's mechanism changes,
 # update this token to whatever marker the new patch introduces.
 WEBGL_PATCH_SENTINEL = b"_nv"
+WEBGL_PATCH_REQUIRED_TOKENS = (
+    b"_nv",
+    b"_modelEpoch",
+    b"_seenModelEpoch",
+    b"_rtcRender",
+    b"this._pages.some(",
+)
+WEBGL_PATCH_FORBIDDEN_TOKENS = (
+    b".version++",
+    b"this.version=0",
+)
 
 
 def _check_electron_binary(repo_root: Path) -> Optional[str]:
@@ -1046,19 +1057,27 @@ def _check_webgl_patch(repo_root: Path) -> Optional[str]:
     patched = (data.get("pnpm") or {}).get("patchedDependencies") or {}
     if not any(k.startswith("@xterm/addon-webgl@") for k in patched):
         return None  # spec no longer patches the addon — invariant retired
-    bundle = repo_root / "node_modules" / "@xterm" / "addon-webgl" / "lib" / "addon-webgl.js"
-    if not bundle.is_file():
-        return "node_modules/@xterm/addon-webgl/lib/addon-webgl.js is missing (dependency not installed)"
-    try:
-        blob = bundle.read_bytes()
-    except OSError as e:  # noqa: BLE001
-        return f"could not read the addon-webgl bundle: {e}"
-    if WEBGL_PATCH_SENTINEL not in blob:
-        return (
-            "addon-webgl bundle is UNPATCHED — the global-monotonic atlas "
-            "page-version fix is absent (this ships WebGL terminal corruption "
-            "under multi-task render load)"
-        )
+    for rel in ("addon-webgl.js", "addon-webgl.mjs"):
+        bundle = repo_root / "node_modules" / "@xterm" / "addon-webgl" / "lib" / rel
+        if not bundle.is_file():
+            return f"node_modules/@xterm/addon-webgl/lib/{rel} is missing (dependency not installed)"
+        try:
+            blob = bundle.read_bytes()
+        except OSError as e:  # noqa: BLE001
+            return f"could not read the addon-webgl bundle ({rel}): {e}"
+        missing = [tok.decode("ascii") for tok in WEBGL_PATCH_REQUIRED_TOKENS if tok not in blob]
+        if missing:
+            return (
+                f"addon-webgl bundle ({rel}) is UNPATCHED or partially patched — "
+                f"missing required markers {missing} (ships WebGL terminal corruption "
+                "under multi-task render load)"
+            )
+        leaked = [tok.decode("ascii") for tok in WEBGL_PATCH_FORBIDDEN_TOKENS if tok in blob]
+        if leaked:
+            return (
+                f"addon-webgl bundle ({rel}) still contains unpatched version mutations "
+                f"{leaked} instead of global-monotonic _nv"
+            )
     return None
 
 

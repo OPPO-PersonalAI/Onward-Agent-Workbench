@@ -7,6 +7,138 @@ import { inputPriorityLane } from './input-priority-lane'
 import { perfTrace, perfTraceTask } from '../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
 
+export type TerminalProtocolReplyKind =
+  | 'decrpm'
+  | 'da'
+  | 'cpr-dsr'
+  | 'xtwinops'
+  | 'kitty-kb'
+  | 'focus'
+  | 'mouse'
+  | 'dcs-osc'
+
+const DECRPM_REPLY_RE = /^\x1b\[\??[0-9;]+\$y$/
+const DA_REPLY_RE = /^\x1b\[[?>=][0-9;]*c$/
+const DSR_REPLY_RE = /^\x1b\[\??[0-9;]+n$/
+const CPR_REPLY_RE = /^\x1b\[\??[0-9]+;[0-9]+R$/
+const XTWINOPS_REPLY_RE = /^\x1b\[[468];[0-9]+;[0-9]+t$/
+const KITTY_KB_QUERY_REPLY_RE = /^\x1b\[\?[0-9;]*u$/
+const SGR_MOUSE_REPORT_RE = /^\x1b\[<[0-9;]+[Mm]$/
+const DCS_REPLY_RE = /^\x1bP[\s\S]*(?:\x07|\x1b\\)$/
+const OSC_QUERY_REPLY_RE = /^\x1b\][0-9]+;[\s\S]*(?:\x07|\x1b\\)$/
+
+/**
+ * Classify automatic terminal protocol responses and non-keyboard event reports
+ * emitted by xterm.js through `terminal.onData(...)` so they are forwarded to
+ * the child PTY without falsely activating `interactiveBoost` or polluting
+ * keystroke-to-echo latency measurements.
+ */
+export function classifyAutomatedTerminalProtocolReply(data: string): TerminalProtocolReplyKind | null {
+  if (!data || data.charCodeAt(0) !== 0x1b) return null
+  if (data === '\x1b[I' || data === '\x1b[O') return 'focus'
+  if (DECRPM_REPLY_RE.test(data)) return 'decrpm'
+  if (DA_REPLY_RE.test(data)) return 'da'
+  if (DSR_REPLY_RE.test(data)) return 'cpr-dsr'
+  if (CPR_REPLY_RE.test(data)) return 'cpr-dsr'
+  if (XTWINOPS_REPLY_RE.test(data)) return 'xtwinops'
+  if (KITTY_KB_QUERY_REPLY_RE.test(data)) return 'kitty-kb'
+  if (SGR_MOUSE_REPORT_RE.test(data)) return 'mouse'
+  if (DCS_REPLY_RE.test(data) || OSC_QUERY_REPLY_RE.test(data)) return 'dcs-osc'
+  return null
+}
+
+export function isAutomatedTerminalProtocolReply(data: string): boolean {
+  return classifyAutomatedTerminalProtocolReply(data) !== null
+}
+
+export function containsTerminalEscapeSequence(data: string): boolean {
+  return data.includes('\x1b') || data.includes('\x9b')
+}
+
+export interface SafeTerminalChunkSplit {
+  index: number
+  backoffBytes: number
+  reason: 'none' | 'surrogate' | 'escape'
+}
+
+const MAX_ESCAPE_SEQUENCE_LOOKBACK = 64
+const INCOMPLETE_CSI_RE = /^\x1b\[[\x20-\x3f]*$/
+const INCOMPLETE_ESC_INTERMEDIATE_RE = /^\x1b[\x20-\x2f]+$/
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isIncompleteEscapeTail(tail: string): boolean {
+  if (tail.length === 1) return true
+  const second = tail.charAt(1)
+  if (second === '[') {
+    return INCOMPLETE_CSI_RE.test(tail)
+  }
+  if (second === 'O' || second === 'N') {
+    return tail.length === 2
+  }
+  if (second === ']' || second === 'P' || second === '_' || second === '^') {
+    return !tail.includes('\x07')
+  }
+  return INCOMPLETE_ESC_INTERMEDIATE_RE.test(tail)
+}
+
+/**
+ * Find a safe cut index `<= maxLen` when slicing a large pending terminal chunk
+ * so renderer-side frame chunking never splits a UTF-16 surrogate pair or a
+ * short trailing `ESC` / `CSI` / `OSC` sequence across `terminal.write` calls.
+ */
+export function findSafeTerminalChunkSplitIndex(
+  text: string,
+  maxLen: number,
+  allowZero = false
+): SafeTerminalChunkSplit {
+  if (maxLen <= 0) {
+    return { index: 0, backoffBytes: 0, reason: 'none' }
+  }
+  if (text.length <= maxLen) {
+    return { index: text.length, backoffBytes: 0, reason: 'none' }
+  }
+
+  let cut = maxLen
+  let reason: SafeTerminalChunkSplit['reason'] = 'none'
+
+  if (cut < text.length && isHighSurrogate(text.charCodeAt(cut - 1))) {
+    if (cut > 1 || allowZero) {
+      cut -= 1
+      reason = 'surrogate'
+    }
+  }
+
+  if (cut > 0) {
+    const searchStart = Math.max(0, cut - MAX_ESCAPE_SEQUENCE_LOOKBACK)
+    const escIdx = text.lastIndexOf('\x1b', cut - 1)
+    if (escIdx >= searchStart) {
+      const tail = text.slice(escIdx, cut)
+      if (isIncompleteEscapeTail(tail) && (escIdx > 0 || allowZero)) {
+        cut = escIdx
+        reason = 'escape'
+      }
+    }
+  }
+
+  if (cut === 0 && !allowZero) {
+    const fallback = maxLen >= 2 && isHighSurrogate(text.charCodeAt(maxLen - 1)) ? maxLen - 1 : maxLen
+    return {
+      index: fallback,
+      backoffBytes: maxLen - fallback,
+      reason: fallback < maxLen ? 'surrogate' : 'none'
+    }
+  }
+
+  return {
+    index: cut,
+    backoffBytes: maxLen - cut,
+    reason: cut < maxLen ? reason : 'none'
+  }
+}
+
 export interface TerminalOutputTarget {
   id: string
   hasPendingData: () => boolean
@@ -36,8 +168,8 @@ interface TerminalOutputSchedulerOptions {
 }
 
 const DEFAULT_OPTIONS: Required<TerminalOutputSchedulerOptions> = {
-  batchIntervalMs: 20,
-  minFlushIntervalMs: 20,
+  batchIntervalMs: 0,
+  minFlushIntervalMs: 0,
   visibleFrameBudgetMs: 5,
   inputPressureFrameBudgetMs: 1.5,
   focusedFrameBudgetMs: 8,
@@ -64,6 +196,7 @@ export class TerminalOutputScheduler {
   }
   private readonly queuedLaneById = new Map<string, TerminalOutputQueueName>()
   private scheduled = false
+  private waitingOnDelayTimer = false
   private timeoutId: number | null = null
   private animationFrameId: number | null = null
   private promptInputPressureStartedAt: number | null = null
@@ -147,12 +280,9 @@ export class TerminalOutputScheduler {
     }
   }
 
-  private schedule(immediate: boolean): void {
-    if (this.scheduled) return
-    this.scheduled = true
-
-    const delay = immediate ? 0 : this.options.batchIntervalMs
+  private schedule(immediate: boolean, minDelayMs = 0): void {
     const scheduleFrame = () => {
+      this.waitingOnDelayTimer = false
       this.animationFrameId = requestAnimationFrame(() => {
         this.animationFrameId = null
         this.flush()
@@ -164,18 +294,39 @@ export class TerminalOutputScheduler {
       }, Math.max(32, this.options.batchIntervalMs * 2))
     }
 
+    if (this.scheduled) {
+      // Fix priority inversion: when focused/interactive work arrives while a
+      // slower batch delay timer is still pending, cancel the delay timer and
+      // align immediately with the next animation frame.
+      if (immediate && this.waitingOnDelayTimer) {
+        this.clearScheduledHandles()
+        perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_SCHEDULER_PREEMPTED, {
+          batchIntervalMs: this.options.batchIntervalMs,
+          focusedQueueDepth: this.queues['focused-task'].length
+        })
+        scheduleFrame()
+      }
+      return
+    }
+
+    this.scheduled = true
+
+    const delay = immediate ? 0 : Math.max(minDelayMs, this.options.batchIntervalMs)
     if (delay <= 0) {
       scheduleFrame()
       return
     }
 
+    this.waitingOnDelayTimer = true
     this.timeoutId = window.setTimeout(() => {
       this.timeoutId = null
+      this.waitingOnDelayTimer = false
       scheduleFrame()
     }, delay)
   }
 
   private clearScheduledHandles(): void {
+    this.waitingOnDelayTimer = false
     if (this.timeoutId !== null) {
       window.clearTimeout(this.timeoutId)
       this.timeoutId = null
@@ -258,7 +409,7 @@ export class TerminalOutputScheduler {
     if (!this.hasQueuedWork()) return
 
     if (this.shouldDeferForPromptInput()) {
-      this.schedule(false)
+      this.schedule(false, Math.max(16, this.options.batchIntervalMs))
       return
     }
 

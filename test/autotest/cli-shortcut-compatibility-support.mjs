@@ -110,7 +110,7 @@ function terminalOptions() {
 }
 
 function xtermKeyMethods(dependencies) {
-  const file = source(path.join(XTERM_ROOT, 'browser/Terminal.ts'))
+  const file = source(path.join(XTERM_ROOT, 'browser/CoreBrowserTerminal.ts'))
   const methods = ['_keyDown', '_isThirdLevelShift'].map(name =>
     one(file, node => ts.isMethodDeclaration(node) && node.name.getText(file) === name, `xterm ${name}`).getText(file))
   return evaluate(`class KeyboardProbe { ${methods.join('\n')} }`, 'KeyboardProbe', dependencies)
@@ -155,7 +155,7 @@ export function createHarness(platform, options = {}) {
   const modules = loader(platform, timers)
   const { load } = modules
   const { evaluateKeyboardEvent } = load(path.join(XTERM_ROOT, 'common/input/Keyboard.ts'))
-  const { KeyboardResultType } = load(path.join(XTERM_ROOT, 'common/Types.d.ts'))
+  const { KeyboardResultType } = load(path.join(XTERM_ROOT, 'common/Types.ts'))
   const { C0 } = load(path.join(XTERM_ROOT, 'common/data/EscapeSequences.ts'))
   const clipboard = load(path.join(XTERM_ROOT, 'browser/Clipboard.ts'))
   const core = load(path.join(ROOT, 'src/utils/prompt-input.ts'))

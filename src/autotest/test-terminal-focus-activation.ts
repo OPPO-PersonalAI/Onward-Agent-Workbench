@@ -761,6 +761,136 @@ export async function testTerminalFocusActivation(ctx: AutotestContext): Promise
           }
         )
 
+        // ---- TFA-24: window-focus refresh-only skips forceFit and preserves scrollback ----
+        // Cmd+Tab / Alt+Tab back into Onward fires `window-focus` with an unchanged
+        // container geometry. On `refresh-only`, restoreRendererSurface must call
+        // ordinary `fit(id)` (no `fitAddon.fit()`, no `scrollToBottom()` yank) and
+        // skip post-frame duplicate surface restores across all N=5 trials.
+        {
+          const WINDOW_FOCUS_TRIALS = 5
+          type FocusSessionProbe = {
+            terminal?: {
+              write: (data: string, callback?: () => void) => void
+              scrollToTop: () => void
+              scrollToBottom: () => void
+              buffer: { active: { baseY: number; viewportY: number } }
+            }
+            fitAddon?: { fit: () => void }
+            renderer?: { restoreSurface: (reason: string) => unknown }
+          }
+          const mgr = (window as unknown as {
+            __terminalSessionManager?: { getSession?: (id: string) => FocusSessionProbe | undefined }
+          }).__terminalSessionManager
+          const focusSession = mgr?.getSession?.(terminalId)
+          const windowFocusTrials: Array<{
+            fitAddonCalls: number
+            restorePasses: number
+            baseY: number
+            viewportY: number
+            pixelsLive: boolean
+          }> = []
+          const coalescedWakeupTrials: Array<{
+            fitAddonCalls: number
+            restorePasses: number
+            viewportY: number
+            pixelsLive: boolean
+          }> = []
+
+          if (webglBack && focusSession?.terminal && focusSession.fitAddon && focusSession.renderer) {
+            const xterm = focusSession.terminal
+            const fitAddon = focusSession.fitAddon
+            const rendererLifecycle = focusSession.renderer
+            if (xterm.buffer.active.baseY < 10) {
+              const seedLines =
+                Array.from({ length: 45 }, (_, idx) => `TFA24_SCROLLBACK_LINE_${idx}`).join('\r\n') + '\r\n'
+              await new Promise<void>((resolve) => xterm.write(seedLines, () => resolve()))
+              await sleep(60)
+            }
+            xterm.scrollToTop()
+            await sleep(60)
+
+            const originalFit = fitAddon.fit.bind(fitAddon)
+            const originalRestoreSurface = rendererLifecycle.restoreSurface.bind(rendererLifecycle)
+            let fitAddonCalls = 0
+            let restoreSurfaceCalls = 0
+            fitAddon.fit = () => {
+              fitAddonCalls += 1
+              originalFit()
+            }
+            rendererLifecycle.restoreSurface = (reason: string) => {
+              restoreSurfaceCalls += 1
+              return originalRestoreSurface(reason)
+            }
+            try {
+              for (let trial = 0; trial < WINDOW_FOCUS_TRIALS; trial++) {
+                const callsBefore = restoreSurfaceCalls
+                terminalApi?.notifyHostSurfaceEvent('window-focus')
+                await sleep(140)
+                const surface = findWebglSurface(terminalId)
+                const pixelsLive = Boolean(surface && hasRenderablePixels(readWebglPixels(surface.gl)))
+                windowFocusTrials.push({
+                  fitAddonCalls,
+                  restorePasses: restoreSurfaceCalls - callsBefore,
+                  baseY: xterm.buffer.active.baseY,
+                  viewportY: xterm.buffer.active.viewportY,
+                  pixelsLive
+                })
+              }
+
+              // Also verify Space-switch-back ordering (`document-visible` immediately
+              // followed by `window-focus` within the debounce window) across N=5 trials:
+              // `window-focus` must NOT downgrade `document-visible` or cancel its
+              // post-frame wakeup repaint (so restorePasses === 2), while `refresh-only`
+              // still keeps fitAddonCalls === 0 and preserves scrollback.
+              for (let trial = 0; trial < WINDOW_FOCUS_TRIALS; trial++) {
+                const callsBefore = restoreSurfaceCalls
+                terminalApi?.notifyHostSurfaceEvent('document-visible')
+                terminalApi?.notifyHostSurfaceEvent('window-focus')
+                await sleep(150)
+                const surface = findWebglSurface(terminalId)
+                const pixelsLive = Boolean(surface && hasRenderablePixels(readWebglPixels(surface.gl)))
+                coalescedWakeupTrials.push({
+                  fitAddonCalls,
+                  restorePasses: restoreSurfaceCalls - callsBefore,
+                  viewportY: xterm.buffer.active.viewportY,
+                  pixelsLive
+                })
+              }
+            } finally {
+              fitAddon.fit = originalFit
+              rendererLifecycle.restoreSurface = originalRestoreSurface
+              xterm.scrollToBottom()
+              await sleep(40)
+            }
+          }
+
+          const allWindowFocusTrialsGreen =
+            windowFocusTrials.length === WINDOW_FOCUS_TRIALS &&
+            windowFocusTrials.every(
+              (t) =>
+                t.fitAddonCalls === 0 &&
+                t.restorePasses === 1 &&
+                t.baseY >= 10 &&
+                t.viewportY === 0 &&
+                t.pixelsLive
+            ) &&
+            coalescedWakeupTrials.length === WINDOW_FOCUS_TRIALS &&
+            coalescedWakeupTrials.every(
+              (t) => t.fitAddonCalls === 0 && t.restorePasses >= 2 && t.viewportY === 0 && t.pixelsLive
+            )
+          _assert(
+            'TFA-24-window-focus-preserves-scroll-and-skips-force-fit',
+            webglBack && allWindowFocusTrialsGreen,
+            {
+              webglBack,
+              trials: windowFocusTrials,
+              coalescedWakeupTrials,
+              bugHypothesisFix:
+                'standalone window-focus runs 1 refresh-only pass without fitAddon.fit(), while document-visible + window-focus preserves the post-frame wakeup pass and scrollback across all 5 trials'
+            }
+          )
+        }
+
         // ---- TFA-21/22/23: GPU-crash recovery contract (batch-1 + batch-2 fixes) ----
         // Crash #1 while HIDDEN: recovery must DEFER (a hidden-document
         // rebuild cannot be paint-verified) and execute on the next

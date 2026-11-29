@@ -12,7 +12,13 @@ import { app } from 'electron'
 import { getApiPort } from './api-server'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import { performanceTrace } from './performance-trace'
-import { buildColorCapableTerminalEnv, resolveUserZdotdirForShellIntegration, isolateWindowsShellArgsForAutotest } from './terminal-env'
+import {
+  readTerminalEnvValue,
+  sanitizeTerminalEnvWithReport,
+  shouldUseWindowsConptyDll,
+  resolveUserZdotdirForShellIntegration,
+  isolateWindowsShellArgsForAutotest
+} from './terminal-env'
 import { resolveExistingTerminalCwd } from './terminal-cwd-validation'
 import { buildPowerShellInlineIntegrationCommand } from './powershell-inline-integration'
 import { parseOsc633Cwd, parseOsc7Cwd, parseOsc9Cwd } from '../../src/utils/terminal-cwd-osc'
@@ -39,6 +45,14 @@ export interface PtyOptions {
 const AUTOTEST_WINDOWS_CLEAN_SHELL = platform() === 'win32' && process.env.ONWARD_AUTOTEST === '1' &&
   process.env.ONWARD_AUTOTEST_WINDOWS_CLEAN_SHELL === '1'
 if (AUTOTEST_WINDOWS_CLEAN_SHELL) console.log('[Autotest] Isolated Windows shell startup enabled')
+
+export const WINDOWS_USE_CONPTY_DLL =
+  typeof shouldUseWindowsConptyDll === 'function'
+    ? shouldUseWindowsConptyDll(platform(), process.env)
+    : platform() === 'win32' && process.env.ONWARD_WINDOWS_USE_CONPTY_DLL === '1'
+if (WINDOWS_USE_CONPTY_DLL) {
+  console.log('[PTY] Windows ConPTY bundled DLL mode active (ONWARD_WINDOWS_USE_CONPTY_DLL=1)')
+}
 
 type PtyExitEvent = { exitCode: number; signal?: number }
 type PtySequencePhase = 'content' | 'enter'
@@ -145,7 +159,28 @@ export class PtyManager {
     const execCommand = command || shell
     let execArgs = command ? (args || []) : []
     const shellKind = this.detectShellKind(execCommand)
-    const inheritedEnv = env ? { ...env } : buildColorCapableTerminalEnv(process.env)
+    let inheritedEnv: NodeJS.ProcessEnv
+    if (env) {
+      inheritedEnv = { ...env }
+    } else {
+      let appVersion: string | undefined
+      try {
+        appVersion = app.getVersion()
+      } catch {
+        appVersion = undefined
+      }
+      const envReport = sanitizeTerminalEnvWithReport(process.env, { termProgramVersion: appVersion })
+      inheritedEnv = envReport.env
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_ENV_SANITIZED, {
+        terminalId: id,
+        source: 'pty-default',
+        strippedCount: envReport.strippedCount,
+        termNormalized: envReport.termNormalized,
+        termProgram: envReport.termProgram,
+        userOverrideCount: 0,
+        ...(platform() === 'win32' ? { useConptyDll: WINDOWS_USE_CONPTY_DLL } : {})
+      })
+    }
 
     // On macOS/Linux, launch the default shell as a login shell so that
     // profile files (.zprofile, .bash_profile, .profile) are sourced.
@@ -221,13 +256,15 @@ export class PtyManager {
 
     const spawnStartMs = Date.now()
     const spawnStartUs = performanceTrace.nowUs()
+    const ptyTermName = readTerminalEnvValue(inheritedEnv, 'TERM')?.trim() || 'xterm-256color'
     let ptyProcess: pty.IPty
     try {
       ptyProcess = pty.spawn(execCommand, execArgs, {
-        name: 'xterm-256color',
+        name: ptyTermName,
         cols,
         rows,
         cwd: initialCwd,
+        ...(WINDOWS_USE_CONPTY_DLL ? { useConptyDll: true } : {}),
         env: {
           ...this.getAugmentedEnv(inheritedEnv),
           // Ensure correct UTF-8 locale (if not set on the system)
@@ -259,7 +296,8 @@ export class PtyManager {
         // false. `hasShellIntegration` now means "any injection happened";
         // `integrationMode` names the mechanism.
         hasShellIntegration: integrationMode !== 'none',
-        integrationMode
+        integrationMode,
+        ...(platform() === 'win32' ? { useConptyDll: WINDOWS_USE_CONPTY_DLL } : {})
       })
       performanceTrace.recordComplete('pty.spawn', spawnStartUs, {
         terminalId: id,

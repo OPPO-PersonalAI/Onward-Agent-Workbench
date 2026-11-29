@@ -282,7 +282,7 @@ MIT
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-@xterm/addon-fit 0.10.0
+@xterm/addon-fit 0.11.0
 MIT
 Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -305,7 +305,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@xterm/addon-search 0.15.0
+@xterm/addon-search 0.16.0
 MIT
 Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -328,7 +328,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@xterm/addon-web-links 0.11.0
+@xterm/addon-web-links 0.12.0
 MIT
 Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -351,7 +351,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@xterm/addon-webgl 0.18.0
+@xterm/addon-webgl 0.19.0
 MIT
 Copyright (c) 2018, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -374,7 +374,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@xterm/xterm 5.5.0
+@xterm/xterm 6.0.0
 MIT
 Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)

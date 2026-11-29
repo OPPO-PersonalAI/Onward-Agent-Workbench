@@ -25,7 +25,8 @@ import { getVisibilityHealthSnapshot } from './visibility-watchdog'
 import { readCurrentChangelog, getChangelogStartupState, markChangelogShown } from './changelog'
 import { getTelemetryService } from './telemetry/telemetry-service'
 import { getTelemetryConsent, setTelemetryConsent } from './telemetry/telemetry-consent'
-import { applyTerminalUserEnvVars, buildColorCapableTerminalEnv } from './terminal-env'
+import { applyTerminalUserEnvVars, sanitizeTerminalEnvWithReport } from './terminal-env'
+import { TerminalDataBuffer } from './terminal-data-buffer'
 import { createScreenModeState, scanScreenMode, shouldBlockChangeWorkdirForTui, TerminalScreenModeState } from './terminal-screen-mode'
 import {
   getTerminalCwd,
@@ -189,7 +190,6 @@ async function invalidateGitDiffAfterProjectFileSave(root: string, fullPath: str
 const terminalBracketedPasteCarry = new Map<string, string>()
 const BRACKETED_PASTE_START = '\x1b[200~'
 const BRACKETED_PASTE_END = '\x1b[201~'
-const INTERACTIVE_BOOST_WINDOW_MS = 250
 
 function prepareTextForPaste(text: string): string {
   return text.replace(/\r?\n/g, '\r')
@@ -206,183 +206,27 @@ function updateBracketedPasteMode(id: string, current: boolean, data: string): b
   return next.enabled
 }
 
-/**
- * Batches PTY output data into periodic flushes to reduce IPC message rate.
- * Instead of sending one IPC message per onData callback (which can be
- * 400-1000/s across 4 terminals), data is buffered and flushed at ~60fps.
- */
-type TerminalDataSendPath = 'fast' | 'boost' | 'batched'
-type TerminalDataSend = (id: string, data: string, meta: { path: TerminalDataSendPath; bufferAgeMs: number }) => void
-
-class TerminalDataBuffer {
-  private chunks: string[] = []
-  private totalBytes = 0
-  private timer: ReturnType<typeof setTimeout> | null = null
-  private disposed = false
-  private interactiveBoostUntil = 0
-  private visible = true
-  private firstPushAt = 0
-
-  // IPC flush interval.  The previous value of 16 ms (~60 fps) sent up to
-  // 360 IPC messages/s across 6 terminals, saturating the renderer's main
-  // thread with callback processing alone.  100 ms (~10 fps per terminal)
-  // reduces IPC traffic to ~60 msgs/s while the renderer-side throttle
-  // (50 ms rAF) still provides smooth visual updates by coalescing writes.
-  // Terminal text remains highly responsive — 100 ms of buffering is
-  // imperceptible for human reading of scrolling output.
-  private static readonly FLUSH_INTERVAL_MS = 100
-  // Force flush when buffer exceeds 64KB (keeps large bursts responsive)
-  private static readonly FORCE_FLUSH_BYTES = 64 * 1024
-  private static readonly HIDDEN_MAX_BYTES = 512 * 1024
-
-  constructor(
-    private readonly terminalId: string,
-    private readonly send: TerminalDataSend
-  ) {}
-
-  // Small data threshold for the fast path.  Keystroke echoes from the PTY
-  // are typically 1-4 bytes; ANSI escape sequences for cursor movement or
-  // colour are ~10-30 bytes.  128 bytes is generous enough to cover all
-  // interactive typing feedback while still routing bulk command output
-  // through the batched path.
-  private static readonly FAST_PATH_THRESHOLD = 128
-
-  // Whether the fast path is enabled for this terminal.  Disabled for
-  // hidden terminals to avoid generating high-rate IPC traffic with no
-  // user-visible benefit (the renderer buffers hidden terminal data anyway).
-  private _fastPathEnabled = true
-
-  setFastPathEnabled(enabled: boolean): void {
-    this._fastPathEnabled = enabled
-  }
-
-  setVisible(visible: boolean): void {
-    if (this.disposed || this.visible === visible) return
-    this.visible = visible
-    if (visible) {
-      this.flush()
-      return
-    }
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    this.trimToMaxBytes(TerminalDataBuffer.HIDDEN_MAX_BYTES)
-  }
-
-  notifyInteractiveInput(): void {
-    this.interactiveBoostUntil = Date.now() + INTERACTIVE_BOOST_WINDOW_MS
-    if (this.visible && this.chunks.length > 0) {
-      this.flush()
-    }
-  }
-
-  push(data: string): void {
-    if (this.disposed) return
-
-    if (!this.visible) {
-      this.chunks.push(data)
-      this.totalBytes += data.length
-      this.trimToMaxBytes(TerminalDataBuffer.HIDDEN_MAX_BYTES)
-      return
-    }
-
-    const interactiveBoostActive = this._fastPathEnabled && Date.now() < this.interactiveBoostUntil
-
-    if (interactiveBoostActive && this.chunks.length > 0) {
-      this.flush()
-    }
-
-    if (interactiveBoostActive) {
-      this.send(this.terminalId, data, { path: 'boost', bufferAgeMs: 0 })
-      return
-    }
-
-    // Fast path: small interactive data (keystroke echoes, short escape
-    // sequences) is sent immediately when no data is already buffered.
-    // This eliminates the 100 ms batching delay for interactive typing
-    // while keeping the batched path for bulk output.
-    // Only enabled for visible terminals — hidden terminals always batch.
-    if (
-      this._fastPathEnabled &&
-      data.length <= TerminalDataBuffer.FAST_PATH_THRESHOLD &&
-      this.chunks.length === 0
-    ) {
-      this.send(this.terminalId, data, { path: 'fast', bufferAgeMs: 0 })
-      return
-    }
-
-    if (this.chunks.length === 0) {
-      this.firstPushAt = Date.now()
-    }
-    this.chunks.push(data)
-    this.totalBytes += data.length
-
-    if (this.totalBytes >= TerminalDataBuffer.FORCE_FLUSH_BYTES) {
-      this.flush()
-      return
-    }
-
-    if (!this.timer) {
-      this.timer = setTimeout(() => {
-        this.timer = null
-        this.flush()
-      }, TerminalDataBuffer.FLUSH_INTERVAL_MS)
-    }
-  }
-
-  flush(): void {
-    const startUs = performanceTrace.nowUs()
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    if (this.chunks.length === 0) return
-    const chunkCount = this.chunks.length
-    const byteCount = this.totalBytes
-    const merged = this.chunks.length === 1 ? this.chunks[0] : this.chunks.join('')
-    const bufferAgeMs = this.firstPushAt > 0 ? Date.now() - this.firstPushAt : 0
-    this.chunks = []
-    this.totalBytes = 0
-    this.firstPushAt = 0
-    this.send(this.terminalId, merged, { path: 'batched', bufferAgeMs })
-    performanceTrace.recordComplete('terminal.buffer.flush', startUs, {
-      terminalId: this.terminalId,
-      chunkCount,
-      bytes: byteCount
-    }, 'terminal')
-  }
-
-  private trimToMaxBytes(maxBytes: number): void {
-    while (this.totalBytes > maxBytes && this.chunks.length > 1) {
-      const dropped = this.chunks.shift()!
-      this.totalBytes -= dropped.length
-    }
-
-    if (this.totalBytes <= maxBytes || this.chunks.length === 0) return
-
-    const retained = this.chunks[0].slice(-maxBytes)
-    this.chunks[0] = retained
-    this.totalBytes = retained.length
-  }
-
-  dispose(): void {
-    this.disposed = true
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    if (this.visible) {
-      this.flush()
-    } else {
-      this.chunks = []
-      this.totalBytes = 0
-    }
-  }
-}
-
 // Active data buffers keyed by terminal ID
 const terminalDataBuffers = new Map<string, TerminalDataBuffer>()
+let focusedTerminalDataBufferId: string | null = null
+
+function setFocusedTerminalDataBuffer(nextTerminalId: string | null): void {
+  if (focusedTerminalDataBufferId === nextTerminalId) return
+  const previousTerminalId = focusedTerminalDataBufferId
+  focusedTerminalDataBufferId = nextTerminalId
+  if (previousTerminalId) {
+    terminalDataBuffers.get(previousTerminalId)?.setFocused(false)
+  }
+  if (nextTerminalId) {
+    terminalDataBuffers.get(nextTerminalId)?.setFocused(true)
+  }
+  performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_BUFFER_FOCUS_CHANGED, {
+    terminalId: nextTerminalId,
+    previousTerminalId,
+    focusedCadenceMs: TerminalDataBuffer.FOCUSED_FLUSH_INTERVAL_MS,
+    unfocusedCadenceMs: TerminalDataBuffer.UNFOCUSED_VISIBLE_FLUSH_INTERVAL_MS
+  })
+}
 
 // Tracks the desired fast-path state per terminal so that a
 // `terminal:set-buffer-fast-path` message arriving before the buffer is
@@ -1534,30 +1378,69 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
       terminalOwners.set(id, mainWindow.webContents.id)
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROMPT_INPUT, { stage: 'terminal-owned', terminalId: id.slice(0, 128) })
 
-      // IPC data buffer: merge high-frequency PTY output into batched sends
-      const dataBuffer = new TerminalDataBuffer(id, (tid, mergedData, meta) => {
-        if (!mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(IPC.TERMINAL_DATA, tid, mergedData)
-          performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_IPC_SEND, {
-            path: meta.path,
+      // Dispose any prior dataBuffer for the same terminal ID (e.g. shell restart
+      // without an intervening terminal:dispose) so no stale timer can leak.
+      const existingDataBuffer = terminalDataBuffers.get(id)
+      if (existingDataBuffer) {
+        existingDataBuffer.dispose()
+        terminalDataBuffers.delete(id)
+      }
+
+      // IPC data buffer: merge high-frequency PTY output into frame-aligned sends
+      const dataBuffer = new TerminalDataBuffer(
+        id,
+        (tid, mergedData, meta) => {
+          if (!mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC.TERMINAL_DATA, tid, mergedData)
+            performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_IPC_SEND, {
+              path: meta.path,
+              bytes: mergedData.length,
+              bufferAgeMs: meta.bufferAgeMs,
+              flushReason: meta.flushReason,
+              syncOutput: meta.syncOutput,
+              chunkCount: meta.chunkCount
+            }, { terminalId: tid })
+          }
+          performanceTrace.recordInstant('terminal.ipc.send', {
+            terminalId: tid,
             bytes: mergedData.length,
-            bufferAgeMs: meta.bufferAgeMs
-          }, { terminalId: tid })
+            flowId: performanceTrace.getTaskFlowId(tid) ?? undefined
+          }, 'terminal')
+          // Diagnostic counter
+          if (shouldLog) {
+            let c = ipcDataCounters.get(tid)
+            if (!c) { c = { messages: 0, bytes: 0 }; ipcDataCounters.set(tid, c) }
+            c.messages += 1
+            c.bytes += mergedData.length
+          }
+        },
+        {
+          nowUs: () => performanceTrace.nowUs(),
+          onBatchFlush: (event) => {
+            performanceTrace.recordComplete('terminal.buffer.flush', event.startUs, {
+              terminalId: event.terminalId,
+              chunkCount: event.chunkCount,
+              bytes: event.bytes,
+              flushReason: event.flushReason,
+              syncOutput: event.syncOutput
+            }, 'terminal')
+          },
+          onSyncTimeout: (event) => {
+            performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_BUFFER_SYNC_TIMEOUT, {
+              terminalId: event.terminalId,
+              reason: event.reason,
+              heldMs: event.heldMs,
+              bufferedBytes: event.bufferedBytes
+            }, { terminalId: event.terminalId })
+          }
         }
-        performanceTrace.recordInstant('terminal.ipc.send', {
-          terminalId: tid,
-          bytes: mergedData.length,
-          flowId: performanceTrace.getTaskFlowId(tid) ?? undefined
-        }, 'terminal')
-        // Diagnostic counter
-        if (shouldLog) {
-          let c = ipcDataCounters.get(tid)
-          if (!c) { c = { messages: 0, bytes: 0 }; ipcDataCounters.set(tid, c) }
-          c.messages += 1
-          c.bytes += mergedData.length
-        }
-      })
+      )
       terminalDataBuffers.set(id, dataBuffer)
+      if (focusedTerminalDataBufferId === null) {
+        setFocusedTerminalDataBuffer(id)
+      } else if (focusedTerminalDataBufferId === id) {
+        dataBuffer.setFocused(true)
+      }
       terminalBracketedPasteState.set(id, false)
       terminalBracketedPasteCarry.delete(id)
       terminalScreenModeStates.set(id, createScreenModeState())
@@ -1609,6 +1492,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
       })
 
       const exitDisposable = ptyProcess.onExit(({ exitCode, signal }) => {
+        // Flush any buffered final ANSI/sync output strictly before TERMINAL_EXIT
+        // so child output never arrives after the exit banner in the renderer.
+        dataBuffer.flush('exit')
         performanceTrace.markTaskExited(id, exitCode, signal)
         if (!mainWindow.isDestroyed()) {
           mainWindow.webContents.send(IPC.TERMINAL_EXIT, id, exitCode, signal)
@@ -1912,6 +1798,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   })
 
   ipcMain.on(IPC.TERMINAL_NOTIFY_INTERACTIVE_INPUT, (_, id: string) => {
+    setFocusedTerminalDataBuffer(id)
     const buf = terminalDataBuffers.get(id)
     if (buf) buf.notifyInteractiveInput()
   })
@@ -1934,6 +1821,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     if (buf) {
       buf.dispose()
       terminalDataBuffers.delete(id)
+    }
+    if (focusedTerminalDataBufferId === id) {
+      focusedTerminalDataBufferId = null
     }
     terminalFastPathState.delete(id)
     terminalOutputVisibilityState.delete(id)
@@ -2578,10 +2468,20 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     const rows = payload.rows || 24
     const restartCwd = cwd || process.env.HOME || process.cwd()
 
-    // Build environment: isolate inherited terminal color-disabling flags, then
+    // Build environment: isolate inherited host terminal / IDE / agent flags, then
     // merge user-specified environment variables so explicit overrides still win.
     const userEnvVars = Array.isArray(config.envVars) ? config.envVars : []
-    const env = applyTerminalUserEnvVars(buildColorCapableTerminalEnv(process.env), userEnvVars)
+    const envReport = sanitizeTerminalEnvWithReport(process.env, { termProgramVersion: app.getVersion() })
+    const env = applyTerminalUserEnvVars(envReport.env, userEnvVars)
+    const userOverrideCount = userEnvVars.filter((entry) => Boolean((entry?.key || '').trim().replace(/^['"]|['"]$/g, ''))).length
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_ENV_SANITIZED, {
+      terminalId,
+      source: 'coding-agent',
+      strippedCount: envReport.strippedCount,
+      termNormalized: envReport.termNormalized,
+      termProgram: envReport.termProgram,
+      userOverrideCount
+    })
 
     // Parse user-provided extra arguments with shell-aware quoting
     const extraArgs: string[] = []
@@ -2836,6 +2736,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     return { success: true }
   })
   ipcMain.handle(IPC.GIT_NOTIFY_TERMINAL_FOCUS, async (_event, terminalId: string) => {
+    setFocusedTerminalDataBuffer(typeof terminalId === 'string' && terminalId ? terminalId : null)
     // Drive the GitStateMirror reconcile heartbeat's focused repo (1 s cadence).
     gitWatchManager?.notifyFocus(terminalId)
     return { success: true }

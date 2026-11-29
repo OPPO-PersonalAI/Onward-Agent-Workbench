@@ -616,17 +616,37 @@
   filter: brightness(1.08);
 }
 
-/* xterm.js style overrides */
+/* xterm.js 6.0 style overrides: hide the legacy outer .xterm-viewport (#000
+   background + unused scrollbar gutter) and style the SmoothScrollableElement
+   vertical scrollbar slider */
 .terminal-grid-container .xterm {
   height: 100%;
   padding: 6px;
 }
 
 .terminal-grid-container .xterm-viewport {
-  overflow-y: auto;
+  overflow: hidden !important;
+  background-color: transparent;
+  pointer-events: none;
 }
 
-/* Scroll bar style */
+/* Scroll bar style (xterm 6.0 SmoothScrollableElement + legacy fallback) */
+.terminal-grid-container .xterm .xterm-scrollable-element > .scrollbar.vertical {
+  width: 8px !important;
+}
+
+.terminal-grid-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 8px !important;
+  left: 0 !important;
+  background: var(--border-strong) !important;
+  border-radius: 6px;
+}
+
+.terminal-grid-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider:hover,
+.terminal-grid-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider.active {
+  background: var(--text-3) !important;
+}
+
 .terminal-grid-container .xterm-viewport::-webkit-scrollbar {
   width: 8px;
 }

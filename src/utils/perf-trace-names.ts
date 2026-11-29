@@ -1477,7 +1477,37 @@ export const PERF_TRACE_EVENT = {
   // terminal). Payload: { terminalId, droppedBytes, capBytes, outputActive }.
   // Today the drop is fully silent in production bundles; this closes the
   // last unobservable hop of the renderer data path.
-  RENDERER_TERMINAL_PENDING_DATA_TRIMMED: 'renderer:terminal.pending-data-trimmed'
+  RENDERER_TERMINAL_PENDING_DATA_TRIMMED: 'renderer:terminal.pending-data-trimmed',
+
+  // ───────── Terminal synchronized output & frame-aligned batching (xterm 6.0 / Route 2) ─────────
+  // Main: DEC Mode 2026 (?2026h) stayed open past the 24 ms hold ceiling or the
+  // 1000 ms stale-sync safety reset without a closing ?2026l (ph=i). Payload:
+  // { terminalId, reason: 'hold-ceiling' | 'stale-reset', heldMs, bufferedBytes }.
+  MAIN_TERMINAL_DATA_BUFFER_SYNC_TIMEOUT: 'main:terminal-data.sync-timeout',
+  // Main: focused terminal changed, updating TerminalDataBuffer micro-batch
+  // cadence (8 ms focused vs 16 ms unfocused visible) (ph=i). Payload:
+  // { terminalId, previousTerminalId, focusedCadenceMs, unfocusedCadenceMs }.
+  MAIN_TERMINAL_DATA_BUFFER_FOCUS_CHANGED: 'main:terminal-data.focus-cadence-changed',
+  // Main: buildColorCapableTerminalEnv sanitized inherited host/IDE/agent env
+  // variables at PTY spawn or Coding Agent launch (ph=i; counts/booleans only,
+  // never raw env values). Payload: { terminalId, source, strippedCount,
+  // termNormalized, termProgram, userOverrideCount, useConptyDll? }.
+  MAIN_TERMINAL_ENV_SANITIZED: 'main:terminal.env-sanitized',
+  // Renderer: terminal.onData classified an automated terminal protocol reply
+  // (DECRPM, DA, CPR/DSR, focus report, mouse tracking, DCS/OSC query reply)
+  // and forwarded it to the PTY without triggering interactiveBoost or
+  // keystroke latency sampling (ph=i, aggregated per >=1 s per terminal).
+  // Payload: { terminalId, count, lastKind }.
+  RENDERER_TERMINAL_PROTOCOL_REPLY_FILTERED: 'renderer:terminal.protocol-reply-filtered',
+  // Renderer: TerminalOutputScheduler.schedule(true) preempted a pending slow
+  // batch timer so focused/interactive output aligns with the immediate rAF (ph=i).
+  // Payload: { batchIntervalMs, focusedQueueDepth }.
+  RENDERER_TERMINAL_SCHEDULER_PREEMPTED: 'renderer:terminal-data.scheduler-preempted',
+  // Renderer: consumePendingDataChunk backed off its slice boundary to avoid
+  // splitting a trailing UTF-16 high surrogate or incomplete ESC/CSI sequence
+  // across xterm.write calls (ph=i, aggregated per >=1 s per terminal).
+  // Payload: { terminalId, adjustedCount, backoffBytes, lastReason }.
+  RENDERER_TERMINAL_CHUNK_BOUNDARY_GUARDED: 'renderer:terminal-data.chunk-boundary-guarded'
 } as const
 
 export type PerfTraceEventName = typeof PERF_TRACE_EVENT[keyof typeof PERF_TRACE_EVENT]

@@ -33,9 +33,15 @@ if (Test-Path $LogFile) {
   Remove-Item $LogFile -Force
 }
 
+$WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("onward-terminal-perf-work-" + [Guid]::NewGuid().ToString("N"))
+$UserDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("onward-terminal-perf-user-data-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+New-Item -ItemType Directory -Force -Path $UserDataDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $RootDir "test\autotest\fixtures\terminal-perf\agy-sync-probe.mjs") -Destination (Join-Path $WorkDir "agy-sync-probe.mjs") -Force
+
 Write-Host "Starting Terminal Performance autotest..."
 Write-Host "  Binary:   $AppBin"
-Write-Host "  CWD:      $RootDir"
+Write-Host "  CWD:      $WorkDir"
 Write-Host "  Platform:  Windows"
 Write-Host "  Log:      $LogFile"
 Write-Host ""
@@ -43,21 +49,34 @@ Write-Host ""
 $env:ONWARD_DEBUG = "1"
 $env:ONWARD_AUTOTEST = "1"
 $env:ONWARD_AUTOTEST_SUITE = "terminal-perf"
-$env:ONWARD_AUTOTEST_CWD = $RootDir
+$env:ONWARD_AUTOTEST_CWD = $WorkDir
 $env:ONWARD_AUTOTEST_EXIT = "1"
+$env:ONWARD_USER_DATA_DIR = $UserDataDir
 
-$proc = Start-Process -FilePath $AppBin -PassThru -RedirectStandardOutput $LogFile -RedirectStandardError "$LogFile.err" -NoNewWindow -Wait
-if (Test-Path "$LogFile.err") {
-  Get-Content "$LogFile.err" | Add-Content $LogFile
-  Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
+try {
+  $proc = Start-Process -FilePath $AppBin -PassThru -RedirectStandardOutput $LogFile -RedirectStandardError "$LogFile.err" -NoNewWindow -Wait
+  if (Test-Path "$LogFile.err") {
+    Get-Content "$LogFile.err" | Add-Content $LogFile
+    Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
+  }
+} finally {
+  Remove-Item Env:\ONWARD_DEBUG -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_EXIT -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_USER_DATA_DIR -ErrorAction SilentlyContinue
+  if ($env:ONWARD_AUTOTEST_KEEP_TMP -ne "1") {
+    if (Test-Path -LiteralPath $WorkDir) {
+      Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $UserDataDir) {
+      Remove-Item -LiteralPath $UserDataDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Get-ChildItem -LiteralPath $RootDir -Force -Filter '__autotest_*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
-
-# Clean up env vars
-Remove-Item Env:\ONWARD_DEBUG -ErrorAction SilentlyContinue
-Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
-Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
-Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
-Remove-Item Env:\ONWARD_AUTOTEST_EXIT -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "=== Test log (last 120 lines) ==="
@@ -74,8 +93,8 @@ if ($content -match "\[AutoTest\] FAIL") {
   exit 1
 }
 
-if ($content -notmatch "TP-05-dispose-cleanup") {
-  Write-Host "Missing TP-05 result; the test may not have executed correctly" -ForegroundColor Yellow
+if ($content -notmatch "TP-09-mode-2026-sync-frame-latency") {
+  Write-Host "Missing TP-09 result; the test may not have executed correctly" -ForegroundColor Yellow
   Get-Content $LogFile -Tail 40
   exit 1
 }

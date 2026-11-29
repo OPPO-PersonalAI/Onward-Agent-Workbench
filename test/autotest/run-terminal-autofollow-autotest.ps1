@@ -35,19 +35,54 @@ if (Test-Path $LogFile) {
 
 Write-Host "Starting terminal autofollow autotest..."
 
+$UserDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("onward-terminal-autofollow-user-data-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force $UserDataDir | Out-Null
+
 $env:ONWARD_DEBUG = "1"
 $env:ONWARD_AUTOTEST = "1"
 $env:ONWARD_AUTOTEST_SUITE = "terminal-autofollow"
 $env:ONWARD_AUTOTEST_CWD = $RootDir
 $env:ONWARD_AUTOTEST_EXIT = "1"
+$env:ONWARD_USER_DATA_DIR = $UserDataDir
 $env:NO_COLOR = "1"
 $env:FORCE_COLOR = "0"
 $env:CLICOLOR = "0"
 $env:COLORTERM = ""
+$env:TERM = "xterm-kitty"
+$env:TERM_PROGRAM = "Apple_Terminal"
+$env:TERM_PROGRAM_VERSION = "453"
+$env:ITERM_SESSION_ID = "w0t0p0:autotest"
+$env:VSCODE_PID = "99999"
+$env:ANTIGRAVITY_CLI_ALIAS = "agy"
+$env:CLAUDECODE = "1"
+$env:CLAUDE_CODE_ENTRYPOINT = "cli"
 
 try {
   & $AppBin *> $LogFile
 } catch {
+} finally {
+  Remove-Item Env:\ONWARD_DEBUG -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_EXIT -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_USER_DATA_DIR -ErrorAction SilentlyContinue
+  Remove-Item Env:\NO_COLOR -ErrorAction SilentlyContinue
+  Remove-Item Env:\FORCE_COLOR -ErrorAction SilentlyContinue
+  Remove-Item Env:\CLICOLOR -ErrorAction SilentlyContinue
+  Remove-Item Env:\COLORTERM -ErrorAction SilentlyContinue
+  Remove-Item Env:\TERM -ErrorAction SilentlyContinue
+  Remove-Item Env:\TERM_PROGRAM -ErrorAction SilentlyContinue
+  Remove-Item Env:\TERM_PROGRAM_VERSION -ErrorAction SilentlyContinue
+  Remove-Item Env:\ITERM_SESSION_ID -ErrorAction SilentlyContinue
+  Remove-Item Env:\VSCODE_PID -ErrorAction SilentlyContinue
+  Remove-Item Env:\ANTIGRAVITY_CLI_ALIAS -ErrorAction SilentlyContinue
+  Remove-Item Env:\CLAUDECODE -ErrorAction SilentlyContinue
+  Remove-Item Env:\CLAUDE_CODE_ENTRYPOINT -ErrorAction SilentlyContinue
+  if ($env:ONWARD_AUTOTEST_KEEP_TMP -ne "1" -and (Test-Path $UserDataDir)) {
+    Remove-Item $UserDataDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Get-ChildItem -Path $RootDir -Filter "__autotest_*" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $logContent = Get-Content $LogFile -Raw -ErrorAction SilentlyContinue

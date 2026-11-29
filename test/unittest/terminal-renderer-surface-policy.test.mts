@@ -16,8 +16,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  coalesceSurfaceRestoreReason,
   decideSurfaceRestoreAction,
   decideDocumentHiddenAction,
+  shouldForceGeometryOnSurfaceRestore,
+  shouldSchedulePostFrameSurfaceRestore,
   shouldStickToDomAfterGpuCrash,
   GPU_CRASH_STICKY_FALLBACK_THRESHOLD,
   type SurfaceRestoreState
@@ -80,4 +83,29 @@ test('TRSP-U-11 second and later crashes stick to DOM (threshold pinned at 2)', 
   assert.equal(GPU_CRASH_STICKY_FALLBACK_THRESHOLD, 2)
   assert.equal(shouldStickToDomAfterGpuCrash(2), true)
   assert.equal(shouldStickToDomAfterGpuCrash(3), true)
+})
+
+test('TRSP-U-12 refresh-only restore skips forceFit while recreate-webgl and defer paths force geometry on primary pass', () => {
+  assert.equal(shouldForceGeometryOnSurfaceRestore('refresh-only', true), false)
+  assert.equal(shouldForceGeometryOnSurfaceRestore('refresh-only', false), false)
+  assert.equal(shouldForceGeometryOnSurfaceRestore('recreate-webgl', true), true)
+  assert.equal(shouldForceGeometryOnSurfaceRestore('recreate-webgl', false), false)
+  assert.equal(shouldForceGeometryOnSurfaceRestore('defer-cooldown', true), true)
+  assert.equal(shouldForceGeometryOnSurfaceRestore('defer-context-lost', true), true)
+})
+
+test('TRSP-U-13 window-focus skips redundant post-frame restore while document-visible and page-show retain it', () => {
+  assert.equal(shouldSchedulePostFrameSurfaceRestore('window-focus', 1), false)
+  assert.equal(shouldSchedulePostFrameSurfaceRestore('document-visible', 1), true)
+  assert.equal(shouldSchedulePostFrameSurfaceRestore('page-show', 1), true)
+  assert.equal(shouldSchedulePostFrameSurfaceRestore('document-visible', 0), false)
+})
+
+test('TRSP-U-14 trailing window-focus never downgrades a pending document-visible or page-show restore', () => {
+  assert.equal(coalesceSurfaceRestoreReason('document-visible', 'window-focus', 1), 'document-visible')
+  assert.equal(coalesceSurfaceRestoreReason('page-show', 'window-focus', 1), 'page-show')
+  assert.equal(coalesceSurfaceRestoreReason('window-focus', 'document-visible', 1), 'document-visible')
+  assert.equal(coalesceSurfaceRestoreReason('window-focus', 'window-focus', 1), 'window-focus')
+  assert.equal(coalesceSurfaceRestoreReason(null, 'window-focus', 1), 'window-focus')
+  assert.equal(coalesceSurfaceRestoreReason(null, 'document-visible', 1), 'document-visible')
 })

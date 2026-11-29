@@ -24,8 +24,8 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // ── Use the same env-building logic as ipc-handlers.ts ──
-function buildEnv(envVars) {
-  return applyTerminalUserEnvVars(buildColorCapableTerminalEnv(process.env), envVars)
+function buildEnv(envVars, baseEnv = process.env, options = { termProgramVersion: '2.0.1' }) {
+  return applyTerminalUserEnvVars(buildColorCapableTerminalEnv(baseEnv, options), envVars)
 }
 
 // ── Spawn a node process that dumps specific env vars as JSON ──
@@ -204,6 +204,53 @@ test('explicit user no-color override wins after sanitizing', async () => {
 
   const result = await spawnProbe(env, ['NO_COLOR'])
   assertEqual(result.NO_COLOR, '1', 'explicit user override is preserved')
+})
+
+// ── Test 11: Host terminal / IDE / CLI agent variables are sanitized and Onward identity is set ──
+test('inherited parent terminal and IDE variables are stripped before spawning coding agent', async () => {
+  const pollutedBase = {
+    ...process.env,
+    TERM: 'xterm-kitty',
+    TERM_PROGRAM: 'Apple_Terminal',
+    TERM_PROGRAM_VERSION: '453',
+    ITERM_SESSION_ID: 'w0t0p0',
+    VSCODE_PID: '4321',
+    ANTIGRAVITY_CLI_ALIAS: 'agy',
+    CLAUDECODE: '1',
+    CLAUDE_CODE_ENTRYPOINT: 'cli'
+  }
+  const env = buildEnv([], pollutedBase, { termProgramVersion: '2.0.1' })
+  const result = await spawnProbe(env, [
+    'TERM',
+    'TERM_PROGRAM',
+    'TERM_PROGRAM_VERSION',
+    'ITERM_SESSION_ID',
+    'VSCODE_PID',
+    'ANTIGRAVITY_CLI_ALIAS',
+    'CLAUDECODE',
+    'CLAUDE_CODE_ENTRYPOINT'
+  ])
+  assertEqual(result.TERM, 'xterm-256color', 'abnormal TERM normalized')
+  assertEqual(result.TERM_PROGRAM, 'Onward', 'TERM_PROGRAM set to Onward')
+  assertEqual(result.TERM_PROGRAM_VERSION, '2.0.1', 'TERM_PROGRAM_VERSION set to appVersion')
+  assertEqual(result.ITERM_SESSION_ID, null, 'ITERM_SESSION_ID stripped')
+  assertEqual(result.VSCODE_PID, null, 'VSCODE_PID stripped')
+  assertEqual(result.ANTIGRAVITY_CLI_ALIAS, null, 'ANTIGRAVITY_CLI_ALIAS stripped')
+  assertEqual(result.CLAUDECODE, null, 'CLAUDECODE stripped')
+  assertEqual(result.CLAUDE_CODE_ENTRYPOINT, null, 'CLAUDE_CODE_ENTRYPOINT stripped')
+})
+
+// ── Test 12: Explicit user TERM_PROGRAM override wins over default Onward identity ──
+test('explicit user TERM_PROGRAM override wins after sanitizing', async () => {
+  const pollutedBase = {
+    ...process.env,
+    TERM_PROGRAM: 'Apple_Terminal'
+  }
+  const env = buildEnv([{ key: 'TERM_PROGRAM', value: 'CustomOverride' }], pollutedBase, {
+    termProgramVersion: '2.0.1'
+  })
+  const result = await spawnProbe(env, ['TERM_PROGRAM'])
+  assertEqual(result.TERM_PROGRAM, 'CustomOverride', 'user TERM_PROGRAM override preserved')
 })
 
 // ── Run all tests ──

@@ -48,6 +48,7 @@ export default defineConfig({
   renderer: {
     root: '.',
     build: {
+      target: 'es2022',
       rollupOptions: {
         input: resolve(__dirname, 'index.html')
       }
