@@ -36,6 +36,7 @@ test('SD-U02: accelerator display separates every key with a space across darwin
     ['Ctrl+Alt+F8', 'Ctrl ⌥ F8', 'Ctrl Alt F8', 'Ctrl Alt F8'],
     ['CommandOrControl+Shift+S', '⌘ ⇧ S', 'Ctrl Shift S', 'Ctrl Shift S'],
     ['CommandOrControl+Shift+F', '⌘ ⇧ F', 'Ctrl Shift F', 'Ctrl Shift F'],
+    ['Shift+Alt+F', '⇧ ⌥ F', 'Shift Alt F', 'Shift Alt F'],
     ['Alt+Shift+1', '⌥ ⇧ 1', 'Alt Shift 1', 'Alt Shift 1'],
     ['Alt+1', '⌥ 1', 'Alt 1', 'Alt 1'],
     ['CommandOrControl++', '⌘ +', 'Ctrl +', 'Ctrl +'],

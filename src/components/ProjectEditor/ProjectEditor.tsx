@@ -2494,7 +2494,7 @@ export function ProjectEditor({
   isJsonFormatSupportedRef.current = isJsonFormatSupported
   const canApplyJsonFormat = canApplyFormattedJsonToFile(jsonFileKind)
   const isJsonFormattedViewActive = isJsonFormatSupported && isJsonFormattedView
-  const jsonFormatShortcutLabel = window.electronAPI.platform === 'darwin' ? '⇧⌥F' : 'Shift+Alt+F'
+  const jsonFormatShortcutLabel = formatAcceleratorDisplay('Shift+Alt+F', window.electronAPI.platform)
   const isMarkdownPreviewVisible = isMarkdownFile && isMarkdownPreviewOpen && !isBinary && !isImage && !isSqlite
   const isHtmlPreviewVisible = isHtmlFile && isMarkdownPreviewOpen && !isBinary && !isImage && !isSqlite
 
