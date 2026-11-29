@@ -163,6 +163,12 @@ export function Terminal({
     }
 
     terminal.open(containerRef.current)
+    const initialBg = getTheme(theme).background || ''
+    if (terminal.element) {
+      ;(terminal.element as HTMLElement).style.backgroundColor = initialBg
+      const viewport = terminal.element.querySelector('.xterm-viewport') as HTMLElement | null
+      if (viewport) viewport.style.backgroundColor = initialBg
+    }
 
     // Try to load WebGL addon for better performance
     const webglStart = performance.now()
@@ -282,7 +288,15 @@ export function Terminal({
   // Handle theme changes
   useEffect(() => {
     if (terminalRef.current) {
-      terminalRef.current.options.theme = getTheme(theme)
+      const nextTheme = getTheme(theme)
+      terminalRef.current.options.theme = nextTheme
+      const element = terminalRef.current.element as HTMLElement | undefined
+      if (element) {
+        const nextBg = nextTheme.background || ''
+        element.style.backgroundColor = nextBg
+        const viewport = element.querySelector('.xterm-viewport') as HTMLElement | null
+        if (viewport) viewport.style.backgroundColor = nextBg
+      }
     }
   }, [theme])
 

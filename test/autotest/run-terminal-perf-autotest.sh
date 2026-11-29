@@ -20,10 +20,19 @@ if [[ -z "$APP_BIN" || ! -x "$APP_BIN" ]]; then
 fi
 
 rm -f "$LOG_FILE"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/onward-terminal-perf-work.XXXXXX")"
+USER_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/onward-terminal-perf-user-data.XXXXXX")"
+cleanup() {
+  onward_robust_rm "$WORK_DIR" "$USER_DATA_DIR"
+  find "$ROOT_DIR" -maxdepth 1 -name '__autotest_*' -exec rm -rf {} + 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+cp "$ROOT_DIR/test/autotest/fixtures/terminal-perf/agy-sync-probe.mjs" "$WORK_DIR/agy-sync-probe.mjs"
 
 echo "Starting Terminal Performance autotest..."
 echo "  Binary:   $APP_BIN"
-echo "  CWD:      $ROOT_DIR"
+echo "  CWD:      $WORK_DIR"
 echo "  Platform:  $(uname -s)"
 echo "  Log:      $LOG_FILE"
 echo ""
@@ -31,8 +40,9 @@ echo ""
 ONWARD_DEBUG=1 \
 ONWARD_AUTOTEST=1 \
 ONWARD_AUTOTEST_SUITE=terminal-perf \
-ONWARD_AUTOTEST_CWD="$ROOT_DIR" \
+ONWARD_AUTOTEST_CWD="$WORK_DIR" \
 ONWARD_AUTOTEST_EXIT=1 \
+ONWARD_USER_DATA_DIR="$USER_DATA_DIR" \
 "$APP_BIN" > "$LOG_FILE" 2>&1 || true
 
 echo ""
@@ -48,8 +58,8 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TP-05-dispose-cleanup" "$LOG_FILE"; then
-  echo "Missing TP-05 result; the test may not have executed correctly" >&2
+if ! grep -q "TP-09-mode-2026-sync-frame-latency" "$LOG_FILE"; then
+  echo "Missing TP-09 result; the test may not have executed correctly" >&2
   tail -n 40 "$LOG_FILE" >&2
   exit 1
 fi

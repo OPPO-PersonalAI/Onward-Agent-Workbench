@@ -86,3 +86,52 @@ export const GPU_CRASH_STICKY_FALLBACK_THRESHOLD = 2
 export function shouldStickToDomAfterGpuCrash(sessionCrashCount: number): boolean {
   return sessionCrashCount >= GPU_CRASH_STICKY_FALLBACK_THRESHOLD
 }
+
+/**
+ * When a host-surface event (`window-focus` / `document-visible` / `page-show`)
+ * finds a live WebGL addon (`refresh-only`), container geometry has not been
+ * invalidated — run ordinary `fit()` (which skips `fitAddon.fit()` and
+ * `scrollToBottom()` when pixel dimensions are unchanged) instead of
+ * `forceFit()`. Recreated or fallback surfaces still force geometry refresh on
+ * the primary pass.
+ */
+export function shouldForceGeometryOnSurfaceRestore(
+  action: SurfaceRestoreAction | undefined,
+  isPrimaryPass: boolean
+): boolean {
+  return isPrimaryPass && action !== 'refresh-only'
+}
+
+/**
+ * Post-frame wake repaint is needed for `document-visible` / `page-show` where
+ * the compositor may unfreeze one frame after visibility flips, whereas an
+ * ordinary `window-focus` on an already-visible document only needs the single
+ * primary pass.
+ */
+export function shouldSchedulePostFrameSurfaceRestore(
+  reason: string,
+  postResumeFrameCount: number
+): boolean {
+  return postResumeFrameCount > 0 && reason !== 'window-focus'
+}
+
+/**
+ * Coalesce debounced host-surface events so a trailing `window-focus` arriving
+ * right after `document-visible` or `page-show` (standard Chromium ordering on
+ * Space switch-back / unminimize) never downgrades the batch and drops the
+ * post-frame wakeup repaint.
+ */
+export function coalesceSurfaceRestoreReason<T extends string>(
+  pendingReason: T | null,
+  incomingReason: T,
+  postResumeFrameCount: number
+): T {
+  if (
+    pendingReason !== null &&
+    shouldSchedulePostFrameSurfaceRestore(pendingReason, postResumeFrameCount) &&
+    !shouldSchedulePostFrameSurfaceRestore(incomingReason, postResumeFrameCount)
+  ) {
+    return pendingReason
+  }
+  return incomingReason
+}

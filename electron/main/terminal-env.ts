@@ -8,6 +8,47 @@ export interface TerminalEnvVarEntry {
   value?: string
 }
 
+export interface BuildTerminalEnvOptions {
+  termProgram?: string
+  termProgramVersion?: string
+}
+
+export interface SanitizedTerminalEnvReport {
+  env: NodeJS.ProcessEnv
+  strippedCount: number
+  termNormalized: boolean
+  termProgram: string
+  termProgramVersionSet: boolean
+}
+
+const POLLUTED_EXACT_ENV_KEYS = new Set([
+  'no_color',
+  'term_program',
+  'term_program_version',
+  'terminal_emulator',
+  'wt_session',
+  'wt_profile_id',
+  'sty',
+  'electron_run_as_node',
+  'electron_no_attach_console',
+  'claudecode'
+])
+
+const POLLUTED_ENV_KEY_PREFIXES = [
+  'lc_terminal',
+  'iterm_',
+  'kitty_',
+  'wezterm_',
+  'ghostty_',
+  'alacritty_',
+  'tmux',
+  'vscode_',
+  'cursor_',
+  'antigravity_',
+  'windsurf_',
+  'claude_code_'
+]
+
 /** Autotest-only Windows startup: flags must precede PowerShell's -Command. */
 export function isolateWindowsShellArgsForAutotest(kind: string, args: string[]): string[] {
   if (kind === 'powershell') return ['-NoProfile', '-NonInteractive', ...args]
@@ -15,19 +56,30 @@ export function isolateWindowsShellArgsForAutotest(kind: string, args: string[])
   return args.slice()
 }
 
+/** Windows ConPTY bundled DLL opt-in gate (ONWARD_WINDOWS_USE_CONPTY_DLL=1). */
+export function shouldUseWindowsConptyDll(runtimePlatform: string, env: NodeJS.ProcessEnv): boolean {
+  return runtimePlatform === 'win32' && env.ONWARD_WINDOWS_USE_CONPTY_DLL === '1'
+}
+
 function findEnvKey(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
   const normalizedTarget = targetKey.toLowerCase()
   return Object.keys(env).find(key => key.toLowerCase() === normalizedTarget)
 }
 
-function deleteEnvKey(env: NodeJS.ProcessEnv, targetKey: string): void {
+function deleteEnvKey(env: NodeJS.ProcessEnv, targetKey: string): boolean {
   const key = findEnvKey(env, targetKey)
-  if (key) delete env[key]
+  if (!key) return false
+  delete env[key]
+  return true
 }
 
 function readEnvValue(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
   const key = findEnvKey(env, targetKey)
   return key ? env[key] : undefined
+}
+
+export function readTerminalEnvValue(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
+  return readEnvValue(env, targetKey)
 }
 
 function setEnvValue(env: NodeJS.ProcessEnv, key: string, value: string): void {
@@ -47,16 +99,45 @@ function stripSurroundingQuotes(value: string): string {
   return value
 }
 
-export function buildColorCapableTerminalEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv }
+function isPollutedParentEnvKey(key: string): boolean {
+  const lower = key.toLowerCase()
+  if (POLLUTED_EXACT_ENV_KEYS.has(lower)) return true
+  return POLLUTED_ENV_KEY_PREFIXES.some(prefix => lower.startsWith(prefix))
+}
 
-  deleteEnvKey(env, 'NO_COLOR')
+function shouldNormalizeInheritedTerm(rawTerm: string): boolean {
+  const normalized = rawTerm.trim().toLowerCase()
+  return normalized !== 'xterm-256color'
+}
+
+export function sanitizeTerminalEnvWithReport(
+  baseEnv: NodeJS.ProcessEnv,
+  options: BuildTerminalEnvOptions = {}
+): SanitizedTerminalEnvReport {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  let strippedCount = 0
+
+  for (const key of Object.keys(env)) {
+    if (isPollutedParentEnvKey(key)) {
+      delete env[key]
+      strippedCount += 1
+    }
+  }
 
   if (isZeroValue(readEnvValue(env, 'FORCE_COLOR'))) {
-    deleteEnvKey(env, 'FORCE_COLOR')
+    if (deleteEnvKey(env, 'FORCE_COLOR')) strippedCount += 1
   }
   if (isZeroValue(readEnvValue(env, 'CLICOLOR'))) {
-    deleteEnvKey(env, 'CLICOLOR')
+    if (deleteEnvKey(env, 'CLICOLOR')) strippedCount += 1
+  }
+
+  let termNormalized = false
+  const inheritedTerm = readEnvValue(env, 'TERM')
+  if (inheritedTerm !== undefined) {
+    if (shouldNormalizeInheritedTerm(inheritedTerm)) {
+      termNormalized = true
+    }
+    setEnvValue(env, 'TERM', 'xterm-256color')
   }
 
   if (!readEnvValue(env, 'COLORTERM')) {
@@ -66,7 +147,29 @@ export function buildColorCapableTerminalEnv(baseEnv: NodeJS.ProcessEnv): NodeJS
     setEnvValue(env, 'CLICOLOR', '1')
   }
 
-  return env
+  const termProgram = (options.termProgram ?? 'Onward').trim() || 'Onward'
+  setEnvValue(env, 'TERM_PROGRAM', termProgram)
+
+  const termProgramVersion = options.termProgramVersion?.trim() ?? ''
+  const termProgramVersionSet = termProgramVersion.length > 0
+  if (termProgramVersionSet) {
+    setEnvValue(env, 'TERM_PROGRAM_VERSION', termProgramVersion)
+  }
+
+  return {
+    env,
+    strippedCount,
+    termNormalized,
+    termProgram,
+    termProgramVersionSet
+  }
+}
+
+export function buildColorCapableTerminalEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: BuildTerminalEnvOptions = {}
+): NodeJS.ProcessEnv {
+  return sanitizeTerminalEnvWithReport(baseEnv, options).env
 }
 
 function normalizePathForEnvComparison(value: string | undefined): string | null {

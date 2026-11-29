@@ -315,6 +315,20 @@ export async function testTerminalAutofollow(ctx: AutotestContext): Promise<Test
         output: normalizedColorOutput
       }
     )
+    record(
+      'TA-14b-host-env-sanitized-and-term-program-onward',
+      colorProbeCompleted &&
+        /^TERM=xterm-256color\r?$/m.test(normalizedColorOutput) &&
+        /^TERM_PROGRAM=Onward\r?$/m.test(normalizedColorOutput) &&
+        /^TERM_PROGRAM_VERSION=\S+\r?$/m.test(normalizedColorOutput) &&
+        !/^(?:ITERM_SESSION_ID|VSCODE_PID|ANTIGRAVITY_CLI_ALIAS|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT)=/m.test(
+          normalizedColorOutput
+        ),
+      {
+        colorFixturePath,
+        output: normalizedColorOutput
+      }
+    )
     // On POSIX the PTY forwards bytes verbatim, so the contiguous SGR sequence
     // survives intact. On Windows, ConPTY redraws its screen buffer and may
     // split/relocate the SGR codes, so the contiguous substring never appears

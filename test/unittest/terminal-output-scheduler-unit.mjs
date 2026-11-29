@@ -110,7 +110,7 @@ function loadScheduler(fakeInputLane, clock) {
   }
 
   vm.runInNewContext(compiled, sandbox, { filename: schedulerPath })
-  return module.exports.TerminalOutputScheduler
+  return module.exports
 }
 
 function createTarget(id, writes, options = {}) {
@@ -135,7 +135,7 @@ function testVisibleOutputUsesBatchCadence() {
     hasRecentFocusedTaskInput: () => false
   }
   const clock = createClock()
-  const TerminalOutputScheduler = loadScheduler(fakeInputLane, clock)
+  const { TerminalOutputScheduler } = loadScheduler(fakeInputLane, clock)
   const scheduler = new TerminalOutputScheduler({ batchIntervalMs: 20, visibleFrameBudgetMs: 100 })
   const writes = []
   const visible = createTarget('visible', writes)
@@ -174,7 +174,7 @@ function testPromptInputPreemptsFocusedTaskOutput() {
     hasRecentFocusedTaskInput: () => false
   }
   const clock = createClock()
-  const TerminalOutputScheduler = loadScheduler(fakeInputLane, clock)
+  const { TerminalOutputScheduler } = loadScheduler(fakeInputLane, clock)
   const scheduler = new TerminalOutputScheduler({
     batchIntervalMs: 20,
     promptInputMaxYieldMs: 80,
@@ -199,13 +199,13 @@ function testPromptInputPreemptsFocusedTaskOutput() {
   assert.equal(clock.pendingCount(), 0, 'the resumed frame must cancel its fallback timer')
 }
 
-function testFocusedTaskQueuePreemptsVisibleOutput() {
+function testFocusedTaskQueuePreemptsVisibleOutputAndSlowBatchTimer() {
   const fakeInputLane = {
     shouldYieldToPromptInput: () => false,
     hasRecentFocusedTaskInput: () => false
   }
   const clock = createClock()
-  const TerminalOutputScheduler = loadScheduler(fakeInputLane, clock)
+  const { TerminalOutputScheduler } = loadScheduler(fakeInputLane, clock)
   const scheduler = new TerminalOutputScheduler({ batchIntervalMs: 20, focusedFrameBudgetMs: 100, visibleFrameBudgetMs: 100 })
   const writes = []
   const visible = createTarget('visible', writes)
@@ -216,11 +216,13 @@ function testFocusedTaskQueuePreemptsVisibleOutput() {
   visible.pending.push('visible-output')
   focused.pending.push('focused-output')
   scheduler.markDirty('visible')
+  // Priority-inversion fix: marking focused/interactive dirty must cancel the
+  // slow 20 ms batch timer and align directly with the next animation frame (t = 16 ms).
   scheduler.markDirty('focused', true)
 
-  clock.advanceBy(20)
-  assert.equal(writes.length, 0, 'both lanes must wait for the scheduled frame')
-  clock.advanceBy(12)
+  clock.advanceBy(15)
+  assert.equal(writes.length, 0, 'both lanes must wait for the scheduled animation frame')
+  clock.advanceBy(1)
   assert.equal(writes[0]?.id, 'focused', 'focused Task output must flush before visible Task output')
   assert.equal(writes[1]?.id, 'visible')
   assert.deepEqual(writes, [
@@ -230,46 +232,99 @@ function testFocusedTaskQueuePreemptsVisibleOutput() {
   assert.equal(clock.pendingCount(), 0)
 }
 
-function testDelayedBatchTimerExplainsOldSleepRace() {
-  const clock = createClock()
-  // Replay the old harness's zero-delay timer-backed rAF, entirely on the virtual clock.
-  const oldTimingShim = {
-    ...clock,
-    requestAnimationFrame: (callback) => clock.setTimeout(() => callback(clock.now()), 0),
-    cancelAnimationFrame: clock.clearTimeout
-  }
-  const TerminalOutputScheduler = loadScheduler({
+function testSingleStageRafDefaultCoalescing() {
+  const fakeInputLane = {
     shouldYieldToPromptInput: () => false,
     hasRecentFocusedTaskInput: () => false
-  }, oldTimingShim)
-  const scheduler = new TerminalOutputScheduler({ batchIntervalMs: 20, focusedFrameBudgetMs: 100, visibleFrameBudgetMs: 100 })
+  }
+  const clock = createClock()
+  const { TerminalOutputScheduler } = loadScheduler(fakeInputLane, clock)
+  const scheduler = new TerminalOutputScheduler({ focusedFrameBudgetMs: 100, visibleFrameBudgetMs: 100 })
   const writes = []
   const visible = createTarget('visible', writes)
-  const focused = createTarget('focused', writes, { interactive: () => true })
   scheduler.registerTarget(visible.target)
-  scheduler.registerTarget(focused.target)
-  visible.pending.push('visible-output')
-  focused.pending.push('focused-output')
+
+  visible.pending.push('chunk-1', 'chunk-2')
   scheduler.markDirty('visible')
-  scheduler.markDirty('focused', true)
-
-  const observations = []
-  clock.setTimeout(() => observations.push(writes.map(write => write.id)), 40)
-  clock.elapse(50)
-  clock.advanceBy(0)
-
-  assert.deepEqual(observations, [[]], 'the old 40 ms observation can precede the rAF created by an overdue batch timer')
+  clock.advanceBy(15)
+  assert.equal(writes.length, 0, 'default batchIntervalMs=0 still waits for rAF rather than flushing synchronously')
+  clock.advanceBy(1)
   assert.deepEqual(writes, [
-    { id: 'focused', data: 'focused-output' },
-    { id: 'visible', data: 'visible-output' }
-  ], 'the actual scheduler still flushes in the correct priority order when the queued frame runs')
-  assert.equal(clock.pendingCount(), 0, 'the delayed frame must also cancel its fallback timer')
+    { id: 'visible', data: 'chunk-1' },
+    { id: 'visible', data: 'chunk-2' }
+  ])
+  assert.equal(clock.pendingCount(), 0)
+}
+
+function testSafeChunkBoundaryAndProtocolReplyHelpers() {
+  const clock = createClock()
+  const {
+    findSafeTerminalChunkSplitIndex,
+    classifyAutomatedTerminalProtocolReply,
+    containsTerminalEscapeSequence
+  } = loadScheduler({
+    shouldYieldToPromptInput: () => false,
+    hasRecentFocusedTaskInput: () => false
+  }, clock)
+
+  // 1. UTF-16 surrogate pair safety: 'abcd😀ef' -> '😀' is at indices 4..5
+  const emojiText = 'abcd\uD83D\uDE00ef'
+  const emojiSplit = findSafeTerminalChunkSplitIndex(emojiText, 5, false)
+  assert.equal(emojiSplit.index, 4, 'must back off before a trailing UTF-16 high surrogate')
+  assert.equal(emojiSplit.reason, 'surrogate')
+  assert.equal(emojiText.slice(0, emojiSplit.index) + emojiText.slice(emojiSplit.index), emojiText)
+
+  // 2. Incomplete CSI / ESC sequence at chunk boundary
+  const csiText = 'hello\x1b[?2026hworld'
+  const csiSplit = findSafeTerminalChunkSplitIndex(csiText, 10, false) // 'hello\x1b[?20'
+  assert.equal(csiSplit.index, 5, 'must back off before an incomplete CSI sequence')
+  assert.equal(csiSplit.reason, 'escape')
+  assert.equal(csiText.slice(csiSplit.index), '\x1b[?2026hworld')
+
+  // Complete CSI sequence at boundary is NOT backed off
+  const completeSplit = findSafeTerminalChunkSplitIndex(csiText, 13, false) // 'hello\x1b[?2026h'
+  assert.equal(completeSplit.index, 13)
+  assert.equal(completeSplit.reason, 'none')
+
+  // Bare ESC at tail
+  const bareEsc = findSafeTerminalChunkSplitIndex('abc\x1b[J', 4, false)
+  assert.equal(bareEsc.index, 3)
+  assert.equal(bareEsc.reason, 'escape')
+
+  // allowZero=true allows returning 0 when prior chunks already exist, whereas allowZero=false guarantees progress
+  assert.equal(findSafeTerminalChunkSplitIndex('\x1b[38;2;255;0;0mX', 6, true).index, 0)
+  assert.ok(findSafeTerminalChunkSplitIndex('\x1b[38;2;255;0;0mX', 6, false).index >= 1)
+
+  // 3. Automated protocol reply classifier vs real keystrokes
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[?2026;2$y'), 'decrpm')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[?62;22c'), 'da')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[>0;276;0c'), 'da')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[24;80R'), 'cpr-dsr')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[0n'), 'cpr-dsr')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[4;720;1280t'), 'xtwinops')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[6;18;9t'), 'xtwinops')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[8;24;80t'), 'xtwinops')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[?1u'), 'kitty-kb')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[I'), 'focus')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[O'), 'focus')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[<64;20;10M'), 'mouse')
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b]11;rgb:1e1e/1e1e/1e1e\x07'), 'dcs-osc')
+  assert.equal(classifyAutomatedTerminalProtocolReply('a'), null)
+  assert.equal(classifyAutomatedTerminalProtocolReply('\r'), null)
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b'), null)
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[A'), null)
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1b[13;2u'), null)
+  assert.equal(classifyAutomatedTerminalProtocolReply('\x1bOP'), null)
+
+  assert.equal(containsTerminalEscapeSequence('plain'), false)
+  assert.equal(containsTerminalEscapeSequence('\x1b[31mred'), true)
 }
 
 // Explicit clocks make these deterministic ordering tests, not wall-clock latency measurements.
 testVisibleOutputUsesBatchCadence()
 testPromptInputPreemptsFocusedTaskOutput()
-testFocusedTaskQueuePreemptsVisibleOutput()
-testDelayedBatchTimerExplainsOldSleepRace()
+testFocusedTaskQueuePreemptsVisibleOutputAndSlowBatchTimer()
+testSingleStageRafDefaultCoalescing()
+testSafeChunkBoundaryAndProtocolReplyHelpers()
 
 console.log('terminal-output-scheduler-unit: PASS')

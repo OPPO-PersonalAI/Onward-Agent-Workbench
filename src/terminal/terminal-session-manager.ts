@@ -17,7 +17,13 @@ import { perfMonitor } from '../utils/perf-monitor'
 import { perfTraceTask, perfTraceDiagnostic } from '../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
 import { inputPriorityLane } from './input-priority-lane'
-import { TerminalOutputScheduler } from './terminal-output-scheduler'
+import {
+  TerminalOutputScheduler,
+  classifyAutomatedTerminalProtocolReply,
+  containsTerminalEscapeSequence,
+  findSafeTerminalChunkSplitIndex,
+  type TerminalProtocolReplyKind
+} from './terminal-output-scheduler'
 import {
   TerminalRendererLifecycle,
   createTerminalRendererPolicy,
@@ -28,7 +34,12 @@ import {
   type TerminalRendererPolicy,
   type TerminalRendererSurfaceEvent
 } from './terminal-renderer-lifecycle'
-import { shouldStickToDomAfterGpuCrash } from './terminal-renderer-surface-policy'
+import {
+  coalesceSurfaceRestoreReason,
+  shouldForceGeometryOnSurfaceRestore,
+  shouldSchedulePostFrameSurfaceRestore,
+  shouldStickToDomAfterGpuCrash
+} from './terminal-renderer-surface-policy'
 import { performanceTrace } from '../utils/performance-trace'
 import { TerminalInputAdapter } from './terminal-input-adapter'
 
@@ -142,13 +153,11 @@ interface TerminalSession {
 const PENDING_DATA_MAX_BYTES = 512 * 1024
 const VISIBLE_PENDING_DATA_MAX_BYTES = 8 * 1024 * 1024
 
-// Throttle interval for visible terminal writes.  Instead of calling
-// terminal.write() on every IPC message (which can reach 18,000/s across
-// 6 terminals and starve the main thread), we accumulate data per-session
-// and flush once per interval via requestAnimationFrame.  50 ms ≈ 20 fps
-// for terminal updates — visually smooth while leaving ~70% of each frame
-// budget free for user input, React renders, and other UI work.
-const VISIBLE_WRITE_THROTTLE_MS = 20
+// Single-stage rAF coalescing (0 ms extra timer): main-process TerminalDataBuffer
+// already micro-batches focused (8 ms) and unfocused visible (16 ms) output plus
+// DEC Mode 2026 frames, so the renderer coalesces any IPC bursts within the
+// current animation frame without adding a second 20 ms timer stage.
+const VISIBLE_WRITE_THROTTLE_MS = 0
 // Spacing between hidden-tab WebGL disposals (see queueStaggeredDeactivation).
 // Back-to-back context destruction is the ANGLE-Metal GPU-crash trigger
 // window; ~2 frames of separation breaks the burst without keeping hidden
@@ -216,6 +225,8 @@ export class TerminalSessionManager {
   })
   private activeInteractiveTerminalId: string | null = null
   private surfaceRestoreTimeoutId: number | null = null
+  private pendingSurfaceRestoreReason: TerminalRendererSurfaceEvent | null = null
+  private pendingSurfaceRestoreCoalescedWindowFocus = false
   private surfaceRestoreAnimationFrameId: number | null = null
   // Hidden-tab WebGL disposals pending the staggered pump (see
   // queueStaggeredDeactivation). Set preserves insertion order and gives
@@ -234,6 +245,8 @@ export class TerminalSessionManager {
   // most ~1-2 events/s per terminal; the hot paths only touch integer fields.
   private wheelToArrowsAgg: Map<string, { up: number; down: number; timerId: number | null }> = new Map()
   private trimAgg: Map<string, { pendingDroppedBytes: number; lastEmitMs: number }> = new Map()
+  private protocolReplyAgg: Map<string, { count: number; lastKind: TerminalProtocolReplyKind; lastEmitMs: number }> = new Map()
+  private chunkBoundaryAgg: Map<string, { adjustedCount: number; backoffBytes: number; lastReason: 'surrogate' | 'escape'; lastEmitMs: number }> = new Map()
 
   constructor() {
     this.registerBufferRequestListener()
@@ -323,15 +336,73 @@ export class TerminalSessionManager {
     })
   }
 
+  private noteFilteredProtocolReply(terminalId: string, kind: TerminalProtocolReplyKind): void {
+    let agg = this.protocolReplyAgg.get(terminalId)
+    if (!agg) {
+      agg = { count: 0, lastKind: kind, lastEmitMs: -1000 }
+      this.protocolReplyAgg.set(terminalId, agg)
+    }
+    agg.count += 1
+    agg.lastKind = kind
+    const now = performance.now()
+    if (now - agg.lastEmitMs < 1000) return
+    const emittedCount = agg.count
+    agg.count = 0
+    agg.lastEmitMs = now
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_PROTOCOL_REPLY_FILTERED, {
+      terminalId,
+      count: emittedCount,
+      lastKind: kind
+    })
+  }
+
+  private noteChunkBoundaryGuarded(
+    terminalId: string,
+    backoffBytes: number,
+    reason: 'surrogate' | 'escape'
+  ): void {
+    let agg = this.chunkBoundaryAgg.get(terminalId)
+    if (!agg) {
+      agg = { adjustedCount: 0, backoffBytes: 0, lastReason: reason, lastEmitMs: -1000 }
+      this.chunkBoundaryAgg.set(terminalId, agg)
+    }
+    agg.adjustedCount += 1
+    agg.backoffBytes += backoffBytes
+    agg.lastReason = reason
+    const now = performance.now()
+    if (now - agg.lastEmitMs < 1000) return
+    const adjustedCount = agg.adjustedCount
+    const totalBackoff = agg.backoffBytes
+    agg.adjustedCount = 0
+    agg.backoffBytes = 0
+    agg.lastEmitMs = now
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_CHUNK_BOUNDARY_GUARDED, {
+      terminalId,
+      adjustedCount,
+      backoffBytes: totalBackoff,
+      lastReason: reason
+    })
+  }
+
+  private syncTerminalSurfaceBackground(session: TerminalSession, background: string | undefined): void {
+    const element = session.terminal.element as HTMLElement | undefined
+    if (!element) return
+    const resolvedBg = background || ''
+    element.style.backgroundColor = resolvedBg
+    const viewport = element.querySelector?.('.xterm-viewport') as HTMLElement | null
+    if (viewport) {
+      viewport.style.backgroundColor = resolvedBg
+    }
+  }
+
   /**
    * Single global listener for terminal:data IPC.
    * Dispatches to the correct session via Map.get() — O(1) per message
    * instead of O(N) when each session had its own listener filtering by ID.
    */
-  // Small data threshold for the fast path — must match the main-process
-  // TerminalDataBuffer.FAST_PATH_THRESHOLD so that interactive keystroke
-  // echoes bypass BOTH the IPC buffer and the renderer throttle.
-  private static readonly INTERACTIVE_FAST_PATH_BYTES = 128
+  // Pure echo threshold for the fast path — matches main-process
+  // TerminalDataBuffer.FAST_PATH_THRESHOLD (64 B, no escape sequence).
+  private static readonly INTERACTIVE_FAST_PATH_BYTES = 64
 
   private registerGlobalDataListener(): void {
     this.globalDataUnsubscribe = window.electronAPI.terminal.onData((termId, data) => {
@@ -363,42 +434,18 @@ export class TerminalSessionManager {
       const interactiveBoostActive = this.shouldUseInteractiveBoost(session)
       const outputActive = this.isOutputActive(session)
 
-      // Fast path: for visible terminals with no pending data, write small
-      // interactive data (keystroke echoes) directly to xterm, bypassing
-      // the 50 ms throttled flush.  This eliminates the renderer-side
-      // latency for interactive typing while preserving viewport intent
-      // (autofollow / manual scroll restoration).
+      // Fast path: only pure short character echoes (no ESC/CSI control
+      // sequences, <= 64 B, empty pending queue) write synchronously so
+      // typing stays immediate while ANSI erase/redraw frames always coalesce
+      // onto the animation frame without tearing.
       if (
         outputActive &&
         session.terminal &&
-        (
-          interactiveBoostActive ||
-          (
-            data.length <= TerminalSessionManager.INTERACTIVE_FAST_PATH_BYTES &&
-            session.pendingDataBytes === 0
-          )
-        )
+        session.pendingDataBytes === 0 &&
+        data.length > 0 &&
+        data.length <= TerminalSessionManager.INTERACTIVE_FAST_PATH_BYTES &&
+        !containsTerminalEscapeSequence(data)
       ) {
-        if (interactiveBoostActive && session.pendingDataBytes > 512 * 1024) {
-          session.pendingData.push(data)
-          session.pendingDataBytes += data.length
-          this.trimPendingData(session, VISIBLE_PENDING_DATA_MAX_BYTES)
-          this.outputScheduler.markDirty(termId, true)
-          return
-        }
-
-        if (interactiveBoostActive && session.pendingDataBytes > 0) {
-          session.pendingData.push(data)
-          session.pendingDataBytes += data.length
-          this.trimPendingData(session, VISIBLE_PENDING_DATA_MAX_BYTES)
-          this.outputScheduler.markDirty(termId, true)
-          const ksTs = (session as any)._lastKeystrokeTs as number | undefined
-          if (ksTs && data.length <= 16) {
-            perfMonitor.recordInputLatency(performance.now() - ksTs)
-            ;(session as any)._lastKeystrokeTs = undefined
-          }
-          return
-        }
         perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_FAST_PATH, {
           bytes: data.length,
           interactiveBoost: interactiveBoostActive
@@ -457,8 +504,21 @@ export class TerminalSessionManager {
       const session = this.sessions.get(termId)
       if (!session) return
 
+      // Drain any rAF-queued terminal output synchronously so the child's final
+      // lines always appear above the exit banner, then clear DEC Mode 2026 in
+      // case the child exited/crashed mid-synchronized-frame.
+      if (session.pendingData.length > 0) {
+        const remaining = session.pendingData.length === 1
+          ? session.pendingData[0]
+          : session.pendingData.join('')
+        session.pendingData = []
+        session.pendingDataBytes = 0
+        this.outputScheduler.removeDirty(termId)
+        this.writeTerminalData(session, remaining)
+      }
+
       session.inputAdapter.reset('pty-exited')
-      session.terminal.writeln(`\r\n[Process exited with code ${exitCode}]`)
+      session.terminal.writeln(`\x1b[?2026l\r\n[Process exited with code ${exitCode}]`)
       session.terminal.writeln('\r\n[Press any key to restart...]')
 
       // Clean up dead PTY in main process
@@ -708,7 +768,10 @@ export class TerminalSessionManager {
     const contrastChanged = session.terminal.options.minimumContrastRatio !== minimumContrastRatio
     if (paletteChanged || contrastChanged) {
       const startedAt = performance.now()
-      if (paletteChanged) session.terminal.options.theme = nextTheme
+      if (paletteChanged) {
+        session.terminal.options.theme = nextTheme
+        this.syncTerminalSurfaceBackground(session, nextTheme.background)
+      }
       if (contrastChanged) session.terminal.options.minimumContrastRatio = minimumContrastRatio
       perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_THEME_TERMINAL_APPLY, {
         terminalId: session.id,
@@ -1048,6 +1111,12 @@ export class TerminalSessionManager {
     })
 
     terminal.onData((data) => {
+      const replyKind = classifyAutomatedTerminalProtocolReply(data)
+      if (replyKind !== null) {
+        this.noteFilteredProtocolReply(id, replyKind)
+        window.electronAPI.terminal.write(id, data)
+        return
+      }
       // Record keystroke timestamp for input latency measurement.
       // The matching echo arrives in registerGlobalDataListener.
       if (data.length <= 4) {
@@ -1296,9 +1365,20 @@ export class TerminalSessionManager {
     }
 
     if (session.pendingDataBytes > maxBytes && session.pendingData.length > 0) {
-      const retained = session.pendingData[0].slice(-maxBytes)
-      session.pendingData[0] = retained
-      session.pendingDataBytes = retained.length
+      let retained = session.pendingData[0].slice(-maxBytes)
+      if (retained.length > 0) {
+        const firstCode = retained.charCodeAt(0)
+        if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+          retained = retained.slice(1)
+        }
+      }
+      if (retained.length === 0) {
+        session.pendingData = []
+        session.pendingDataBytes = 0
+      } else {
+        session.pendingData[0] = retained
+        session.pendingDataBytes = retained.length
+      }
     }
 
     const droppedBytes = bytesBefore - session.pendingDataBytes
@@ -1326,9 +1406,16 @@ export class TerminalSessionManager {
 
       if (remaining <= 0) break
 
-      chunks.push(next.slice(0, remaining))
-      session.pendingData[0] = next.slice(remaining)
-      chunkBytes += remaining
+      const split = findSafeTerminalChunkSplitIndex(next, remaining, chunkBytes > 0)
+      if (split.index <= 0) break
+
+      if (split.reason !== 'none') {
+        this.noteChunkBoundaryGuarded(session.id, split.backoffBytes, split.reason)
+      }
+
+      chunks.push(next.slice(0, split.index))
+      session.pendingData[0] = next.slice(split.index)
+      chunkBytes += split.index
       break
     }
 
@@ -1358,6 +1445,7 @@ export class TerminalSessionManager {
 
     if (!session.open) {
       session.terminal.open(container)
+      this.syncTerminalSurfaceBackground(session, buildTheme(options).background)
       session.inputAdapter.bindElement()
       session.open = true
       this.applyRendererLifecycle(session, 'attach')
@@ -1367,6 +1455,7 @@ export class TerminalSessionManager {
         container.removeChild(container.firstChild)
       }
       container.appendChild(session.terminal.element)
+      this.syncTerminalSurfaceBackground(session, buildTheme(options).background)
       this.applyRendererLifecycle(session, 'attach')
     }
 
@@ -1642,32 +1731,57 @@ export class TerminalSessionManager {
   }
 
   scheduleVisibleRendererSurfaceRestore(reason: TerminalRendererSurfaceEvent): void {
+    const coalescedReason = coalesceSurfaceRestoreReason(
+      this.pendingSurfaceRestoreReason,
+      reason,
+      this.rendererPolicy.postResumeFrameCount
+    )
+    if (reason === 'window-focus' && coalescedReason !== 'window-focus') {
+      this.pendingSurfaceRestoreCoalescedWindowFocus = true
+    }
+    this.pendingSurfaceRestoreReason = coalescedReason
+
     if (this.surfaceRestoreTimeoutId !== null) {
       window.clearTimeout(this.surfaceRestoreTimeoutId)
     }
     this.surfaceRestoreTimeoutId = window.setTimeout(() => {
       this.surfaceRestoreTimeoutId = null
-      this.restoreVisibleRendererSurfaces(reason)
+      const effectiveReason = this.pendingSurfaceRestoreReason ?? coalescedReason
+      this.pendingSurfaceRestoreReason = null
+      this.restoreVisibleRendererSurfaces(effectiveReason)
     }, this.rendererPolicy.surfaceResumeDebounceMs)
   }
 
   restoreVisibleRendererSurfaces(reason: TerminalRendererSurfaceEvent): number {
     const startedAt = performance.now()
+    const coalescedWindowFocus = this.pendingSurfaceRestoreCoalescedWindowFocus
+    this.pendingSurfaceRestoreCoalescedWindowFocus = false
+    this.pendingSurfaceRestoreReason = null
     const restoredSessionIds: string[] = []
     let refreshedCount = 0
     let recreatedCount = 0
     let deferredCount = 0
+    let forceFitCount = 0
 
     for (const session of this.sessions.values()) {
       if (!this.canRestoreRendererSurface(session)) continue
-      const result = this.restoreRendererSurface(session, reason, true)
+      const { result, forcedGeometry } = this.restoreRendererSurface(session, reason, true)
+      if (forcedGeometry) forceFitCount += 1
       if (result.action === 'refresh-only') refreshedCount += 1
       else if (result.action === 'recreate-webgl') recreatedCount += 1
       else deferredCount += 1
       restoredSessionIds.push(session.id)
     }
 
-    this.schedulePostFrameSurfaceRestore(restoredSessionIds, reason)
+    const postFrameScheduled =
+      restoredSessionIds.length > 0 &&
+      shouldSchedulePostFrameSurfaceRestore(reason, this.rendererPolicy.postResumeFrameCount)
+    if (postFrameScheduled) {
+      this.schedulePostFrameSurfaceRestore(restoredSessionIds, reason)
+    }
+    // Note: when `postFrameScheduled` is false (e.g. standalone `window-focus`),
+    // intentionally keep any in-flight `surfaceRestoreAnimationFrameId` from an
+    // earlier `document-visible` / `page-show` wakeup pass alive until it finishes.
 
     this.rendererRecoveryCount += restoredSessionIds.length
     perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_XTERM_RENDERER_SURFACE_RESTORE_BATCH, {
@@ -1676,6 +1790,9 @@ export class TerminalSessionManager {
       refreshedCount,
       recreatedCount,
       deferredCount,
+      forceFitCount,
+      postFrameScheduled,
+      ...(coalescedWindowFocus ? { coalescedWindowFocus: true } : {}),
       durationMs: +(performance.now() - startedAt).toFixed(1)
     })
     // BUG-0001: piggyback a buffer-extent snapshot on every restore batch —
@@ -1728,15 +1845,16 @@ export class TerminalSessionManager {
   private restoreRendererSurface(
     session: TerminalSession,
     reason: TerminalRendererSurfaceEvent,
-    forceGeometry: boolean
-  ): TerminalRendererLifecycleResult {
+    isPrimaryPass: boolean
+  ): { result: TerminalRendererLifecycleResult; forcedGeometry: boolean } {
     const result = session.renderer.restoreSurface(reason)
-    if (forceGeometry) {
+    const forcedGeometry = shouldForceGeometryOnSurfaceRestore(result.action, isPrimaryPass)
+    if (forcedGeometry) {
       this.forceFit(session.id)
-      return result
+      return { result, forcedGeometry }
     }
     this.fit(session.id)
-    return result
+    return { result, forcedGeometry }
   }
 
   private getTextareaElementForSession(session: TerminalSession): HTMLTextAreaElement | null {
@@ -1916,6 +2034,8 @@ export class TerminalSessionManager {
     }
     this.wheelToArrowsAgg.delete(id)
     this.trimAgg.delete(id)
+    this.protocolReplyAgg.delete(id)
+    this.chunkBoundaryAgg.delete(id)
     this.clearPendingRestoreAnimationFrame(session)
     this.clearPendingGeometryRefreshAnimationFrame(session)
     if (this.sessions.size === 1) {
@@ -1923,6 +2043,8 @@ export class TerminalSessionManager {
         window.clearTimeout(this.surfaceRestoreTimeoutId)
         this.surfaceRestoreTimeoutId = null
       }
+      this.pendingSurfaceRestoreReason = null
+      this.pendingSurfaceRestoreCoalescedWindowFocus = false
       if (this.surfaceRestoreAnimationFrameId !== null) {
         cancelAnimationFrame(this.surfaceRestoreAnimationFrameId)
         this.surfaceRestoreAnimationFrameId = null

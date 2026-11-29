@@ -42,11 +42,15 @@ Write-Host "  Platform: Windows"
 Write-Host "  Log:      $LogFile"
 Write-Host ""
 
+$UserDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("onward-terminal-focus-activation-user-data-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $UserDataDir | Out-Null
+
 $env:ONWARD_DEBUG = "1"
 $env:ONWARD_AUTOTEST = "1"
 $env:ONWARD_AUTOTEST_SUITE = "terminal-focus-activation"
 $env:ONWARD_AUTOTEST_CWD = $RootDir
 $env:ONWARD_AUTOTEST_EXIT = "1"
+$env:ONWARD_USER_DATA_DIR = $UserDataDir
 
 $proc = $null
 $deadline = (Get-Date).AddSeconds(120)
@@ -74,6 +78,12 @@ try {
   Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_EXIT -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_USER_DATA_DIR -ErrorAction SilentlyContinue
+  if ($env:ONWARD_AUTOTEST_KEEP_TMP -ne "1" -and (Test-Path -LiteralPath $UserDataDir)) {
+    Remove-Item -LiteralPath $UserDataDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Get-ChildItem -LiteralPath $RootDir -Force -Filter '__autotest_*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ""
@@ -91,8 +101,8 @@ if ($content -match "\[AutoTest\] FAIL") {
   exit 1
 }
 
-if ($content -notmatch "TFA-09-document-visible-recovers-visible-terminal-renderer") {
-  Write-Host "Missing TFA-09 result; the test may not have executed correctly" -ForegroundColor Yellow
+if ($content -notmatch "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" -or $content -notmatch "TFA-23-third-crash-stays-dom") {
+  Write-Host "Missing TFA-24 or TFA-23 result; the test may not have executed to completion" -ForegroundColor Yellow
   Get-Content $LogFile -Tail 40
   exit 1
 }

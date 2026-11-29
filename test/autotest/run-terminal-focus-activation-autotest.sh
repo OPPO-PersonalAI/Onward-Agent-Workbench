@@ -21,6 +21,12 @@ if [[ -z "$APP_BIN" || ! -x "$APP_BIN" ]]; then
 fi
 
 rm -f "$LOG_FILE"
+USER_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/onward-terminal-focus-activation-user-data.XXXXXX")"
+cleanup() {
+  onward_robust_rm "$USER_DATA_DIR"
+  find "$ROOT_DIR" -maxdepth 1 -name '__autotest_*' -exec rm -rf {} + 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
 echo "Starting Terminal focus activation autotest..."
 echo "  Binary:   $APP_BIN"
@@ -34,6 +40,7 @@ ONWARD_AUTOTEST=1 \
 ONWARD_AUTOTEST_SUITE=terminal-focus-activation \
 ONWARD_AUTOTEST_CWD="$ROOT_DIR" \
 ONWARD_AUTOTEST_EXIT=1 \
+ONWARD_USER_DATA_DIR="$USER_DATA_DIR" \
 "$APP_BIN" > "$LOG_FILE" 2>&1 || true
 
 echo ""
@@ -49,8 +56,8 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TFA-09-document-visible-recovers-visible-terminal-renderer" "$LOG_FILE"; then
-  echo "Missing TFA-09 result; the test may not have executed correctly" >&2
+if ! grep -q "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" "$LOG_FILE" || ! grep -q "TFA-23-third-crash-stays-dom" "$LOG_FILE"; then
+  echo "Missing TFA-24 or TFA-23 result; the test may not have executed to completion" >&2
   tail -n 40 "$LOG_FILE" >&2
   exit 1
 fi
