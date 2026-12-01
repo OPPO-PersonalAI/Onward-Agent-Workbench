@@ -27,6 +27,8 @@ export interface AppDebugApi {
   createTab: () => 'pending' | null
   /** Autotest-only: switch to an existing tab by id. Returns false if unknown. */
   switchToTabById: (tabId: string) => boolean
+  /** Autotest-only: close an existing tab by id (cannot close the last remaining tab). */
+  closeTabByIdForAutotest: (tabId: string) => boolean
 }
 
 // Mirror of clickLatencyTracker.ClickLatencyMeasurement, kept inline so this

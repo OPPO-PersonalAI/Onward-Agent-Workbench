@@ -99,6 +99,7 @@ import {
   installContentCacheInvalidatorOnce
 } from './git-diff-content-cache-wiring'
 import { gitStateMirrorRouter } from './git-state-mirror-router'
+import { resolveTerminalGitInfoFromMirrorSnapshot } from './git-bypass-fastpath'
 import { shellIntegrationLiveness } from './shell-integration-liveness'
 import { executeVerifiedChangeWorkDir } from './terminal-change-workdir'
 import { gitAutofetchManager, resolveFetchFailureKind } from './git-autofetch-manager'
@@ -1009,6 +1010,21 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     }
 
     return mainWindow.isFocused()
+  })
+  // Autotest-only: hide the main window to exercise hidden-window pause paths
+  // (reconcile heartbeat pause, autofetch hidden-skip, file-watch stat pause).
+  ipcMain.handle(IPC.DEBUG_HIDE_WINDOW, (event) => {
+    if (
+      process.env.ONWARD_AUTOTEST !== '1' ||
+      mainWindow.isDestroyed() ||
+      mainWindow.webContents.isDestroyed() ||
+      event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      return false
+    }
+    mainWindow.hide()
+    return !mainWindow.isVisible()
   })
   // Autotest-only: trigger native blur on the focused main window that owns this IPC.
   ipcMain.handle(IPC.DEBUG_BLUR_WINDOW, (event) => {
@@ -2716,8 +2732,18 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     return await getTerminalCwd(terminalId)
   })
 
-  // Get terminal's cwd + git branch
+  // Get terminal's cwd + git branch. Prefer live GitStateMirror snapshot (0
+  // spawns) when the terminal is already tracked, falling back to the legacy
+  // `getTerminalGitInfo` CLI probe only on cold miss or inconclusive probe.
   ipcMain.handle(IPC.GIT_GET_TERMINAL_INFO, async (_, terminalId: string) => {
+    const trackedCwd = gitStateMirrorRouter.getTerminalCwd(terminalId)
+    if (trackedCwd) {
+      const fromMirror = resolveTerminalGitInfoFromMirrorSnapshot(
+        gitStateMirrorRouter.getLatest(trackedCwd),
+        trackedCwd
+      )
+      if (fromMirror) return fromMirror
+    }
     return await getTerminalGitInfo(terminalId)
   })
   ipcMain.handle(IPC.GIT_SUBSCRIBE_TERMINAL_INFO, async (_event, terminalId: string) => {
@@ -3481,6 +3507,7 @@ async function runCleanupIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(IPC.DEBUG_GET_INFRA_HEALTH)
   ipcMain.removeHandler(IPC.DEBUG_GET_QUIT_ACTIVITY)
   ipcMain.removeHandler(IPC.DEBUG_FOCUS_WINDOW)
+  ipcMain.removeHandler(IPC.DEBUG_HIDE_WINDOW)
   ipcMain.removeHandler(IPC.DEBUG_BLUR_WINDOW)
   ipcMain.removeHandler(IPC.DEBUG_GET_GIT_RUNTIME_METRICS)
   ipcMain.removeHandler(IPC.DEBUG_GET_MAIN_WORK_METRICS)

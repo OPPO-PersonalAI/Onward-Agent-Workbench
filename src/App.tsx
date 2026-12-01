@@ -102,6 +102,8 @@ interface AppDebugApi {
   createTab: () => 'pending' | null
   /** Autotest-only: switch to an existing tab by id. Returns false if unknown. */
   switchToTabById: (tabId: string) => boolean
+  /** Autotest-only: close an existing tab by id (keeps at least one tab open). */
+  closeTabByIdForAutotest: (tabId: string) => boolean
   /** Autotest-only: change visible slots while retaining parked terminals. */
   setLayoutCountForAutotest: (count: number) => boolean
   reorderActiveTabTasksForAutotest: (fromIndex: number, toIndex: number) => boolean
@@ -2174,6 +2176,7 @@ function SettingsProviderWithHandler() {
   const {
     switchTab,
     createTab,
+    closeTab,
     updateActiveTab,
     reorderTerminals,
     activeTab,
@@ -2449,6 +2452,10 @@ function SettingsProviderWithHandler() {
         switchTab(tabId)
         return true
       },
+      closeTabByIdForAutotest: (tabId) => {
+        if (!state.tabs.some((t) => t.id === tabId) || state.tabs.length <= 1) return false
+        return closeTab(tabId)
+      },
       setLayoutCountForAutotest: (count) => {
         if (!isPresetCount(count)) return false
         updateActiveTab({ layoutMode: { kind: 'preset', count } })
@@ -2467,7 +2474,7 @@ function SettingsProviderWithHandler() {
         delete debugWindow.__onwardAppDebug
       }
     }
-  }, [handleShortcutAction, state.tabs, state.activeTabId, createTab, switchTab, updateActiveTab, reorderTerminals])
+  }, [handleShortcutAction, state.tabs, state.activeTabId, createTab, closeTab, switchTab, updateActiveTab, reorderTerminals])
 
   const restoreLastFocus = useCallback((reason: TerminalFocusRestoreReason) => {
     if (!activeTab) return

@@ -88,6 +88,7 @@ export const IPC = {
   DEBUG_FEEDBACK_RESET: 'debug:feedback-reset',
   DEBUG_FEEDBACK_SET_MOCK_ISSUES: 'debug:feedback-set-mock-issues',
   DEBUG_FOCUS_WINDOW: 'debug:focus-window',
+  DEBUG_HIDE_WINDOW: 'debug:hide-window',
   DEBUG_GET_APP_METRICS: 'debug:get-app-metrics',
   DEBUG_GET_GIT_RUNTIME_METRICS: 'debug:get-git-runtime-metrics',
   DEBUG_GET_MAIN_WORK_METRICS: 'debug:get-main-work-metrics',

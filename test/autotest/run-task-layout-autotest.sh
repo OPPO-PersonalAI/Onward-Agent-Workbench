@@ -22,6 +22,10 @@
 #   TLM-15  The Task selector follows a drag reorder.
 #   TLM-19  Bottom dock: with two Task rows the selector cards fill the
 #           sender column's free height (equal 30-96px rows) and all label.
+#   TLM-20  Prompt panel open/collapse (N=5 cycles) adapts visible terminal
+#           rows/cols + PTY size with zero bottom overflow or dead gap.
+#   TLM-21  Manual vertical drag of Prompt panel resizer adapts terminal rows
+#           live during drag and flushes exact PTY dimensions on mouseup.
 #
 # Pure-function semantics (LayoutMode union, validator) are covered by
 # test/unittest/task-layout-utils.test.mts, and the rearrange list/geometry
@@ -103,6 +107,12 @@ fi
 
 if ! grep -q "TLM-18-file-drop-focuses-and-pastes-escaped-paths" "$LOG_FILE"; then
   echo "Task layout autotest never reached the terminal file-drop block (TLM-18). Log: $LOG_FILE" >&2
+  tail -n 120 "$LOG_FILE" >&2
+  exit 1
+fi
+
+if ! grep -q "TLM-20-prompt-toggle-adapts-terminal-height-5x" "$LOG_FILE" || ! grep -q "TLM-21-prompt-drag-adapts-terminal-height-and-syncs-pty" "$LOG_FILE"; then
+  echo "Task layout autotest never reached the Prompt-panel terminal resize fit block (TLM-20/21). Log: $LOG_FILE" >&2
   tail -n 120 "$LOG_FILE" >&2
   exit 1
 fi

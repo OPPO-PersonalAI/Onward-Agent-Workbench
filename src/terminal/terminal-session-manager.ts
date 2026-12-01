@@ -42,6 +42,7 @@ import {
 } from './terminal-renderer-surface-policy'
 import { performanceTrace } from '../utils/performance-trace'
 import { TerminalInputAdapter } from './terminal-input-adapter'
+import { shouldSkipSubCellFit } from './terminal-resize-scheduler'
 
 export type { TerminalRendererSurfaceEvent } from './terminal-renderer-lifecycle'
 
@@ -1473,47 +1474,93 @@ export class TerminalSessionManager {
     session.container = null
   }
 
-  private syncPtySize(session: TerminalSession, force = false): void {
+  private syncPtySize(session: TerminalSession, force = false): boolean {
     const { cols, rows } = session.terminal
-    if (cols <= 0 || rows <= 0) return
+    if (cols <= 0 || rows <= 0) return false
 
     const prevCols = session.lastCols
     const prevRows = session.lastRows
+    const changed = cols !== prevCols || rows !== prevRows
+    if (!force && !changed) return false
+
     session.lastCols = cols
     session.lastRows = rows
 
-    if (session.status === 'ready' && (force || cols !== prevCols || rows !== prevRows)) {
+    if (session.status === 'ready') {
       void window.electronAPI.terminal.resize(session.id, cols, rows).catch((error) => {
         console.warn('[TerminalSession] resize failed:', { id: session.id, error: String(error) })
       })
+      return true
     }
+    return false
   }
 
-  fit(id: string): void {
+  flushPtySize(id: string): boolean {
     const session = this.sessions.get(id)
-    if (!session || !session.open) return
+    if (!session || !session.open) return false
+    return this.syncPtySize(session, false)
+  }
+
+  fit(id: string, options?: { deferPtySync?: boolean; force?: boolean }): boolean {
+    const session = this.sessions.get(id)
+    if (!session || !session.open) return false
     const container = session.container
-    if (!container) return
+    if (!container) return false
+
+    const deferPtySync = options?.deferPtySync === true
+    const force = options?.force === true
 
     const width = container.clientWidth
     const height = container.clientHeight
-    if (width <= 0 || height <= 0) return
-    if (width === session.lastFitWidth && height === session.lastFitHeight) {
+    if (width <= 0 || height <= 0) return false
+
+    if (!force && width === session.lastFitWidth && height === session.lastFitHeight) {
+      const flushed = !deferPtySync && this.syncPtySize(session, false)
       this.schedulePendingViewportRestore(session, 'fit')
-      return
+      return flushed
     }
-    this.captureViewportIntent(session, 'fit')
+
     session.lastFitWidth = width
     session.lastFitHeight = height
 
+    if (!force) {
+      try {
+        const proposed = session.fitAddon.proposeDimensions()
+        if (
+          shouldSkipSubCellFit({
+            force: false,
+            currentCols: session.terminal.cols,
+            currentRows: session.terminal.rows,
+            proposedCols: proposed?.cols,
+            proposedRows: proposed?.rows
+          })
+        ) {
+          return !deferPtySync && this.syncPtySize(session, false)
+        }
+      } catch {
+        // Fall through to fitAddon.fit() when dimensions cannot be proposed yet.
+      }
+    }
+
+    this.captureViewportIntent(session, 'fit')
+
+    let resized = false
+    const prevCols = session.terminal.cols
+    const prevRows = session.terminal.rows
     try {
       session.fitAddon.fit()
-      this.syncPtySize(session)
+      resized = force || session.terminal.cols !== prevCols || session.terminal.rows !== prevRows
+      if (!deferPtySync) {
+        if (this.syncPtySize(session, false)) {
+          resized = true
+        }
+      }
     } catch (e) {
       // Ignore fit errors during transitions
     }
 
     this.schedulePendingViewportRestore(session, 'fit')
+    return resized
   }
 
   forceFit(id: string): boolean {
@@ -1521,7 +1568,7 @@ export class TerminalSessionManager {
     if (!session?.open) return false
     session.lastFitWidth = 0
     session.lastFitHeight = 0
-    this.fit(id)
+    this.fit(id, { force: true })
     return true
   }
 

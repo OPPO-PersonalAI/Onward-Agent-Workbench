@@ -74,6 +74,10 @@ import {
 } from '../../utils/prompt-panel-layout'
 import { buildPromptTaskHistorySummary } from './promptTaskHistory'
 import { PROMPT_COLORS, type PromptColor } from './prompt-colors'
+import {
+  PANEL_RESIZE_END_EVENT,
+  resolveEffectiveOuterPanelSize
+} from '../../terminal/terminal-resize-scheduler'
 import './PromptNotebook.css'
 
 type PromptColorFilter = 'red' | 'yellow' | 'green' | null
@@ -1579,6 +1583,18 @@ export const PromptNotebook = memo(function PromptNotebook({
     : null
 
   const notebookRef = useRef<HTMLDivElement>(null)
+  // Live outer panel size while dragging the outer resizer. Keeping pointer
+  // preview local (rAF-coalesced) avoids re-rendering AppStateContext and all
+  // tabs on every mousemove pixel; committed once on mouseup.
+  const [dragOuterSize, setDragOuterSize] = useState<{ position: PromptPanelPosition; size: number } | null>(null)
+  const outerDragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      outerDragCleanupRef.current?.()
+      outerDragCleanupRef.current = null
+    }
+  }, [])
 
   // Live size of the container the bottom-docked panel sits in. Stored dimensions are
   // remembered pixels; the rendered geometry is derived from them and this size.
@@ -1599,16 +1615,32 @@ export const PromptNotebook = memo(function PromptNotebook({
     return () => observer.disconnect()
   }, [position, hidden])
 
+  const effectiveBottomHeight = resolveEffectiveOuterPanelSize({
+    dragPreview: dragOuterSize,
+    position: 'bottom',
+    storedSize: bottomHeight
+  })
+  const effectiveLeftWidth = resolveEffectiveOuterPanelSize({
+    dragPreview: dragOuterSize,
+    position: 'left',
+    storedSize: width
+  })
+  const effectiveRightWidth = resolveEffectiveOuterPanelSize({
+    dragPreview: dragOuterSize,
+    position: 'right',
+    storedSize: rightWidth
+  })
+
   const hasEditorAttachments = editorImages.length > 0
   const bottomMinEditorWidth = resolveBottomEditorMinWidth(hasEditorAttachments, bottomAttachmentWidth)
   const bottomLayout = useMemo(() => resolveBottomPanelLayout({
     containerWidth: bottomContainerSize?.width,
     containerHeight: bottomContainerSize?.height,
-    storedHeight: bottomHeight,
+    storedHeight: effectiveBottomHeight,
     storedHistoryWidth: bottomHistoryWidth,
     storedSenderWidth: bottomSenderWidth,
     minEditorWidth: bottomMinEditorWidth
-  }), [bottomContainerSize, bottomHeight, bottomHistoryWidth, bottomSenderWidth, bottomMinEditorWidth])
+  }), [bottomContainerSize, effectiveBottomHeight, bottomHistoryWidth, bottomSenderWidth, bottomMinEditorWidth])
   const bottomLayoutRef = useRef({ ...bottomLayout, containerWidth: 0, containerHeight: 0, minEditorWidth: bottomMinEditorWidth })
   bottomLayoutRef.current = {
     ...bottomLayout,
@@ -1651,9 +1683,15 @@ export const PromptNotebook = memo(function PromptNotebook({
     })
   }, [tabId])
 
-  // Drag to adjust outer panel dimension (width in left/right, height in bottom)
+  // Drag to adjust outer panel dimension (width in left/right, height in bottom).
+  // Preview renders locally via rAF so AppStateContext + sibling tabs are never
+  // re-rendered per mousemove pixel; committed once on mouseup with a resize-end
+  // signal so TerminalGrid flushes final PTY dimensions immediately.
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
+    outerDragCleanupRef.current?.()
+    outerDragCleanupRef.current = null
+
     const startX = e.clientX
     const startY = e.clientY
     const startSize = position === 'bottom'
@@ -1669,6 +1707,24 @@ export const PromptNotebook = memo(function PromptNotebook({
       ? resolveBottomPanelMaxHeight(container?.getBoundingClientRect().height)
       : undefined
     let lastSize = startSize
+    let moved = false
+    let previewRafId: number | null = null
+    let finished = false
+
+    const teardown = () => {
+      if (finished) return
+      finished = true
+      if (previewRafId !== null) {
+        cancelAnimationFrame(previewRafId)
+        previewRafId = null
+      }
+      document.removeEventListener('mousemove', handleMouseMove)
+      document.removeEventListener('mouseup', handleMouseUp)
+      document.body.classList.remove(bodyClass)
+      if (outerDragCleanupRef.current === teardown) {
+        outerDragCleanupRef.current = null
+      }
+    }
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       const nextSize = computeOuterPanelResize({
@@ -1680,23 +1736,38 @@ export const PromptNotebook = memo(function PromptNotebook({
         clientY: moveEvent.clientY,
         maxSize
       })
+      moved = true
+      if (nextSize === lastSize) return
       lastSize = nextSize
-      if (position === 'bottom') {
-        onBottomHeightChange?.(nextSize)
-      } else if (position === 'right') {
-        onRightWidthChange?.(nextSize)
-      } else {
-        onWidthChange(nextSize)
+      if (previewRafId === null) {
+        previewRafId = requestAnimationFrame(() => {
+          previewRafId = null
+          if (!finished) {
+            setDragOuterSize({ position, size: lastSize })
+          }
+        })
       }
     }
 
     const handleMouseUp = () => {
-      document.removeEventListener('mousemove', handleMouseMove)
-      document.removeEventListener('mouseup', handleMouseUp)
-      document.body.classList.remove(bodyClass)
+      teardown()
+      if (moved) {
+        if (position === 'bottom') {
+          onBottomHeightChange?.(lastSize)
+        } else if (position === 'right') {
+          onRightWidthChange?.(lastSize)
+        } else {
+          onWidthChange(lastSize)
+        }
+      }
+      setDragOuterSize(null)
       if (position === 'bottom') traceBottomResizeCommit('height', lastSize)
+      if (moved) {
+        window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT, { detail: { source: 'prompt-panel', position } }))
+      }
     }
 
+    outerDragCleanupRef.current = teardown
     document.body.classList.add(bodyClass)
     document.addEventListener('mousemove', handleMouseMove)
     document.addEventListener('mouseup', handleMouseUp)
@@ -1795,8 +1866,8 @@ export const PromptNotebook = memo(function PromptNotebook({
     if (position === 'bottom') {
       return { height: bottomLayout.height }
     }
-    return { width: position === 'right' ? rightWidth : width }
-  }, [position, width, rightWidth, bottomLayout.height])
+    return { width: position === 'right' ? effectiveRightWidth : effectiveLeftWidth }
+  }, [position, effectiveLeftWidth, effectiveRightWidth, bottomLayout.height])
 
   // Delete confirmation box shortcut
   useEffect(() => {

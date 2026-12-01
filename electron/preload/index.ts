@@ -1318,6 +1318,7 @@ export interface DebugAPI {
   virtualCursorDisabled: boolean
   log: (message: string, data?: unknown) => void
   focusWindow: () => Promise<boolean>
+  hideWindow: () => Promise<boolean>
   blurWindow: () => Promise<boolean>
   sendInputEvent: (input: Electron.KeyboardInputEvent, contentsId?: number) => Promise<boolean>
   getInputFocus: () => Promise<AutotestInputFocusResult | null>
@@ -2599,6 +2600,10 @@ const debugAPI: DebugAPI = {
   },
   focusWindow: () => {
     return ipcRenderer.invoke(IPC.DEBUG_FOCUS_WINDOW)
+  },
+  hideWindow: () => {
+    if (!debugAutotestEnabled) return Promise.resolve(false)
+    return ipcRenderer.invoke(IPC.DEBUG_HIDE_WINDOW)
   },
   blurWindow: () => {
     if (!debugAutotestEnabled) return Promise.resolve(false)

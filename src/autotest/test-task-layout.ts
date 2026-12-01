@@ -267,6 +267,11 @@ export async function testTaskLayout(ctx: AutotestContext): Promise<TestResult[]
   // ── TLM-06..12: Task drag-to-rearrange ──
   await runRearrangeAssertions(ctx, record)
 
+  // ── TLM-20..21: Prompt panel open/collapse + drag adapts terminal height cleanly ──
+  if (!cancelled()) {
+    await runPromptPanelResizeFitAssertions(ctx, record)
+  }
+
   return results
 }
 
@@ -878,4 +883,235 @@ async function runFileDropAssertions(
     passed: dropTrialsPassed,
     lastDrop: debug.getFileDropState?.().lastDrop ?? null
   })
+}
+
+interface TerminalResizeFitSample {
+  id: string
+  containerH: number
+  screenH: number
+  actualRows: number
+  actualCols: number
+  proposedRows: number
+  proposedCols: number
+  lastRows: number
+  lastCols: number
+  overflowPx: number
+}
+
+function sampleVisibleTerminalFit(): TerminalResizeFitSample[] {
+  const mgr = (window as unknown as {
+    __terminalSessionManager?: {
+      getSession?: (id: string) => {
+        terminal?: { cols: number; rows: number }
+        fitAddon?: { proposeDimensions?: () => { cols: number; rows: number } | undefined }
+        lastCols?: number
+        lastRows?: number
+      } | undefined
+    }
+  }).__terminalSessionManager
+
+  return gridCells().map((cell) => {
+    const id = cell.dataset.terminalId ?? ''
+    const cont = cell.querySelector<HTMLElement>('.terminal-grid-container')
+    const screen = cell.querySelector<HTMLElement>('.xterm-screen')
+    const session = mgr?.getSession?.(id)
+    const proposed = session?.fitAddon?.proposeDimensions?.()
+    const containerH = cont ? cont.clientHeight : 0
+    const screenH = screen ? Math.round(screen.getBoundingClientRect().height) : 0
+    return {
+      id,
+      containerH,
+      screenH,
+      actualRows: session?.terminal?.rows ?? 0,
+      actualCols: session?.terminal?.cols ?? 0,
+      proposedRows: proposed?.rows ?? 0,
+      proposedCols: proposed?.cols ?? 0,
+      lastRows: session?.lastRows ?? 0,
+      lastCols: session?.lastCols ?? 0,
+      overflowPx: cont && screen ? Math.round(screen.getBoundingClientRect().height - (cont.clientHeight - 12)) : 0
+    }
+  })
+}
+
+function allTerminalsFitted(samples: TerminalResizeFitSample[]): boolean {
+  if (samples.length === 0) return false
+  return samples.every((s) =>
+    s.containerH > 0 &&
+    s.proposedRows > 0 &&
+    s.actualRows === s.proposedRows &&
+    s.actualCols === s.proposedCols &&
+    s.lastRows === s.actualRows &&
+    s.lastCols === s.actualCols &&
+    s.overflowPx <= 2
+  )
+}
+
+function findPromptToggleButton(): HTMLButtonElement | null {
+  return findSidebarLayoutButton(['prompt'])
+}
+
+function getVisiblePromptNotebook(): HTMLElement | null {
+  const els = Array.from(document.querySelectorAll<HTMLElement>('.prompt-notebook'))
+  return els.find((el) => !el.classList.contains('prompt-notebook-hidden')) ?? null
+}
+
+async function runPromptPanelResizeFitAssertions(
+  ctx: AutotestContext,
+  record: (name: string, ok: boolean, detail?: Record<string, unknown>) => void
+): Promise<void> {
+  const { sleep, waitFor } = ctx
+  const promptToggle = findPromptToggleButton()
+  if (!promptToggle) {
+    record('TLM-20-prompt-toggle-adapts-terminal-height-5x', false, { reason: 'prompt-toggle-not-found' })
+    record('TLM-21-prompt-drag-adapts-terminal-height-and-syncs-pty', false, { reason: 'prompt-toggle-not-found' })
+    return
+  }
+
+  // Ensure Prompt panel starts collapsed so cycle 0 measures a clean baseline.
+  if (getVisiblePromptNotebook()) {
+    promptToggle.click()
+    await waitFor('tlm20-start-collapsed', () => getVisiblePromptNotebook() === null, 3000, 40)
+  }
+  await waitFor('tlm20-baseline-fitted', () => allTerminalsFitted(sampleVisibleTerminalFit()), 3000, 40)
+
+  // ── TLM-20: N=5 open/collapse cycles adapt terminal rows & PTY cleanly ──
+  const cycleDetails: Array<Record<string, unknown>> = []
+  let toggleCyclesPassed = 0
+  for (let trial = 0; trial < 5; trial += 1) {
+    const beforeOpen = sampleVisibleTerminalFit()
+    const collapsedRows = beforeOpen[0]?.actualRows ?? 0
+
+    // Open Prompt panel
+    promptToggle.click()
+    const openedOk = await waitFor(
+      `tlm20-open-fit-${trial}`,
+      () => {
+        if (!getVisiblePromptNotebook()) return false
+        const s = sampleVisibleTerminalFit()
+        return allTerminalsFitted(s) && (s[0]?.actualRows ?? 0) < collapsedRows
+      },
+      3000,
+      30
+    )
+    const afterOpen = sampleVisibleTerminalFit()
+    const openedRows = afterOpen[0]?.actualRows ?? 0
+
+    // Collapse Prompt panel
+    promptToggle.click()
+    const collapsedOk = await waitFor(
+      `tlm20-collapse-fit-${trial}`,
+      () => {
+        if (getVisiblePromptNotebook()) return false
+        const s = sampleVisibleTerminalFit()
+        return allTerminalsFitted(s) && (s[0]?.actualRows ?? 0) > openedRows
+      },
+      3000,
+      30
+    )
+    const afterCollapse = sampleVisibleTerminalFit()
+
+    if (openedOk && collapsedOk) {
+      toggleCyclesPassed += 1
+    }
+    cycleDetails.push({
+      trial,
+      collapsedRows,
+      openedRows,
+      restoredRows: afterCollapse[0]?.actualRows ?? 0,
+      openOverflowPx: afterOpen[0]?.overflowPx ?? null,
+      collapseOverflowPx: afterCollapse[0]?.overflowPx ?? null,
+      openedOk,
+      collapsedOk
+    })
+  }
+
+  record('TLM-20-prompt-toggle-adapts-terminal-height-5x', toggleCyclesPassed === 5, {
+    trials: 5,
+    passed: toggleCyclesPassed,
+    cycles: cycleDetails
+  })
+
+  // ── TLM-21: manual drag of bottom Prompt resizer updates rows live & syncs PTY on mouseup ──
+  if (!getVisiblePromptNotebook()) {
+    promptToggle.click()
+    await waitFor('tlm21-prompt-open', () => getVisiblePromptNotebook() !== null, 3000, 40)
+  }
+  await waitFor('tlm21-pre-drag-fit', () => allTerminalsFitted(sampleVisibleTerminalFit()), 3000, 40)
+
+  const notebook = getVisiblePromptNotebook()
+  const resizer = notebook?.querySelector<HTMLElement>(':scope > [data-testid="prompt-notebook-resizer"]') ?? null
+  if (!notebook || !resizer) {
+    record('TLM-21-prompt-drag-adapts-terminal-height-and-syncs-pty', false, { reason: 'resizer-not-found' })
+    return
+  }
+
+  const dragVertical = async (deltaY: number, steps = 12): Promise<{ liveRowsChanged: boolean }> => {
+    const rect = resizer.getBoundingClientRect()
+    const startX = rect.left + rect.width / 2
+    const startY = rect.top + rect.height / 2
+    const initialRows = sampleVisibleTerminalFit()[0]?.actualRows ?? 0
+    let liveRowsChanged = false
+
+    resizer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: startX, clientY: startY }))
+    for (let step = 1; step <= steps; step += 1) {
+      const y = startY + (deltaY * step) / steps
+      document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: startX, clientY: y }))
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      const curRows = sampleVisibleTerminalFit()[0]?.actualRows ?? initialRows
+      if (curRows !== initialRows) {
+        liveRowsChanged = true
+      }
+    }
+    document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: startX, clientY: startY + deltaY }))
+    return { liveRowsChanged }
+  }
+
+  const rowsBeforeDrag = sampleVisibleTerminalFit()[0]?.actualRows ?? 0
+  const dragUp = await dragVertical(-144, 12)
+  const shrunkFitted = await waitFor(
+    'tlm21-drag-up-fitted',
+    () => {
+      const s = sampleVisibleTerminalFit()
+      return allTerminalsFitted(s) && (s[0]?.actualRows ?? 0) < rowsBeforeDrag
+    },
+    3000,
+    30
+  )
+  const afterDragUp = sampleVisibleTerminalFit()
+  const rowsAfterUp = afterDragUp[0]?.actualRows ?? 0
+
+  const dragDown = await dragVertical(144, 12)
+  const grownFitted = await waitFor(
+    'tlm21-drag-down-fitted',
+    () => {
+      const s = sampleVisibleTerminalFit()
+      return allTerminalsFitted(s) && (s[0]?.actualRows ?? 0) > rowsAfterUp
+    },
+    3000,
+    30
+  )
+  const afterDragDown = sampleVisibleTerminalFit()
+
+  // Restore Prompt panel closed to leave a clean state.
+  if (getVisiblePromptNotebook()) {
+    promptToggle.click()
+    await sleep(100)
+  }
+
+  record(
+    'TLM-21-prompt-drag-adapts-terminal-height-and-syncs-pty',
+    dragUp.liveRowsChanged && shrunkFitted && dragDown.liveRowsChanged && grownFitted,
+    {
+      rowsBeforeDrag,
+      rowsAfterUp,
+      rowsAfterDown: afterDragDown[0]?.actualRows ?? 0,
+      dragUpLiveChanged: dragUp.liveRowsChanged,
+      dragDownLiveChanged: dragDown.liveRowsChanged,
+      shrunkFitted,
+      grownFitted,
+      afterDragUp: afterDragUp[0] ?? null,
+      afterDragDown: afterDragDown[0] ?? null
+    }
+  )
 }

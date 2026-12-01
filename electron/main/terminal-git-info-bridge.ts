@@ -26,6 +26,8 @@ import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import { getTerminalCwd, type TerminalGitInfo } from './git-utils'
 import {
+  decideBridgeAttachGuard,
+  decideBridgePostProbeAttach,
   emptyTerminalGitInfo,
   fingerprintTerminalGitInfo,
   mirrorStateToTerminalGitInfo
@@ -132,10 +134,24 @@ export class TerminalGitInfoBridge {
     // never repeated, never polled. The terminal-cwd cache inside
     // git-utils dedups concurrent callers.
     const cwd = await getTerminalCwd(terminalId).catch(() => null)
-    if (this.disposed || !this.entries.has(terminalId)) return
+    const postProbe = decideBridgePostProbeAttach({
+      disposed: this.disposed,
+      entryStillCurrent: this.entries.get(terminalId) === entry,
+      existingSubscribedCwd: entry.subscribedCwd,
+      probedCwd: cwd
+    })
+    if (postProbe.action === 'abort-stale') return
+    if (postProbe.action === 'skip-already-attached') {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_GIT_BRIDGE_DUPLICATE_ATTACH_PREVENTED, {
+        terminalId,
+        existingCwd: postProbe.existingCwd,
+        probedCwd: cwd
+      })
+      return
+    }
     entry.cwd = cwd
-    if (cwd) {
-      this.attachMirror(entry, cwd)
+    if (postProbe.action === 'attach') {
+      this.attachMirror(entry, postProbe.cwd)
     } else {
       // No cwd → emit empty info so renderer state-machine resolves.
       this.tryEmit(entry, emptyInfo(null))
@@ -219,6 +235,20 @@ export class TerminalGitInfoBridge {
 
   private attachMirror(entry: TerminalEntry, cwd: string, reason: RepoPrewarmReason = 'attach'): void {
     const subscribedCwd = gitStateMirrorRouter.canonicaliseCwd(cwd)
+    const guard = decideBridgeAttachGuard(entry.subscribedCwd, subscribedCwd)
+    if (guard.action === 'skip-duplicate') {
+      // Structural invariant: one TerminalEntry contributes at most +1 to
+      // internalRefCounts. Guard here too so no future caller can double-attach.
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_GIT_BRIDGE_DUPLICATE_ATTACH_PREVENTED, {
+        terminalId: entry.terminalId,
+        existingCwd: entry.subscribedCwd,
+        probedCwd: cwd
+      })
+      return
+    }
+    if (guard.action === 'detach-then-attach') {
+      this.detachMirror(entry)
+    }
     const snapshot = gitStateMirrorRouter.internalSubscribe(subscribedCwd)
     entry.subscribedCwd = subscribedCwd
     // Prewarm-on-cwd-switch: the moment a terminal resolves a (new) cwd, front-

@@ -47,8 +47,19 @@ import {
   shouldReattachWatcherAfterRecompute,
   type MirrorWorkerEntryCore
 } from './git-state-mirror-worker-core'
-import { buildMirrorChangeFingerprint } from './git-state-mirror-change-fingerprint'
-import { buildMirrorRefsDigest } from './git-state-mirror-refs-digest'
+import { buildMirrorChangeFingerprintFromParsed } from './git-state-mirror-change-fingerprint'
+import { GitStateMirrorFileBodyReader } from './git-state-mirror-file-body-reader'
+import { MirrorRefsDigestCache, isRefsRelatedPath } from './git-state-mirror-refs-digest'
+import {
+  MirrorReconcileStatGate,
+  toStatGateTriggerFromReconcileReason,
+  type ReconcileStatGateTrigger,
+  type StatGateBypassReason
+} from './git-state-mirror-stat-gate'
+import { GitRepoMetaCache } from './git-repo-meta-cache'
+import { discoverGitRepoFs } from './git-repo-discover-fs'
+import { GitFastStatusEngine } from './git-fast-status-engine'
+import type { StatusComputeTrigger } from './git-status-engine-types'
 import {
   GitReconcileScheduler,
   RECONCILE_FOCUSED_INTERVAL_MS,
@@ -60,7 +71,6 @@ import {
   sanitizeMeasuredDurationMs,
   type ReconcileReason
 } from './git-reconcile-scheduler'
-import { parseStatusPorcelainV2Z } from './git-porcelain-parse'
 import { buildGitStatusPorcelainArgs } from './git-status-args'
 import { gitignoreToWatchIgnoreGlobs } from './git-gitignore-watch-globs'
 import { performanceTrace } from './performance-trace'
@@ -377,19 +387,6 @@ async function spawnGit(args: string[], cwd: string, maxBuffer = MAX_STATUS_OUTP
   return String(stdout)
 }
 
-async function spawnGitBinary(args: string[], cwd: string, maxBuffer = MAX_FILE_BODY): Promise<Buffer> {
-  const exe = await resolveGitExecutable()
-  if (!exe) throw new Error('git executable not found')
-  const { stdout } = await execFileAsync(exe, args, {
-    cwd,
-    timeout: EXEC_TIMEOUT_MS,
-    env: getExecEnv(),
-    maxBuffer,
-    encoding: 'buffer'
-  })
-  return stdout as Buffer
-}
-
 // ---------------------------------------------------------------------------
 // MirrorState compute
 // ---------------------------------------------------------------------------
@@ -398,6 +395,7 @@ interface RepoMeta {
   isRepo: boolean
   repoRoot: string | null
   gitDir: string | null
+  commonDir?: string | null
   probeState: RepoProbeState
 }
 
@@ -407,8 +405,136 @@ interface RepoMeta {
 // full EXEC_TIMEOUT_MS. Consecutive timeouts climb the shared backoff ladder
 // (30 s → 2 min → 5 min); any successful or clean-negative probe resets it.
 const repoProbeTimeoutBackoff = new Map<string, { strikes: number; lastAt: number }>()
+// Positive repo-meta cache: eliminates redundant per-heartbeat `git rev-parse`
+// spawns by validating on-disk `.git` presence via a single `fs.stat()`.
+const repoMetaCache = new GitRepoMetaCache()
+// Large-ref digest cache: avoids serially opening thousands of loose ref files
+// on every steady-state heartbeat while staying reactive to refs watcher events,
+// branchOid moves, directory/packed-refs mtime shifts, and a 30 s fallback TTL.
+const refsDigestCache = new MirrorRefsDigestCache()
+// Layer 3A: persistent per-repo `git cat-file --batch` reader for `HEAD:<file>`
+// reads inside `readFileBody`, eliminating short-lived `git show` child spawns.
+const headFileBodyReader = new GitStateMirrorFileBodyReader({
+  maxBytes: MAX_FILE_BODY,
+  requestTimeoutMs: EXEC_TIMEOUT_MS,
+  resolveGitExecutable,
+  getEnv: getExecEnv,
+  onEvent: (event) => {
+    if (
+      event.kind === 'batch-spawned' ||
+      event.kind === 'cli-fallback' ||
+      event.kind === 'oversize-aborted'
+    ) {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_FILE_BODY_BATCH, {
+        ...event
+      })
+    }
+  }
+})
+// Layer 3B: zero-spawn `fs.stat()` fast-path gate for background periodic
+// `reconcile` ticks when a repo is idle and its watcher is healthy.
+const reconcileStatGate = new MirrorReconcileStatGate()
+// Layer 4A: in-process anchored fast-status engine (`ts-fast` + pluggable
+// Phase 4B `gix-sidecar` slot + conservative CLI `git status` fallback).
+const fastStatusEngine = new GitFastStatusEngine({
+  runCliStatus: async (repoRoot) =>
+    await spawnGit(
+      buildGitStatusPorcelainArgs({
+        branch: true,
+        z: true,
+        untracked: 'all',
+        ignoreSubmodules: 'dirty'
+      }),
+      repoRoot
+    )
+})
 
-async function getRepoMeta(cwd: string): Promise<RepoMeta> {
+function resolveStatusEngineTrigger(
+  reason: 'attach' | 'watcher' | 'polling' | 'focus-resync' | 'osc-switch' | 'reconcile',
+  statGateTrigger: ReconcileStatGateTrigger
+): { statusTrigger: StatusComputeTrigger; forceCliStatus: boolean } {
+  if (statGateTrigger === 'revalidate') {
+    return { statusTrigger: 'revalidate', forceCliStatus: false }
+  }
+  switch (reason) {
+    case 'attach':
+      return { statusTrigger: 'attach', forceCliStatus: false }
+    case 'focus-resync':
+      return { statusTrigger: 'focus-resync', forceCliStatus: true }
+    case 'osc-switch':
+      return { statusTrigger: 'osc-switch', forceCliStatus: false }
+    case 'watcher':
+      return { statusTrigger: 'watcher', forceCliStatus: false }
+    case 'polling':
+      return { statusTrigger: 'polling', forceCliStatus: false }
+    case 'reconcile':
+      return { statusTrigger: 'reconcile', forceCliStatus: false }
+  }
+}
+
+const NOTABLE_STAT_GATE_BYPASS_REASONS = new Set<StatGateBypassReason>([
+  'watcher-not-healthy',
+  'submodules-present',
+  'state-baseline-mismatch',
+  'dirty-file-cap-exceeded',
+  'dirty-dir-cap-exceeded',
+  'ceiling-expired',
+  'index-missing',
+  'racy-git-index',
+  'reftable-unsupported',
+  'stat-probe-error'
+])
+
+function defaultStatGateTriggerForReason(
+  reason: 'attach' | 'watcher' | 'polling' | 'focus-resync' | 'osc-switch' | 'reconcile'
+): ReconcileStatGateTrigger {
+  switch (reason) {
+    case 'attach':
+      return 'attach'
+    case 'watcher':
+      return 'watcher'
+    case 'polling':
+      return 'polling'
+    case 'focus-resync':
+      return 'focus-resync'
+    case 'osc-switch':
+      return 'osc-switch'
+    case 'reconcile':
+      return 'reconcile'
+  }
+}
+
+function clearStatGateForEntry(entry: MirrorWorkerEntryCore): void {
+  if (entry.state?.repoRoot) {
+    reconcileStatGate.clear(entry.state.repoRoot)
+  }
+  if (entry.watcherGroupKey) {
+    const group = watcherGroups.get(entry.watcherGroupKey)
+    if (group) reconcileStatGate.clear(group.repoRoot)
+  }
+}
+
+async function getRepoMeta(cwd: string, options: { force?: boolean } = {}): Promise<RepoMeta & { fromCache?: boolean }> {
+  if (!options.force) {
+    const cached = await repoMetaCache.getValid(cwd)
+    if (cached.hit) {
+      return {
+        isRepo: true,
+        repoRoot: cached.entry.repoRoot,
+        gitDir: cached.entry.gitDir,
+        probeState: 'ok',
+        fromCache: true
+      }
+    }
+    if (cached.invalidatedReason !== 'missing') {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REPO_META_CACHE, {
+        cwd,
+        action: 'invalidated-stat',
+        reason: cached.invalidatedReason,
+        isRepo: true
+      })
+    }
+  }
   const backoff = repoProbeTimeoutBackoff.get(cwd)
   if (backoff) {
     const ttl = repoProbeBackoffTtlMs(backoff.strikes)
@@ -423,20 +549,61 @@ async function getRepoMeta(cwd: string): Promise<RepoMeta> {
       return { isRepo: false, repoRoot: null, gitDir: null, probeState: 'timeout' }
     }
   }
+  // Layer 4A zero-spawn repo discovery: resolve regular repos, subdirs, linked
+  // worktrees, submodules, and non-repo cwds purely from disk before falling
+  // back to CLI `git rev-parse` (for env overrides, bare/.git dirs, or FS errors).
+  const discovered = await discoverGitRepoFs(cwd, { env: getExecEnv() })
+  if (discovered.ok) {
+    repoProbeTimeoutBackoff.delete(cwd)
+    if (!discovered.isRepo) {
+      repoMetaCache.delete(cwd)
+      return { isRepo: false, repoRoot: null, gitDir: null, commonDir: null, probeState: 'not-repo', fromCache: false }
+    }
+    const populated = await repoMetaCache.populate(cwd, discovered.repoRoot, discovered.gitDir)
+    if (populated) {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REPO_META_CACHE, {
+        cwd,
+        action: options.force ? 'invalidated-forced' : 'populated',
+        isRepo: true
+      })
+    }
+    return {
+      isRepo: true,
+      repoRoot: discovered.repoRoot,
+      gitDir: discovered.gitDir,
+      commonDir: discovered.commonDir,
+      probeState: 'ok',
+      fromCache: false
+    }
+  }
   try {
     const out = await spawnGit(['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'], cwd)
     const lines = out.trim().split(/\r?\n/)
     const isRepo = lines[0]?.trim() === 'true'
     repoProbeTimeoutBackoff.delete(cwd)
-    if (!isRepo) return { isRepo: false, repoRoot: null, gitDir: null, probeState: 'not-repo' }
+    if (!isRepo) {
+      repoMetaCache.delete(cwd)
+      return { isRepo: false, repoRoot: null, gitDir: null, probeState: 'not-repo' }
+    }
     const repoRootRaw = lines[1]?.trim() || cwd
     const gitDirRaw = lines[2]?.trim() || null
     const repoRoot = repoRootRaw.replace(/\\/g, '/')
     const gitDir = gitDirRaw
       ? (isAbsolute(gitDirRaw) ? gitDirRaw : resolvePath(repoRootRaw, gitDirRaw)).replace(/\\/g, '/')
       : null
-    return { isRepo: true, repoRoot, gitDir, probeState: 'ok' }
+    if (gitDir) {
+      const populated = await repoMetaCache.populate(cwd, repoRoot, gitDir)
+      if (populated) {
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REPO_META_CACHE, {
+          cwd,
+          action: options.force ? 'invalidated-forced' : 'populated',
+          isRepo: true
+        })
+      }
+    }
+    return { isRepo: true, repoRoot, gitDir, probeState: 'ok', fromCache: false }
   } catch (error) {
+    repoMetaCache.delete(cwd)
     const probeState = classifyRepoProbeError(error as { killed?: boolean; signal?: string | null; code?: string | number | null })
     if (probeState === 'timeout') {
       const prev = repoProbeTimeoutBackoff.get(cwd)
@@ -454,25 +621,45 @@ async function getRepoMeta(cwd: string): Promise<RepoMeta> {
 // Imports are kept tight to avoid pulling main-process / Electron deps
 // into the worker bundle.
 
-async function computeMirrorState(cwd: string): Promise<MirrorState> {
+interface ComputeMirrorStateResult {
+  skipped: boolean
+  state: MirrorState
+}
+
+async function computeMirrorState(
+  cwd: string,
+  options: {
+    forceMetaProbe?: boolean
+    forceRefsDigest?: boolean
+    statGateTrigger?: ReconcileStatGateTrigger
+    statusTrigger?: StatusComputeTrigger
+    forceCliStatus?: boolean
+    changedPathsHint?: ReadonlyArray<string>
+    watcherHealth?: MirrorWatcherHealth
+    priorState?: MirrorState | null
+  } = {}
+): Promise<ComputeMirrorStateResult> {
   const capturedAt = Date.now()
   const generation = currentGeneration(cwd)
-  const meta = await getRepoMeta(cwd)
+  const meta = await getRepoMeta(cwd, { force: options.forceMetaProbe })
 
   if (!meta.isRepo || !meta.repoRoot) {
     return {
-      cwd,
-      repoRoot: null,
-      repoName: null,
-      branch: null,
-      status: null,
-      files: [],
-      capturedAt,
-      changeFingerprint: '',
-      generation,
-      // RC-2: 'timeout' rides the snapshot to the renderer so Git surfaces
-      // can render "probe timed out" instead of the misleading "not a repo".
-      repoProbe: meta.probeState
+      skipped: false,
+      state: {
+        cwd,
+        repoRoot: null,
+        repoName: null,
+        branch: null,
+        status: null,
+        files: [],
+        capturedAt,
+        changeFingerprint: '',
+        generation,
+        // RC-2: 'timeout' rides the snapshot to the renderer so Git surfaces
+        // can render "probe timed out" instead of the misleading "not a repo".
+        repoProbe: meta.probeState
+      }
     }
   }
 
@@ -481,24 +668,89 @@ async function computeMirrorState(cwd: string): Promise<MirrorState> {
     return parts[parts.length - 1] || null
   })()
 
+  // Layer 3B: evaluate zero-spawn stat-gate BEFORE running status.
+  // Only periodic background `reconcile` ticks on healthy idle repos may skip;
+  // all other triggers / unhealthy watchers / forced refreshes short-circuit
+  // pre-I/O and still capture `(statGateEpoch, preSnapshot)` so concurrent
+  // mutations or mid-flight invalidations never poison the cached baseline.
+  const statGateTrigger = options.statGateTrigger ?? 'manual'
+  const statusTrigger = options.statusTrigger ?? 'reconcile'
+  const watcherHealth = options.watcherHealth ?? 'idle'
+  let statGateEpoch: number | undefined
+  let preSnapshot: Awaited<ReturnType<typeof reconcileStatGate.capturePreSnapshot>> = null
+  if (meta.gitDir) {
+    statGateEpoch = reconcileStatGate.captureEpoch(meta.repoRoot)
+    const gateDecision = await reconcileStatGate.evaluate({
+      repoRoot: meta.repoRoot,
+      gitDir: meta.gitDir,
+      trigger: statGateTrigger,
+      watcherHealth,
+      priorState: options.priorState,
+      force: Boolean(options.forceMetaProbe) || Boolean(options.forceRefsDigest) || !meta.fromCache
+    })
+    const shouldTraceGate =
+      gateDecision.action === 'hit-skip' ||
+      gateDecision.action === 'miss-stat-changed' ||
+      (statGateTrigger === 'reconcile' &&
+        gateDecision.bypassReason !== null &&
+        NOTABLE_STAT_GATE_BYPASS_REASONS.has(gateDecision.bypassReason))
+    if (shouldTraceGate) {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECONCILE_STAT_GATE, {
+        repoRoot: meta.repoRoot,
+        action: gateDecision.action,
+        bypassReason: gateDecision.bypassReason,
+        changedComponent: gateDecision.changedComponent,
+        ageSinceFullStatusMs: gateDecision.ageSinceFullStatusMs,
+        statCount: gateDecision.statCount,
+        elapsedMs: gateDecision.elapsedMs
+      })
+    }
+    if (gateDecision.skip && options.priorState) {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_STATUS_ENGINE, {
+        repoRoot: meta.repoRoot,
+        engine: 'stat-gate',
+        spawned: false,
+        fallbackReason: null,
+        reason: statusTrigger,
+        durationMs: gateDecision.elapsedMs
+      })
+      return { skipped: true, state: options.priorState }
+    }
+    preSnapshot =
+      gateDecision.snapshot ??
+      (await reconcileStatGate.capturePreSnapshot({
+        repoRoot: meta.repoRoot,
+        gitDir: meta.gitDir
+      }))
+  }
+
   try {
-    // `--ignore-submodules=dirty` stops this superproject status from
-    // recursively walking each submodule's working tree. The parent still
-    // reports a submodule whose recorded commit pointer changed (new commits /
-    // staged gitlink), so the terminal git-state dot still flips for meaningful
-    // submodule changes; only submodule working-tree dirt/untracked no longer
-    // forces the recursive enumeration.
-    const stdout = await spawnGit(
-      buildGitStatusPorcelainArgs({
-        branch: true,
-        z: true,
-        untracked: 'all',
-        ignoreSubmodules: 'dirty'
-      }),
-      meta.repoRoot
-    )
-    const parsed = parseStatusPorcelainV2Z(stdout, meta.repoRoot)
-    const changeFingerprint = await buildMirrorChangeFingerprint(meta.repoRoot, stdout, parsed.files)
+    // Layer 4A: evaluate status via in-process `GitFastStatusEngine` (0-spawn
+    // `ts-fast` for tracked edits & clean/dirty reconciles, optional Phase 4B
+    // `gix-sidecar`, or conservative CLI `git status --porcelain=2 --branch -z
+    // --untracked-files=all --ignore-submodules=dirty` fallback).
+    const effectiveGitDir = meta.gitDir ?? join(meta.repoRoot, '.git').replace(/\\/g, '/')
+    const statusResult = await fastStatusEngine.computeStatus({
+      cwd,
+      repoRoot: meta.repoRoot,
+      gitDir: effectiveGitDir,
+      commonDir: meta.commonDir ?? undefined,
+      trigger: statusTrigger,
+      forceCli: Boolean(options.forceCliStatus),
+      changedPathsHint: options.changedPathsHint
+    })
+    performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_STATUS_ENGINE, {
+      repoRoot: meta.repoRoot,
+      engine: statusResult.engine,
+      spawned: statusResult.spawned,
+      fallbackReason: statusResult.fallbackReason ?? null,
+      reason: statusTrigger,
+      durationMs: statusResult.durationMs
+    })
+    const parsed = statusResult.parsed
+    const changeFingerprint = await buildMirrorChangeFingerprintFromParsed(meta.repoRoot, parsed, {
+      stagedOids: statusResult.stagedOids
+    })
     performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_CHANGE_FINGERPRINT, {
       repoRoot: meta.repoRoot,
       fileCount: changeFingerprint.fileCount,
@@ -506,11 +758,33 @@ async function computeMirrorState(cwd: string): Promise<MirrorState> {
       missingCount: changeFingerprint.missingCount,
       durationMs: changeFingerprint.durationMs
     })
-    // Spawn-free ref digest (sibling freshness signal to branchOid). gitDir is
-    // resolved from the same rev-parse as repoRoot; on a non-worktree checkout
-    // it IS the repo's .git, on a linked worktree the helper resolves commondir.
-    const refsDigest = meta.gitDir ? (await buildMirrorRefsDigest(meta.gitDir)).digest : undefined
-    return {
+    // Spawn-free ref digest (sibling freshness signal to branchOid). Large-ref
+    // repos (> 200 loose refs) reuse the cached digest on idle heartbeats after
+    // cheap packed-refs + directory mtime checks and recompute immediately on
+    // refs watcher events, branchOid moves, forced refreshes, or 30 s fallback.
+    let refsDigest: string | undefined
+    if (meta.gitDir) {
+      const digestOutcome = await refsDigestCache.resolve({
+        gitDir: meta.gitDir,
+        branchOid: parsed.branchOid ?? null,
+        force: Boolean(options.forceRefsDigest)
+      })
+      refsDigest = digestOutcome.digest
+      if (
+        digestOutcome.enteredLargeMode ||
+        (!digestOutcome.cacheHit && digestOutcome.reason !== 'small-repo' && digestOutcome.reason !== 'cold')
+      ) {
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REFS_DIGEST_CACHE, {
+          repoRoot: meta.repoRoot,
+          action: digestOutcome.enteredLargeMode ? 'entered-large-mode' : 'recomputed',
+          reason: digestOutcome.reason,
+          refCount: digestOutcome.refCount,
+          looseRefCount: digestOutcome.looseRefCount,
+          durationMs: digestOutcome.durationMs
+        })
+      }
+    }
+    const nextState: MirrorState = {
       cwd,
       repoRoot: meta.repoRoot,
       repoName,
@@ -526,24 +800,54 @@ async function computeMirrorState(cwd: string): Promise<MirrorState> {
       generation,
       repoProbe: 'ok'
     }
+    if (meta.gitDir) {
+      const baselineResult = await reconcileStatGate.recordBaseline({
+        repoRoot: meta.repoRoot,
+        gitDir: meta.gitDir,
+        state: nextState,
+        startedAt: capturedAt,
+        expectedEpoch: statGateEpoch,
+        preSnapshot
+      })
+      if (
+        !baselineResult.recorded &&
+        (baselineResult.reason === 'concurrent-mutation' || baselineResult.reason === 'invalidated-in-flight')
+      ) {
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECONCILE_STAT_GATE, {
+          repoRoot: meta.repoRoot,
+          action: `baseline-${baselineResult.reason}`,
+          bypassReason: baselineResult.reason,
+          changedComponent: baselineResult.changedComponent,
+          ageSinceFullStatusMs: null,
+          statCount: baselineResult.statCount,
+          elapsedMs: baselineResult.elapsedMs
+        })
+      }
+    }
+    return { skipped: false, state: nextState }
   } catch (error) {
+    reconcileStatGate.clear(meta.repoRoot)
+    fastStatusEngine.clear(meta.repoRoot)
     log('warn', 'git status failed; emitting unknown state', {
       cwd,
       error: error instanceof Error ? error.message : String(error)
     })
     return {
-      cwd,
-      repoRoot: meta.repoRoot,
-      repoName,
-      branch: null,
-      status: 'unknown',
-      files: [],
-      capturedAt,
-      changeFingerprint: 'unknown',
-      generation,
-      // The repo probe itself succeeded (we have a repoRoot); only the
-      // status call failed.
-      repoProbe: 'ok'
+      skipped: false,
+      state: {
+        cwd,
+        repoRoot: meta.repoRoot,
+        repoName,
+        branch: null,
+        status: 'unknown',
+        files: [],
+        capturedAt,
+        changeFingerprint: 'unknown',
+        generation,
+        // The repo probe itself succeeded (we have a repoRoot); only the
+        // status call failed.
+        repoProbe: 'ok'
+      }
     }
   }
 }
@@ -559,20 +863,32 @@ function scheduleRecompute(entry: MirrorWorkerEntryCore): void {
   entry.debounceTimer = setTimeout(() => {
     entry.debounceTimer = null
     entry.pendingSince = null
+    const changedPathsHint = entry.pendingPaths.size > 0 ? Array.from(entry.pendingPaths) : undefined
     entry.pendingPaths.clear()
-    void runRecompute(entry, 'watcher')
+    void runRecompute(entry, 'watcher', { changedPathsHint })
   }, DEBOUNCE_MS)
 }
 
 async function runRecompute(
   entry: MirrorWorkerEntryCore,
   reason: 'attach' | 'watcher' | 'polling' | 'focus-resync' | 'osc-switch' | 'reconcile',
-  options: { queueIfBusy?: boolean } = {}
+  options: {
+    queueIfBusy?: boolean
+    forceRefsDigest?: boolean
+    statGateTrigger?: ReconcileStatGateTrigger
+    watcherHealth?: MirrorWatcherHealth
+    changedPathsHint?: string[]
+  } = {}
 ): Promise<boolean> {
   if (shuttingDown) return false
   if (entry.detachRequested) return false
   if (entry.recomputeInFlight) {
     if (options.queueIfBusy !== false) {
+      if (options.changedPathsHint) {
+        for (const p of options.changedPathsHint) {
+          entry.pendingPaths.add(p)
+        }
+      }
       entry.recomputeQueued = true
     }
     return false
@@ -584,6 +900,11 @@ async function runRecompute(
   // shrinks as time passes). User-driven reasons are never deferred.
   const decision = recomputeGovernor.admit(entry.cwd, admitKindForReason(reason), Date.now())
   if (!decision.admit) {
+    if (options.changedPathsHint && options.changedPathsHint.length > 0) {
+      for (const p of options.changedPathsHint) {
+        entry.pendingPaths.add(p)
+      }
+    }
     if (!governorRetryTimers.has(entry.cwd)) {
       performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECOMPUTE_DEFERRED, {
         cwd: entry.cwd,
@@ -594,10 +915,18 @@ async function runRecompute(
       const timer = setTimeout(() => {
         governorRetryTimers.delete(entry.cwd)
         if (!shuttingDown && !entry.detachRequested) {
+          let retryOptions = options
+          if (reason === 'watcher' && entry.pendingPaths.size > 0) {
+            const drained = Array.from(entry.pendingPaths)
+            entry.pendingPaths.clear()
+            retryOptions = { ...options, changedPathsHint: drained }
+          } else if (entry.pendingPaths.size > 0) {
+            entry.recomputeQueued = true
+          }
           // Tracked: this chain can reach a watcher re-attach (focus-resync /
           // reconcile -> reattachWatcherIfBecameGit -> subscribe); shutdown
           // must be able to wait for its tail instead of racing it.
-          trackOperation('governor-retry recompute', runRecompute(entry, reason, options).then(() => undefined))
+          trackOperation('governor-retry recompute', runRecompute(entry, reason, retryOptions).then(() => undefined))
         }
       }, decision.retryInMs ?? 250)
       timer.unref?.()
@@ -610,9 +939,23 @@ async function runRecompute(
   const probe = startDurationProbe()
   recomputeGovernor.onStart(entry.cwd)
   const generation = beginMirrorRecompute(entry)
-  let next: MirrorState
+  let computeResult: ComputeMirrorStateResult
+  const forceMetaProbe = reason === 'attach' || reason === 'focus-resync' || reason === 'osc-switch'
+  const forceRefsDigest = Boolean(options.forceRefsDigest) || reason === 'attach' || reason === 'focus-resync'
+  const statGateTrigger = options.statGateTrigger ?? defaultStatGateTriggerForReason(reason)
+  const { statusTrigger, forceCliStatus } = resolveStatusEngineTrigger(reason, statGateTrigger)
+  const watcherHealth = options.watcherHealth ?? entry.watcherHealth
   try {
-    next = await computeMirrorState(entry.cwd)
+    computeResult = await computeMirrorState(entry.cwd, {
+      forceMetaProbe,
+      forceRefsDigest,
+      statGateTrigger,
+      statusTrigger,
+      forceCliStatus,
+      changedPathsHint: options.changedPathsHint,
+      watcherHealth,
+      priorState: entry.state
+    })
   } catch (error) {
     log('error', 'computeMirrorState threw', {
       cwd: entry.cwd,
@@ -626,6 +969,17 @@ async function runRecompute(
     }
     return false
   }
+  if (computeResult.skipped) {
+    const durationMs = settleDurationProbe(probe, computeResult.state.repoRoot ?? entry.cwd, 'recompute-stat-gate-skip')
+    recomputeGovernor.onEnd(entry.cwd, Date.now(), durationMs)
+    entry.recomputeInFlight = false
+    if (entry.recomputeQueued && !entry.detachRequested && !shuttingDown) {
+      entry.recomputeQueued = false
+      scheduleRecompute(entry)
+    }
+    return false
+  }
+  const next = computeResult.state
   const delta = finishMirrorRecomputeIfCurrent(entry, generation, next)
   const durationMs = settleDurationProbe(probe, next.repoRoot ?? entry.cwd, 'recompute')
   recomputeGovernor.onEnd(entry.cwd, Date.now(), durationMs)
@@ -988,8 +1342,15 @@ async function runGroupReconcile(group: MirrorWatcherGroup, reason: ReconcileRea
   const probe = startDurationProbe()
   let changed = false
   try {
+    const statGateTrigger = toStatGateTriggerFromReconcileReason(reason)
     const results = await Promise.all(
-      activeEntriesForGroup(group).map((entry) => runRecompute(entry, 'reconcile', { queueIfBusy: false }))
+      activeEntriesForGroup(group).map((entry) =>
+        runRecompute(entry, 'reconcile', {
+          queueIfBusy: false,
+          statGateTrigger,
+          watcherHealth: group.health
+        })
+      )
     )
     changed = results.some(Boolean)
   } catch (error) {
@@ -1010,15 +1371,21 @@ async function runGroupReconcile(group: MirrorWatcherGroup, reason: ReconcileRea
     // after every wake. settleDurationProbe returns 0 for such a sample, and 0
     // means "no measurement" to computeEffectiveIntervalMs → base cadence.
     const durationMs = settleDurationProbe(probe, group.repoRoot, 'reconcile')
-    reconcileScheduler.onReconcileDone(group.repoRootKey, Date.now(), durationMs)
+    const watcherHealthy = group.health === 'healthy'
+    reconcileScheduler.onReconcileDone(group.repoRootKey, Date.now(), durationMs, {
+      changed,
+      watcherHealthy
+    })
     // Diagnostic: surface WHEN/by-how-much the backoff engaged, so a future
     // "Diff still slow on EDR" trace shows whether the heartbeat stopped
     // saturating the spawn budget. Off the hot path (per reconcile completion,
-    // only when the gap actually stretched). base picked by current focus.
+    // only when the gap actually stretched). base picked by current focus/window state.
+    const visibility = group.repoRootKey === focusedRepoRootKey ? 'focused' : 'visible'
     const baseIntervalMs =
-      group.repoRootKey === focusedRepoRootKey
+      reconcileScheduler.computeBaseIntervalForRepo(group.repoRootKey, visibility) ??
+      (group.repoRootKey === focusedRepoRootKey
         ? RECONCILE_FOCUSED_INTERVAL_MS
-        : RECONCILE_VISIBLE_INTERVAL_MS
+        : RECONCILE_VISIBLE_INTERVAL_MS)
     const nextIntervalMs = computeEffectiveIntervalMs(
       baseIntervalMs,
       durationMs,
@@ -1215,6 +1582,9 @@ async function startWatcherForGroup(group: MirrorWatcherGroup): Promise<() => Pr
     if (group.entries.size === 0) return
     const keptPaths: string[] = []
     for (const event of events) {
+      if (isRefsRelatedPath(event.path)) {
+        refsDigestCache.markDirtyMatchingRepoRoot(group.repoRoot)
+      }
       const classified = classifyEventPath(event.path, group.repoRoot)
       if (classified.drop) {
         performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_WATCHER_FILTERED, {
@@ -1234,8 +1604,13 @@ async function startWatcherForGroup(group: MirrorWatcherGroup): Promise<() => Pr
     }
     if (keptPaths.length > 0) {
       // Record fast-path liveness so the reconcile heartbeat can tell a change
-      // it caught from one the watcher silently missed (drift detection).
+      // it caught from one the watcher silently missed (drift detection), and
+      // reset idle decay back to active sensitivity on real filesystem activity.
       lastWatcherFireAt.set(group.repoRootKey, Date.now())
+      reconcileScheduler.resetIdleDecay(group.repoRootKey)
+      // Invalidate stat-gate immediately so a reconcile tick racing the 80 ms
+      // debounce window cannot hit-skip and any in-flight baseline write aborts.
+      reconcileStatGate.clear(group.repoRoot)
       scheduleGroupRecompute(group, keptPaths)
     }
   }, { ignore: [...MIRROR_WATCHER_IGNORE, ...gitignoreGlobs] }))
@@ -1365,6 +1740,10 @@ async function detachEntryFromWatcherGroup(cwd: string): Promise<void> {
   clearGroupPollTimer(group)
   clearGroupProbeTimer(group)
   await disposeGroupWatcher(group)
+  refsDigestCache.deleteMatchingRepoRoot(group.repoRoot)
+  reconcileStatGate.clear(group.repoRoot)
+  fastStatusEngine.disposeRepo(group.repoRoot)
+  await headFileBodyReader.disposeRepo(group.repoRoot)
   watcherGroups.delete(groupKey)
 }
 
@@ -1398,8 +1777,14 @@ async function handleAttachWatch(cwd: string): Promise<void> {
     })
   }
   if (entry.detachRequested) {
+    const repoRoot = entry.state?.repoRoot ?? null
     entry.attachInFlight = false
     entries.delete(cwd)
+    if (repoRoot && !watcherGroups.has(normaliseMirrorRepoRootKey(repoRoot))) {
+      reconcileStatGate.clear(repoRoot)
+      fastStatusEngine.disposeRepo(repoRoot)
+      await headFileBodyReader.disposeRepo(repoRoot)
+    }
     return
   }
 
@@ -1481,9 +1866,16 @@ async function reattachWatcherIfBecameGit(entry: MirrorWorkerEntryCore): Promise
 async function handleDetachWatch(cwd: string): Promise<void> {
   const entry = entries.get(cwd)
   if (!entry) return
+  const repoRoot = entry.state?.repoRoot ?? null
   const result = await requestMirrorDetach(entry)
   if (result === 'detached' || result === 'idle') {
     entries.delete(cwd)
+    repoMetaCache.delete(cwd)
+    if (repoRoot && !watcherGroups.has(normaliseMirrorRepoRootKey(repoRoot))) {
+      reconcileStatGate.clear(repoRoot)
+      fastStatusEngine.disposeRepo(repoRoot)
+      await headFileBodyReader.disposeRepo(repoRoot)
+    }
     // Drop governor bookkeeping + any pending governed retry so a detached
     // repo cannot re-enter runRecompute from a stale timer.
     recomputeGovernor.removeRepo(cwd)
@@ -1500,6 +1892,10 @@ async function handleFocusResync(cwd: string | null): Promise<void> {
   if (!cwd) return
   const entry = entries.get(cwd)
   if (!entry) return
+  if (entry.watcherGroupKey) {
+    reconcileScheduler.resetIdleDecay(entry.watcherGroupKey)
+  }
+  clearStatGateForEntry(entry)
   // Event-driven nudge — user focused this terminal OR clicked Refresh
   // Changes. Force recompute immediately (skip debounce) since this is
   // a high-priority user signal. Phase 2: bump the per-cwd generation
@@ -1515,7 +1911,7 @@ async function handleFocusResync(cwd: string | null): Promise<void> {
   }
   // runRecompute handles the non-git → git watcher re-attach for user-driven
   // reasons (incl. a governor-deferred retry), so no explicit re-attach here.
-  await runRecompute(entry, 'focus-resync')
+  await runRecompute(entry, 'focus-resync', { forceRefsDigest: true })
 }
 
 /**
@@ -1530,13 +1926,17 @@ async function handleRevalidate(cwd: string, source: string): Promise<void> {
   if (!cwd) return
   const entry = entries.get(cwd)
   if (!entry) return
+  if (entry.watcherGroupKey) {
+    reconcileScheduler.resetIdleDecay(entry.watcherGroupKey)
+  }
+  clearStatGateForEntry(entry)
   performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REVALIDATE, {
     cwd,
     source
   })
   // runRecompute performs the non-git → git watcher re-attach for the
   // 'reconcile' reason (incl. a governor-deferred retry) — see runRecompute.
-  await runRecompute(entry, 'reconcile')
+  await runRecompute(entry, 'reconcile', { forceRefsDigest: true, statGateTrigger: 'revalidate' })
 }
 
 async function handleRequestFileBody(
@@ -1598,6 +1998,13 @@ async function shutdownWorker(): Promise<void> {
     })
   }
 
+  // Phase 1 teardown: synchronously initiate batch child disposal and clear
+  // fast-status baselines before waiting on inFlightOperations so any active
+  // `readFileBody` aborts immediately and in-flight status runs cannot
+  // resurrect baselines or spawn late CLI fallbacks.
+  fastStatusEngine.clearAll()
+  void headFileBodyReader.disposeAll()
+
   if (inFlightOperations.size > 0) {
     await settleBounded(inFlightOperations, 100)
   }
@@ -1628,6 +2035,14 @@ async function shutdownWorker(): Promise<void> {
   entryToGroupKey.clear()
   bodyCache.clear()
   mirrorGenerations.clear()
+  repoMetaCache.clear()
+  refsDigestCache.clear()
+  reconcileStatGate.clearAll()
+  // Phase 2 teardown: dispose Layer 4A fast-status state (and any optional
+  // Phase 4B sidecar) and await bounded exit of all persistent `git cat-file
+  // --batch` children so zero zombies survive exit.
+  await fastStatusEngine.disposeAll()
+  await headFileBodyReader.disposeAll()
   // Native teardown belongs exclusively to the utility process. Bound proxy
   // requests here so a hung utility process cannot block worker exit.
   await settleBounded([...pendingNativeWatcherOps, ...pendingUnsubscribes], 100)
@@ -1670,8 +2085,8 @@ async function readFileBody(cwd: string, fileKey: string, force: boolean): Promi
 
   let originalContent = ''
   try {
-    const buf = await spawnGitBinary(['show', `HEAD:${filename}`], repoRoot)
-    originalContent = buf.toString('utf8')
+    const buf = await headFileBodyReader.readHeadFile(repoRoot, filename)
+    originalContent = buf ? buf.toString('utf8') : ''
   } catch {
     originalContent = ''
   }
@@ -1748,6 +2163,22 @@ parentPort.on('message', (msg: MainToMirrorMessage) => {
       focusedRepoRootKey = resolveFocusedRepoRootKey(msg.cwd)
       if (focusedRepoRootKey) reconcileScheduler.markDirty(focusedRepoRootKey, 'activate')
       return
+    case 'window-state': {
+      // Main window visibility/focus transition: pause heartbeats when hidden,
+      // throttle when unfocused, and immediately catch up on restore/focus.
+      const transition = reconcileScheduler.setWindowState(msg.state)
+      if (transition.changed) {
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_WINDOW_STATE_APPLIED, {
+          prevState: transition.prevState,
+          nextState: msg.state,
+          markedDirtyCount: transition.markedDirtyCount
+        })
+        if (transition.markedDirtyCount > 0 && !shuttingDown) {
+          reconcileTick()
+        }
+      }
+      return
+    }
     case 'foreground-yield': {
       // G3: mark every entry belonging to the foreground repo busy/free.
       // Matched by exact cwd AND by the entries' known repoRoot so a subdir

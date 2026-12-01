@@ -1163,19 +1163,29 @@ app.whenReady().then(async () => {
     getUpdateService().start(mainWindow)
   }
 
-  // Background git auto-fetch: keep the Task badge's behind count fresh. Gate
-  // fetching on window visibility (hidden/minimized pauses it — the confirmed
-  // hidden-pause strategy) so we do not fetch while the user is away.
+  // Background git auto-fetch & mirror reconcile window-state gating:
+  // hidden/minimized pauses background polling; unfocused throttles reconcile
+  // cadence; returning to visible/focused triggers immediate catch-up.
   if (mainWindow) {
     const win = mainWindow
-    const syncAutofetchVisibility = () => {
-      gitAutofetchManager.setAppVisible(win.isVisible() && !win.isMinimized())
+    const syncWindowActivityState = () => {
+      if (win.isDestroyed()) return
+      const visible = win.isVisible() && !win.isMinimized()
+      gitAutofetchManager.setAppVisible(visible)
+      const mirrorWindowState: 'focused' | 'unfocused' | 'hidden' = !visible
+        ? 'hidden'
+        : win.isFocused()
+          ? 'focused'
+          : 'unfocused'
+      gitStateMirrorRouter.setWindowState(mirrorWindowState)
     }
-    win.on('show', syncAutofetchVisibility)
-    win.on('hide', syncAutofetchVisibility)
-    win.on('minimize', syncAutofetchVisibility)
-    win.on('restore', syncAutofetchVisibility)
-    syncAutofetchVisibility()
+    win.on('show', syncWindowActivityState)
+    win.on('hide', syncWindowActivityState)
+    win.on('minimize', syncWindowActivityState)
+    win.on('restore', syncWindowActivityState)
+    win.on('focus', syncWindowActivityState)
+    win.on('blur', syncWindowActivityState)
+    syncWindowActivityState()
     gitAutofetchManager.start()
   }
 

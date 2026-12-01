@@ -170,6 +170,8 @@ class GitStateMirrorRouter {
 
   /** Main-process subscribers (e.g. terminal-git-info-bridge). */
   private mirrorUpdateListeners = new Set<MirrorUpdateListener>()
+  /** Latest window lifecycle state forwarded to the mirror worker ('focused' | 'unfocused' | 'hidden'). */
+  private windowState: 'focused' | 'unfocused' | 'hidden' = 'focused'
   /**
    * repoRoot → background-fetch freshness (BUG-0005 R3). Kept HERE rather than
    * inside the snapshots because the worker owns `MirrorState` and rewrites it
@@ -387,6 +389,8 @@ class GitStateMirrorRouter {
     // A dispose() that landed between spawn and reattach must win — do not arm
     // fresh watchers into a quitting app.
     if (this.disposed) return
+    // Sync current window lifecycle state so the respawned worker honors hidden/unfocused gating.
+    this.postToWorker({ kind: 'window-state', state: this.windowState })
     // Re-subscribe every cwd that still has subscribers. The new worker
     // starts empty — we replay attach-watch so it rebuilds its state.
     for (const cwd of this.refCounts.keys()) {
@@ -399,6 +403,8 @@ class GitStateMirrorRouter {
       case 'ready':
         this.workerReady = true
         this.respawnAttempt = 0
+        // Sync initial/current window lifecycle state once worker port is live.
+        this.postToWorker({ kind: 'window-state', state: this.windowState })
         // Lifecycle breadcrumb (trial-5 hang): worker reached ready; absence of
         // this line after 'worker spawn' localises a never-ready startup stall.
         console.log('[GitStateMirrorRouter] worker ready')
@@ -799,6 +805,7 @@ class GitStateMirrorRouter {
   /** Test hook for autotest — read-only. */
   inspect(): {
     workerReady: boolean
+    windowState: 'focused' | 'unfocused' | 'hidden'
     subscribers: number
     cwds: string[]
     watcherStatuses: MirrorWatcherStatus[]
@@ -818,6 +825,7 @@ class GitStateMirrorRouter {
     }
     return {
       workerReady: this.workerReady,
+      windowState: this.windowState,
       subscribers,
       cwds: Array.from(this.refCounts.keys()),
       watcherStatuses: Array.from(this.watcherStatuses.values()),
@@ -962,6 +970,22 @@ class GitStateMirrorRouter {
         console.warn('[GitStateMirrorRouter] repo-focus listener threw:', error)
       }
     }
+  }
+
+  /**
+   * Forward main-window visibility/focus state to the mirror worker so its
+   * reconcile heartbeat pauses while hidden and throttles while unfocused.
+   * No-op when unchanged.
+   */
+  setWindowState(nextState: 'focused' | 'unfocused' | 'hidden'): void {
+    if (this.windowState === nextState) return
+    const prevState = this.windowState
+    this.windowState = nextState
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_STATE_MIRROR_WINDOW_STATE_CHANGED, {
+      prevState,
+      nextState
+    })
+    this.postToWorker({ kind: 'window-state', state: nextState })
   }
 
   /**

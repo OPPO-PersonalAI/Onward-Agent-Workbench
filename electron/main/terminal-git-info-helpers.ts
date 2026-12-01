@@ -57,3 +57,53 @@ export function emptyTerminalGitInfo(cwd: string | null): TerminalGitInfo {
     status: null
   }
 }
+
+export type BridgePostProbeDecision =
+  | { action: 'abort-stale' }
+  | { action: 'skip-already-attached'; existingCwd: string }
+  | { action: 'attach'; cwd: string }
+  | { action: 'emit-empty' }
+
+/**
+ * Pure decision table for `TerminalGitInfoBridge.subscribe()` after
+ * `await getTerminalCwd(terminalId)` resolves.
+ *
+ * Prevents a duplicate `internalSubscribe` (+1 permanent refCount leak) when a
+ * concurrent cwd-change event (e.g. `main-probe` emitted inside `getTerminalCwd`
+ * or an OSC 7 arrival) already attached the entry while awaiting.
+ */
+export function decideBridgePostProbeAttach(input: {
+  disposed: boolean
+  entryStillCurrent: boolean
+  existingSubscribedCwd: string | null
+  probedCwd: string | null
+}): BridgePostProbeDecision {
+  if (input.disposed || !input.entryStillCurrent) {
+    return { action: 'abort-stale' }
+  }
+  if (input.existingSubscribedCwd !== null) {
+    return { action: 'skip-already-attached', existingCwd: input.existingSubscribedCwd }
+  }
+  if (input.probedCwd) {
+    return { action: 'attach', cwd: input.probedCwd }
+  }
+  return { action: 'emit-empty' }
+}
+
+export type BridgeAttachGuardDecision =
+  | { action: 'skip-duplicate' }
+  | { action: 'detach-then-attach' }
+  | { action: 'attach' }
+
+/**
+ * Pure structural invariant for `TerminalGitInfoBridge.attachMirror()`:
+ * one terminal entry contributes at most +1 to `internalRefCounts`.
+ */
+export function decideBridgeAttachGuard(
+  currentSubscribedCwd: string | null,
+  nextCanonicalCwd: string
+): BridgeAttachGuardDecision {
+  if (currentSubscribedCwd === nextCanonicalCwd) return { action: 'skip-duplicate' }
+  if (currentSubscribedCwd !== null) return { action: 'detach-then-attach' }
+  return { action: 'attach' }
+}

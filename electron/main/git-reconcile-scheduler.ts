@@ -52,6 +52,33 @@
 
 export const RECONCILE_FOCUSED_INTERVAL_MS = 1000
 export const RECONCILE_VISIBLE_INTERVAL_MS = 3000
+/** Heartbeat cadence when the window is visible on screen but unfocused (Q3=3A). */
+export const RECONCILE_UNFOCUSED_WINDOW_INTERVAL_MS = 10_000
+/** Consecutive no-change heartbeats with a healthy watcher before idle decay engages. */
+export const RECONCILE_IDLE_DECAY_THRESHOLD = 3
+/** Upper bound (ms) for focused-window idle decay while the watcher stays healthy. */
+export const RECONCILE_IDLE_DECAY_MAX_INTERVAL_MS = 15_000
+
+export type ReconcileWindowState = 'focused' | 'unfocused' | 'hidden'
+
+/**
+ * Exponentially stretch the steady-state heartbeat base interval once a repo
+ * has produced consecutive no-change heartbeats while its watcher is healthy.
+ * Any real activity (watcher fire, delta change, focus/visibility restore,
+ * manual revalidate) resets `idleStreak` to 0 so the repo immediately snaps
+ * back to its active 1 s / 3 s cadence.
+ */
+export function computeIdleDecayedIntervalMs(
+  baseIntervalMs: number,
+  idleStreak: number,
+  threshold: number = RECONCILE_IDLE_DECAY_THRESHOLD,
+  maxIntervalMs: number = RECONCILE_IDLE_DECAY_MAX_INTERVAL_MS
+): number {
+  if (!(idleStreak >= threshold) || !(baseIntervalMs > 0)) return baseIntervalMs
+  const step = Math.min(idleStreak - threshold + 1, 10)
+  const decayed = baseIntervalMs * (2 ** step)
+  return Math.max(baseIntervalMs, Math.min(decayed, maxIntervalMs))
+}
 
 // Adaptive backoff (per the "interval must exceed probe duration" principle —
 // cf. Prometheus' scrape_timeout < scrape_interval rule). The heartbeat cadence
@@ -162,6 +189,8 @@ interface RepoState {
   // ms; the last status duration the host reported via onReconcileDone, used to
   // adapt the next gap (0 until the first measured reconcile => no backoff).
   lastDurationMs: number
+  // Count of consecutive unchanged heartbeats while the repo's watcher is healthy.
+  idleStreak: number
 }
 
 // focused beats visible beats hidden when aggregating a repo's tasks.
@@ -170,8 +199,12 @@ const VISIBILITY_RANK: Record<TaskVisibility, number> = { focused: 2, visible: 1
 export class GitReconcileScheduler {
   private readonly focusedIntervalMs: number
   private readonly visibleIntervalMs: number
+  private readonly unfocusedWindowIntervalMs: number
+  private readonly idleDecayThreshold: number
+  private readonly idleDecayMaxIntervalMs: number
   private readonly backoffFactor: number
   private readonly maxBackoffIntervalMs: number
+  private windowState: ReconcileWindowState = 'focused'
   private readonly tasks = new Map<string, TaskState>()
   private readonly repos = new Map<string, RepoState>()
 
@@ -179,14 +212,63 @@ export class GitReconcileScheduler {
     options: {
       focusedIntervalMs?: number
       visibleIntervalMs?: number
+      unfocusedWindowIntervalMs?: number
+      idleDecayThreshold?: number
+      idleDecayMaxIntervalMs?: number
       backoffFactor?: number
       maxBackoffIntervalMs?: number
     } = {}
   ) {
     this.focusedIntervalMs = options.focusedIntervalMs ?? RECONCILE_FOCUSED_INTERVAL_MS
     this.visibleIntervalMs = options.visibleIntervalMs ?? RECONCILE_VISIBLE_INTERVAL_MS
+    this.unfocusedWindowIntervalMs = options.unfocusedWindowIntervalMs ?? RECONCILE_UNFOCUSED_WINDOW_INTERVAL_MS
+    this.idleDecayThreshold = options.idleDecayThreshold ?? RECONCILE_IDLE_DECAY_THRESHOLD
+    this.idleDecayMaxIntervalMs = options.idleDecayMaxIntervalMs ?? RECONCILE_IDLE_DECAY_MAX_INTERVAL_MS
     this.backoffFactor = options.backoffFactor ?? RECONCILE_BACKOFF_FACTOR
     this.maxBackoffIntervalMs = options.maxBackoffIntervalMs ?? RECONCILE_MAX_BACKOFF_INTERVAL_MS
+  }
+
+  /**
+   * Update app-window lifecycle state (`focused` / `unfocused` / `hidden`).
+   * - `hidden`: pauses all periodic heartbeats.
+   * - `unfocused`: throttles periodic heartbeats to `unfocusedWindowIntervalMs` (10 s).
+   * - `focused`: restores active 1 s / 3 s heartbeats (with healthy-watcher idle decay).
+   * Returning from `hidden` or regaining `focused` marks visible repos dirty for an
+   * immediate catch-up reconcile and resets idle decay streaks.
+   */
+  setWindowState(nextState: ReconcileWindowState): { changed: boolean; prevState: ReconcileWindowState; markedDirtyCount: number } {
+    const prevState = this.windowState
+    if (prevState === nextState) {
+      return { changed: false, prevState, markedDirtyCount: 0 }
+    }
+    this.windowState = nextState
+    let markedDirtyCount = 0
+    const shouldCatchUp =
+      (prevState === 'hidden' && (nextState === 'focused' || nextState === 'unfocused')) ||
+      (prevState === 'unfocused' && nextState === 'focused')
+    if (shouldCatchUp) {
+      const visibilityByRepo = this.aggregateVisibilityByRepo()
+      for (const [repoKey, state] of this.repos) {
+        state.idleStreak = 0
+        const vis = visibilityByRepo.get(repoKey) ?? 'hidden'
+        if (vis !== 'hidden') {
+          state.dirty = true
+          state.dirtyReason = 'activate'
+          markedDirtyCount += 1
+        }
+      }
+    }
+    return { changed: true, prevState, markedDirtyCount }
+  }
+
+  getWindowState(): ReconcileWindowState {
+    return this.windowState
+  }
+
+  /** Reset healthy-watcher idle decay for a repo after real activity (watcher fire / command / revalidate). */
+  resetIdleDecay(repoKey: string): void {
+    const state = this.repos.get(repoKey)
+    if (state) state.idleStreak = 0
   }
 
   /**
@@ -213,6 +295,7 @@ export class GitReconcileScheduler {
     const state = this.repos.get(repoKey)
     if (!state) return
     state.dirty = true
+    state.idleStreak = 0
     // Latest explicit trigger wins for the diagnostic reason; heartbeat marks
     // never call markDirty so an explicit reason is always the user-facing one.
     state.dirtyReason = reason
@@ -235,25 +318,55 @@ export class GitReconcileScheduler {
    * Host calls this when the git status for `repoKey` has completed.
    * `durationMs` (the wall time that status took) drives the adaptive backoff:
    * a slow status stretches the NEXT gap so the heartbeat can't run status
-   * back-to-back. Omitted / non-positive => no backoff (keeps the base cadence,
-   * preserving every existing caller's behaviour).
+   * back-to-back. Optional `changed` / `watcherHealthy` drive healthy-watcher
+   * idle decay (omitted keeps `idleStreak` at 0 for backward compatibility).
    */
-  onReconcileDone(repoKey: string, now: number, durationMs = 0): void {
+  onReconcileDone(
+    repoKey: string,
+    now: number,
+    durationMs = 0,
+    options?: { changed?: boolean; watcherHealthy?: boolean }
+  ): void {
     const state = this.repos.get(repoKey)
     if (!state) return
     state.inFlight = false
     state.lastReconcileAt = now
     state.lastDurationMs = durationMs > 0 ? durationMs : 0
+    if (options?.changed) {
+      state.idleStreak = 0
+    } else if (options?.watcherHealthy === true && options.changed === false) {
+      state.idleStreak += 1
+    } else if (options?.watcherHealthy === false) {
+      state.idleStreak = 0
+    }
+  }
+
+  /**
+   * Compute the base interval for a repo before duration-based EDR backoff,
+   * accounting for window state (`focused` / `unfocused` / `hidden`) and
+   * healthy-watcher idle decay.
+   */
+  computeBaseIntervalForRepo(repoKey: string, visibility: TaskVisibility): number | null {
+    if (visibility === 'hidden' || this.windowState === 'hidden') return null
+    if (this.windowState === 'unfocused') {
+      return this.unfocusedWindowIntervalMs
+    }
+    const base = visibility === 'focused' ? this.focusedIntervalMs : this.visibleIntervalMs
+    const state = this.repos.get(repoKey)
+    const streak = state?.idleStreak ?? 0
+    return computeIdleDecayedIntervalMs(
+      base,
+      streak,
+      this.idleDecayThreshold,
+      this.idleDecayMaxIntervalMs
+    )
   }
 
   /**
    * Repos due for reconcile at `now`, deduped to one entry per repoKey:
    *   - explicitly dirty (watcher / tab-visible / activate), OR
-   *   - focused and last reconcile >= focusedIntervalMs ago, OR
-   *   - visible and last reconcile >= visibleIntervalMs ago.
-   * Hidden repos are due only via markDirty. In-flight repos are skipped.
-   * The host should call tick() on its own timer at an interval no larger than
-   * focusedIntervalMs (e.g. 500–1000 ms) so the 1 s focused cadence is honored.
+   *   - window visible & elapsed >= effective interval for its visibility / idle state.
+   * Hidden repos and hidden-window ticks never fire periodic heartbeats.
    */
   tick(now: number): DueRepo[] {
     const visibilityByRepo = this.aggregateVisibilityByRepo()
@@ -264,33 +377,34 @@ export class GitReconcileScheduler {
         due.push({ repoKey, reason: state.dirtyReason ?? 'manual' })
         continue
       }
+      if (this.windowState === 'hidden') continue
       const visibility = visibilityByRepo.get(repoKey) ?? 'hidden'
+      const baseInterval = this.computeBaseIntervalForRepo(repoKey, visibility)
+      if (baseInterval === null) continue
       const elapsed = now - state.lastReconcileAt
-      if (visibility === 'focused') {
-        const effective = computeEffectiveIntervalMs(
-          this.focusedIntervalMs,
-          state.lastDurationMs,
-          this.backoffFactor,
-          this.maxBackoffIntervalMs
-        )
-        if (elapsed >= effective) due.push({ repoKey, reason: 'heartbeat-focused' })
-      } else if (visibility === 'visible') {
-        const effective = computeEffectiveIntervalMs(
-          this.visibleIntervalMs,
-          state.lastDurationMs,
-          this.backoffFactor,
-          this.maxBackoffIntervalMs
-        )
-        if (elapsed >= effective) due.push({ repoKey, reason: 'heartbeat-visible' })
+      const effective = computeEffectiveIntervalMs(
+        baseInterval,
+        state.lastDurationMs,
+        this.backoffFactor,
+        this.maxBackoffIntervalMs
+      )
+      if (elapsed >= effective) {
+        due.push({
+          repoKey,
+          reason: visibility === 'focused' ? 'heartbeat-focused' : 'heartbeat-visible'
+        })
       }
-      // hidden: no heartbeat — only markDirty (tab-switch / activate) wakes it.
     }
     return due
   }
 
   /** Read-only snapshot for diagnostics / tests. */
-  inspect(): { tasks: number; repos: string[] } {
-    return { tasks: this.tasks.size, repos: Array.from(this.repos.keys()) }
+  inspect(): { tasks: number; repos: string[]; windowState: ReconcileWindowState } {
+    return {
+      tasks: this.tasks.size,
+      repos: Array.from(this.repos.keys()),
+      windowState: this.windowState
+    }
   }
 
   private aggregateVisibilityByRepo(): Map<string, TaskVisibility> {
@@ -317,7 +431,8 @@ export class GitReconcileScheduler {
           dirtyReason: null,
           inFlight: false,
           lastReconcileAt: Number.NEGATIVE_INFINITY,
-          lastDurationMs: 0
+          lastDurationMs: 0,
+          idleStreak: 0
         })
       }
     }

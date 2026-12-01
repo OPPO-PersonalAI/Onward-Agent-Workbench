@@ -1244,6 +1244,7 @@ export interface DebugAPI {
   virtualCursorDisabled: boolean
   log: (message: string, data?: unknown) => void
   focusWindow: () => Promise<boolean>
+  hideWindow: () => Promise<boolean>
   blurWindow: () => Promise<boolean>
   sendInputEvent: (input: Electron.KeyboardInputEvent, contentsId?: number) => Promise<boolean>
   getInputFocus: () => Promise<AutotestInputFocusResult | null>

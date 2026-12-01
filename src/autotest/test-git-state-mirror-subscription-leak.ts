@@ -200,6 +200,25 @@ export async function testGitStateMirrorSubscriptionLeak(ctx: AutotestContext): 
     refCounts: finalRelease.last.refCounts ?? null
   })
 
+  // ── SL-04: foreign-tab OSC cwd event must NOT leak into this tab's subscriptions. ──
+  // Reproduces the cross-tab listener pollution bug where TerminalGrid accepted
+  // `onward:terminal-cwd-detected` for unknown/foreign terminal IDs and pinned
+  // their cwds in `desired` forever after the owning tab closed.
+  const preForeign = await inspect()
+  const preForeignCount = countFor(preForeign.refCounts, manifest.repoB)
+  window.dispatchEvent(new CustomEvent('onward:terminal-cwd-detected', {
+    detail: { terminalId: 'foreign-closed-tab-terminal-999', cwd: manifest.repoB }
+  }))
+  await sleep(1500)
+  const postForeign = await inspect()
+  const postForeignCount = countFor(postForeign.refCounts, manifest.repoB)
+  _assert('SL-04-foreign-osc-event-ignored-no-leak', preForeignCount === 0 && postForeignCount === 0, {
+    preForeignCount,
+    postForeignCount,
+    refCounts: postForeign.refCounts ?? null,
+    perRenderer: postForeign.perRenderer ?? null
+  })
+
   log('gsm-subscription-leak:done', {
     passed: results.filter((r) => r.ok).length,
     failed: results.filter((r) => !r.ok).length

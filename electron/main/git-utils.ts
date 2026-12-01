@@ -58,6 +58,7 @@ import {
   snapshotToLegacySubmoduleInfos
 } from './git-repository-snapshot-service'
 import { resolveExistingTerminalCwd } from './terminal-cwd-validation'
+import { resolveGitRepoMetaFastPath } from './git-bypass-fastpath'
 
 const PDF_EXT = '.pdf'
 const EPUB_EXT = '.epub'
@@ -704,18 +705,6 @@ function toGitPath(cwd: string, filename: string): string | null {
   return relativePath.split(sep).join('/')
 }
 
-function parseStatusPorcelainOutput(output: string): TerminalGitStatus {
-  if (!output.trim()) return 'clean'
-  const lines = output.split('\n').map((line) => line.trim()).filter(Boolean)
-  const categories = new Set<GitChangeCategory>()
-  for (const line of lines) {
-    // Porcelain v1: the first two chars are the XY status code (`??` for
-    // untracked). collectXyCategories owns the new-path/conflict/two-sided rules.
-    collectXyCategories(line.substring(0, 2), categories)
-  }
-  return deriveTerminalGitStatus(categories)
-}
-
 export type GitBranchAndStatus = {
   branch: string | null
   status: TerminalGitStatus
@@ -915,57 +904,6 @@ async function getGitRoot(cwd: string, _gitExecutable?: string): Promise<string 
 }
 
 /**
- * Get the Git branch name (non-repository or null on failure)
- */
-export async function getGitBranch(cwd: string): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['rev-parse', '--abbrev-ref', 'HEAD'],
-      {
-        cwd,
-        timeout: EXEC_TIMEOUT,
-        env: getExecEnv()
-      },
-      {
-        repoKey: cwd,
-        priority: 'normal',
-        dedupeKey: `branch:${resolve(cwd)}`,
-        label: 'git rev-parse --abbrev-ref HEAD'
-      }
-    )
-    const branch = (typeof stdout === 'string' ? stdout : stdout.toString('utf-8')).trim()
-    if (!branch) return null
-    if (branch === 'HEAD') {
-      try {
-        const { stdout: sha } = await execFileAsync(
-          'git',
-          ['rev-parse', '--short', 'HEAD'],
-          {
-            cwd,
-            timeout: EXEC_TIMEOUT,
-            env: getExecEnv()
-          },
-          {
-            repoKey: cwd,
-            priority: 'normal',
-            dedupeKey: `branch-short:${resolve(cwd)}`,
-            label: 'git rev-parse --short HEAD'
-          }
-        )
-        const shortSha = (typeof sha === 'string' ? sha : sha.toString('utf-8')).trim()
-        return shortSha ? `detached@${shortSha}` : 'detached'
-      } catch {
-        return 'detached'
-      }
-    }
-    return branch
-  } catch {
-    return null
-  }
-}
-
-/**
  * Get the Git repository name (not a repository or return null on failure)
  */
 export async function getGitRepoName(cwd: string): Promise<string | null> {
@@ -1028,46 +966,55 @@ export async function getGitRepoMeta(cwd: string): Promise<GitRepoMeta> {
       return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState: 'timeout' as const }
     }
 
-    // Run all three rev-parse queries in a single git invocation
-    // to cut 3 sequential process spawns down to 1
-    try {
-      const { stdout } = await execFileAsync(
-        gitExecutable,
-        ['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'],
-        {
-          cwd,
-          timeout: EXEC_TIMEOUT,
-          env: getExecEnv()
-        },
-        {
-          repoKey: cwd,
-          priority: 'high',
-          dedupeKey: `repo:meta:${resolve(cwd)}`,
-          label: 'git rev-parse --is-inside-work-tree --show-toplevel --git-dir'
+    // Zero-spawn pure-FS discovery fast-path (Layer 4A): resolves regular
+    // repos, nested subdirs, linked worktrees, submodules, and non-repo dirs
+    // directly from `.git` / `gitdir:` / `commondir`, falling back to CLI
+    // `git rev-parse` only on env overrides, bare/.git dirs, or FS errors.
+    const { meta: probed } = await resolveGitRepoMetaFastPath({
+      cwd,
+      gitExecutable,
+      cliFallback: async () => {
+        try {
+          const { stdout } = await execFileAsync(
+            gitExecutable,
+            ['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'],
+            {
+              cwd,
+              timeout: EXEC_TIMEOUT,
+              env: getExecEnv()
+            },
+            {
+              repoKey: cwd,
+              priority: 'high',
+              dedupeKey: `repo:meta:${resolve(cwd)}`,
+              label: 'git rev-parse --is-inside-work-tree --show-toplevel --git-dir'
+            }
+          )
+          const output = (typeof stdout === 'string' ? stdout : stdout.toString('utf-8')).trim()
+          const lines = output.split(/\r?\n/)
+          // lines[0] = "true", lines[1] = repo root path, lines[2] = git dir path
+          const isRepo = lines[0]?.trim() === 'true'
+          if (!isRepo) {
+            return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState: 'not-repo' as const }
+          }
+          const repoRootRaw = lines[1]?.trim() || cwd
+          const rawGitDir = lines[2]?.trim() || null
+          const repoRoot = normalizeGitPath(repoRootRaw) || repoRootRaw
+          const gitDir = rawGitDir
+            ? (normalizeGitPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(repoRootRaw, rawGitDir)) || rawGitDir)
+            : null
+          return { gitExecutable, repoRoot, gitDir, isRepo: true, probeState: 'ok' as const }
+        } catch (error) {
+          // RC-2 fix (2026-07 bundles): a probe KILLED at the EXEC_TIMEOUT budget
+          // (network drive hang) is NOT the same statement as "not a repo".
+          // Classify it so callers can present "timed out" and so the cache can
+          // apply the exponential-backoff TTL instead of the short negative TTL.
+          const probeState = classifyRepoProbeError(error as { killed?: boolean; signal?: string | null; code?: string | number | null })
+          return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState }
         }
-      )
-      const output = (typeof stdout === 'string' ? stdout : stdout.toString('utf-8')).trim()
-      const lines = output.split(/\r?\n/)
-      // lines[0] = "true", lines[1] = repo root path, lines[2] = git dir path
-      const isRepo = lines[0]?.trim() === 'true'
-      if (!isRepo) {
-        return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState: 'not-repo' as const }
       }
-      const repoRootRaw = lines[1]?.trim() || cwd
-      const rawGitDir = lines[2]?.trim() || null
-      const repoRoot = normalizeGitPath(repoRootRaw) || repoRootRaw
-      const gitDir = rawGitDir
-        ? (normalizeGitPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(repoRootRaw, rawGitDir)) || rawGitDir)
-        : null
-      return { gitExecutable, repoRoot, gitDir, isRepo: true, probeState: 'ok' as const }
-    } catch (error) {
-      // RC-2 fix (2026-07 bundles): a probe KILLED at the EXEC_TIMEOUT budget
-      // (network drive hang) is NOT the same statement as "not a repo".
-      // Classify it so callers can present "timed out" and so the cache can
-      // apply the exponential-backoff TTL instead of the short negative TTL.
-      const probeState = classifyRepoProbeError(error as { killed?: boolean; signal?: string | null; code?: string | number | null })
-      return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState }
-    }
+    })
+    return probed
   })()
 
   gitMetaInFlight.set(normalizedCwd, task)
@@ -1350,39 +1297,6 @@ export async function getGitBranchAndStatus(
     return parsePorcelainV2BranchAndStatus(output)
   } catch {
     return { branch: null, status: 'unknown' }
-  }
-}
-
-/**
- * Get Git status summary
- */
-export async function getGitStatusSummary(cwd: string): Promise<TerminalGitStatus> {
-  const gitExecutable = await resolveGitExecutable()
-  if (!gitExecutable) {
-    return 'unknown'
-  }
-  try {
-    const { stdout } = await execFileAsync(
-      gitExecutable,
-      ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
-      {
-        cwd,
-        timeout: EXEC_TIMEOUT,
-        // Read-only (GIT_OPTIONAL_LOCKS=0): see getGitBranchAndStatus — avoid
-        // the index-rewrite → watcher → diff-cache-invalidation feedback loop.
-        env: getReadonlyExecEnv(),
-        maxBuffer: MAX_DIFF_OUTPUT
-      },
-      {
-        repoKey: cwd,
-        priority: 'normal',
-        label: 'git status --porcelain -uall'
-      }
-    )
-    const output = typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
-    return parseStatusPorcelainOutput(output)
-  } catch {
-    return 'unknown'
   }
 }
 

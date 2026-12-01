@@ -57,6 +57,17 @@ import {
 } from './subpageStateMemory'
 import { shouldRestoreStoredSubpageSnapshot } from './subpageRestoreDecision'
 import {
+  buildDesiredMirrorSubscriptions,
+  shouldAcceptTabTerminalEvent,
+  shouldBlurCoveredFocusedTerminal
+} from './terminal-grid-event-filter'
+import {
+  PANEL_RESIZE_END_EVENT,
+  decideResizePtySync,
+  didAnyObservedWidthChange,
+  isActivePanelDragFromClasses
+} from '../../terminal/terminal-resize-scheduler'
+import {
   mergeMirrorAlias,
   mergeMirrorDeltaSnapshot,
   mergeMirrorSnapshot,
@@ -225,7 +236,9 @@ export const TerminalGrid = memo(function TerminalGrid({
   const prevHiddenForOverflowRef = useRef(hidden)
   const activeTerminalIdRef = useRef(activeTerminalId)
   const containerRefCallbacks = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
-  const terminalIdsRef = useRef<string[]>([])
+  const terminalIdsRef = useRef<string[]>(terminals.map(t => t.id))
+  terminalIdsRef.current = terminals.map(t => t.id)
+  const ignoredForeignEventsRef = useRef<Set<string>>(new Set())
   const visibleTerminalIdsRef = useRef<string[]>([])
   const transitionRef = useRef(0)
   const getTerminalOptionsRef = useRef<(terminalId: string) => TerminalSessionOptions>(() => ({
@@ -666,15 +679,24 @@ export const TerminalGrid = memo(function TerminalGrid({
       if (!detail || !detail.terminalId || !detail.cwd) return
       const terminalId = detail.terminalId
       const cwd = detail.cwd
+      if (!shouldAcceptTabTerminalEvent(terminalIdsRef.current, terminalId)) {
+        const traceKey = `osc:${terminalId}`
+        if (!ignoredForeignEventsRef.current.has(traceKey)) {
+          ignoredForeignEventsRef.current.add(traceKey)
+          perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_GRID_FOREIGN_EVENT_IGNORED, {
+            source: 'osc',
+            terminalId
+          })
+        }
+        return
+      }
       const previousCwd = oscDetectedCwdsRef.current[detail.terminalId]
       setOscDetectedCwds((prev) => {
         if (prev[terminalId] === cwd) return prev
         return { ...prev, [terminalId]: cwd }
       })
-      if (terminalIdsRef.current.includes(terminalId)) {
-        oscPersistedCwdsRef.current[terminalId] = cwd
-        onPersistTerminalCwd(terminalId, cwd)
-      }
+      oscPersistedCwdsRef.current[terminalId] = cwd
+      onPersistTerminalCwd(terminalId, cwd)
       if (previousCwd !== cwd) {
         setMirrorSnapshotAliases((prev) => removeMirrorAlias(prev, cwd))
       }
@@ -881,21 +903,14 @@ export const TerminalGrid = memo(function TerminalGrid({
   const pendingUnsubTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   const SUBSCRIPTION_GRACE_MS = 30_000
   useEffect(() => {
-    // Build desired { normalizedKey -> rawCwd } from terminalInfos + OSC.
-    // The first raw form to claim a key wins; subsequent raw forms with
-    // the same normalization are ignored at the IPC layer.
-    const desired = new Map<string, string>()
-    for (const info of Object.values(terminalInfos)) {
-      const raw = info?.cwd
-      if (!raw) continue
-      const key = normalizeTerminalGitPath(raw)
-      if (key && !desired.has(key)) desired.set(key, raw)
-    }
-    for (const raw of Object.values(oscDetectedCwds)) {
-      if (!raw) continue
-      const key = normalizeTerminalGitPath(raw)
-      if (key && !desired.has(key)) desired.set(key, raw)
-    }
+    // Build desired { normalizedKey -> rawCwd } strictly from terminals owned
+    // by this tab so foreign tabs' events can never pin mirror subscriptions.
+    const desired = buildDesiredMirrorSubscriptions(
+      terminals.map((term) => term.id),
+      terminalInfos,
+      oscDetectedCwds,
+      normalizeTerminalGitPath
+    )
     const subscribed = subscribedKeysRef.current
     const pendingTimers = pendingUnsubTimersRef.current
     // Newly-desired keys: cancel any pending unsubscribe and (if not yet
@@ -951,7 +966,7 @@ export const TerminalGrid = memo(function TerminalGrid({
       }, SUBSCRIPTION_GRACE_MS)
       pendingTimers.set(key, t)
     }
-  }, [terminalInfos, oscDetectedCwds])
+  }, [terminals, terminalInfos, oscDetectedCwds])
 
   // On unmount, cancel pending unsubs and immediately release every cwd we
   // had open. Without this the worker keeps watchers alive for 30 s after
@@ -1219,17 +1234,29 @@ export const TerminalGrid = memo(function TerminalGrid({
     }
   }, [hidden, updateFileDropTargetTerminalId])
 
-  // While rearranging, every Task cell is masked and the whole cell becomes
-  // the drag handle. The mask swallows pointer events, but a terminal that
-  // ALREADY held keyboard focus would keep receiving keystrokes behind it —
-  // so hand focus back to the document on entry. Focus is not restored on
-  // exit: clicking a cell re-focuses it the ordinary way, and force-restoring
-  // would fight the outside-click exit path.
+  // While rearranging, covered by a fullscreen subpage overlay (Project
+  // Editor / Git Diff / Git History), or hidden behind another tab, a terminal
+  // cell in this tab cannot be interacted with directly. If it still holds DOM
+  // focus (`xterm-helper-textarea`), keystrokes could leak into the covered
+  // terminal AND xterm's WebGL cursor blink keeps redrawing / uploading vertex
+  // buffers behind the overlay. Blur only when the focused terminal belongs to
+  // THIS tab; focus inside Monaco, PromptInput, or another tab is untouched.
   useEffect(() => {
-    if (!rearrangeActive) return
+    if (!rearrangeActive && !globalOverlayActive && !hidden) return
     const focusedId = terminalSessionManager.getFocusedTerminalId()
-    if (focusedId) terminalSessionManager.getTextareaElement(focusedId)?.blur()
-  }, [rearrangeActive])
+    if (
+      shouldBlurCoveredFocusedTerminal({
+        focusedTerminalId: focusedId,
+        ownedTerminalIds: terminalIdsRef.current,
+        rearrangeActive,
+        globalOverlayActive,
+        hidden
+      }) &&
+      focusedId
+    ) {
+      terminalSessionManager.getTextareaElement(focusedId)?.blur()
+    }
+  }, [rearrangeActive, globalOverlayActive, hidden])
 
   useLayoutEffect(() => {
     const visibleIds = new Set(visibleTerminals.map(term => term.id))
@@ -1863,6 +1890,17 @@ export const TerminalGrid = memo(function TerminalGrid({
 
   useEffect(() => {
     const unsubscribe = window.electronAPI.git.onTerminalInfo((terminalId, info) => {
+      if (!shouldAcceptTabTerminalEvent(terminalIdsRef.current, terminalId)) {
+        const traceKey = `terminal-info:${terminalId}`
+        if (!ignoredForeignEventsRef.current.has(traceKey)) {
+          ignoredForeignEventsRef.current.add(traceKey)
+          perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_GRID_FOREIGN_EVENT_IGNORED, {
+            source: 'terminal-info',
+            terminalId
+          })
+        }
+        return
+      }
       if (info) bridgeTerminalInfosRef.current[terminalId] = info
       applyTerminalInfoUpdate(terminalId, info)
 
@@ -1958,14 +1996,18 @@ export const TerminalGrid = memo(function TerminalGrid({
     getTerminalOptionsRef.current = getTerminalOptions
   }, [getTerminalOptions])
 
-  const fitTerminal = useCallback((id: string) => {
-    terminalSessionManager.fit(id)
+  const fitTerminal = useCallback((id: string, options?: { deferPtySync?: boolean }): boolean => {
+    return terminalSessionManager.fit(id, options)
   }, [])
 
-  const fitAll = useCallback(() => {
+  const fitAll = useCallback((options?: { deferPtySync?: boolean }): number => {
+    let resizedCount = 0
     visibleTerminals.forEach(t => {
-      fitTerminal(t.id)
+      if (fitTerminal(t.id, options)) {
+        resizedCount += 1
+      }
     })
+    return resizedCount
   }, [visibleTerminals, fitTerminal])
 
   const cancelPendingFocus = useCallback(() => {
@@ -2169,9 +2211,24 @@ export const TerminalGrid = memo(function TerminalGrid({
       checkOverflow()
     }
 
-    const observer = new ResizeObserver(scheduleOverflowCheck)
-    adaptiveCollapseRef.current = observer
+    const observedCellWidths = new Map<Element, number>()
     const cells = wrapper.querySelectorAll('.terminal-grid-cell')
+    if (!wasHidden) {
+      cells.forEach((cell) => {
+        const w = Math.round(cell.getBoundingClientRect().width)
+        if (w > 0) observedCellWidths.set(cell, w)
+      })
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const observations = entries.map((entry) => ({
+        target: entry.target,
+        width: entry.contentRect.width
+      }))
+      if (!didAnyObservedWidthChange(observedCellWidths, observations)) return
+      scheduleOverflowCheck()
+    })
+    adaptiveCollapseRef.current = observer
     cells.forEach((cell) => observer.observe(cell))
 
     return () => {
@@ -2193,15 +2250,116 @@ export const TerminalGrid = memo(function TerminalGrid({
     }
   }, [])
 
-  // Handling window size changes
+  // Adapt terminal rows/cols whenever the terminal grid wrapper changes size
+  // (Prompt panel open/collapse/drag in bottom/left/right dock, Settings panel,
+  // banners, or window resize). Discrete changes fit + sync PTY immediately on
+  // the next frame; active panel drags keep visual fit live (skipping sub-cell
+  // deltas) while coalescing PTY SIGWINCH IPC and flushing immediately on drag end.
   useEffect(() => {
-    const handleResize = () => {
-      requestAnimationFrame(fitAll)
+    if (hidden) return
+    const wrapper = gridWrapperRef.current
+    if (!wrapper) return
+
+    let fitRafId: number | null = null
+    let trailingPtyTimerId: number | null = null
+    let lastPtySyncAtMs = 0
+
+    const clearTrailingPtyTimer = () => {
+      if (trailingPtyTimerId !== null) {
+        window.clearTimeout(trailingPtyTimerId)
+        trailingPtyTimerId = null
+      }
     }
 
-    window.addEventListener('resize', handleResize)
-    return () => window.removeEventListener('resize', handleResize)
-  }, [fitAll])
+    const runContainerFit = (trigger: 'observer' | 'drag-end' | 'drag-throttle') => {
+      if (hiddenRef.current) return
+      const isPanelDrag =
+        trigger === 'observer' && isActivePanelDragFromClasses(document.body.classList)
+      const nowMs = performance.now()
+      const decision =
+        trigger === 'drag-end'
+          ? { deferPtySync: false, scheduleTrailingPtyFlushMs: null }
+          : decideResizePtySync({
+              isPanelDrag,
+              nowMs,
+              lastPtySyncAtMs
+            })
+
+      const startedAt = performance.now()
+      let resizedCount = fitAll({ deferPtySync: decision.deferPtySync })
+      if (!decision.deferPtySync) {
+        visibleTerminals.forEach((t) => {
+          if (terminalSessionManager.flushPtySize(t.id)) {
+            resizedCount += 1
+          }
+        })
+        if (resizedCount > 0) {
+          lastPtySyncAtMs = performance.now()
+        }
+        clearTrailingPtyTimer()
+      } else if (decision.scheduleTrailingPtyFlushMs !== null && trailingPtyTimerId === null) {
+        trailingPtyTimerId = window.setTimeout(() => {
+          trailingPtyTimerId = null
+          runContainerFit('drag-throttle')
+        }, decision.scheduleTrailingPtyFlushMs)
+      }
+
+      if (resizedCount > 0) {
+        perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_GRID_CONTAINER_RESIZE_FIT, {
+          trigger,
+          terminalCount: visibleTerminals.length,
+          resizedCount,
+          deferredPtySync: decision.deferPtySync,
+          isPanelDrag,
+          durationMs: +(performance.now() - startedAt).toFixed(2)
+        })
+      }
+    }
+
+    const scheduleContainerFit = (trigger: 'observer' | 'drag-end') => {
+      if (trigger === 'drag-end') {
+        clearTrailingPtyTimer()
+        if (fitRafId !== null) {
+          cancelAnimationFrame(fitRafId)
+          fitRafId = null
+        }
+      } else if (fitRafId !== null) {
+        return
+      }
+      fitRafId = requestAnimationFrame(() => {
+        fitRafId = null
+        runContainerFit(trigger)
+      })
+    }
+
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            scheduleContainerFit('observer')
+          })
+        : null
+    observer?.observe(wrapper)
+
+    const handleWindowResize = () => {
+      scheduleContainerFit('observer')
+    }
+    const handlePanelResizeEnd = () => {
+      scheduleContainerFit('drag-end')
+    }
+
+    window.addEventListener('resize', handleWindowResize)
+    window.addEventListener(PANEL_RESIZE_END_EVENT, handlePanelResizeEnd)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', handleWindowResize)
+      window.removeEventListener(PANEL_RESIZE_END_EVENT, handlePanelResizeEnd)
+      if (fitRafId !== null) {
+        cancelAnimationFrame(fitRafId)
+        fitRafId = null
+      }
+      clearTrailingPtyTimer()
+    }
+  }, [hidden, fitAll, visibleTerminals])
 
   // Refit when layout changes — depend on a fingerprint that captures
   // *every* visible geometry change, not just the cell count. Two
@@ -2219,7 +2377,9 @@ export const TerminalGrid = memo(function TerminalGrid({
   }, [resolvedDisplayLayout])
 
   useEffect(() => {
-    requestAnimationFrame(fitAll)
+    requestAnimationFrame(() => {
+      fitAll()
+    })
   }, [layoutFingerprint, fitAll])
 
   // Palette/contrast-only updates never fit, reattach, or resize the PTY, including hidden sessions.

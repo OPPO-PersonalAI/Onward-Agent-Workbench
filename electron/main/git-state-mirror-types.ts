@@ -242,6 +242,9 @@ export type MainToMirrorMessage =
   // Always-on reconcile heartbeat input: the focused terminal's cwd, so the
   // worker polls that repo at 1 s and the rest of the visible repos at 3 s.
   | { kind: 'reconcile-focus'; cwd: string | null }
+  // App-window lifecycle state so the reconcile heartbeat pauses when hidden
+  // and throttles when visible-but-unfocused, catching up on restore/focus.
+  | { kind: 'window-state'; state: 'focused' | 'unfocused' | 'hidden' }
   // G3 foreground yield: a user-visible getDiff for this cwd/repoRoot is in
   // flight (busy=true) or just finished (busy=false → grace window). The
   // worker defers that repo's background recomputes so their git spawns stop

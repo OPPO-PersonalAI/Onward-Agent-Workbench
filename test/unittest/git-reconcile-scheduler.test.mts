@@ -19,9 +19,13 @@ import {
   GitReconcileScheduler,
   RECONCILE_FOCUSED_INTERVAL_MS,
   RECONCILE_VISIBLE_INTERVAL_MS,
+  RECONCILE_UNFOCUSED_WINDOW_INTERVAL_MS,
+  RECONCILE_IDLE_DECAY_THRESHOLD,
+  RECONCILE_IDLE_DECAY_MAX_INTERVAL_MS,
   RECONCILE_BACKOFF_FACTOR,
   RECONCILE_MAX_BACKOFF_INTERVAL_MS,
   computeEffectiveIntervalMs,
+  computeIdleDecayedIntervalMs,
   MIRROR_DURATION_SANITY_CEILING_MS,
   sanitizeMeasuredDurationMs,
   type DueRepo
@@ -403,4 +407,98 @@ test('duration sanity: garbage inputs degrade to 0 rather than NaN', () => {
   assert.equal(sanitizeMeasuredDurationMs(-5, -5), 0)
   // …but a valid partner reading is still honoured.
   assert.equal(sanitizeMeasuredDurationMs(-5, 60), 60)
+})
+
+// ---------------------------------------------------------------------------
+// Window-state gating (Q3=3A) & healthy-watcher idle decay (Layer 2)
+// ---------------------------------------------------------------------------
+
+test('window-state: hidden pauses all periodic heartbeats; restore marks visible repos dirty immediately', () => {
+  const s = new GitReconcileScheduler()
+  s.setTaskState('t1', REPO_A, 'focused')
+  s.setTaskState('t2', REPO_B, 'visible')
+  s.onReconcileStart(REPO_A); s.onReconcileDone(REPO_A, 0, 20)
+  s.onReconcileStart(REPO_B); s.onReconcileDone(REPO_B, 0, 20)
+
+  const toHidden = s.setWindowState('hidden')
+  assert.equal(toHidden.changed, true)
+  assert.equal(toHidden.markedDirtyCount, 0)
+  // Even after 60 s, hidden window produces zero periodic heartbeats.
+  assert.deepEqual(s.tick(60_000), [])
+
+  // Restoring window to focused marks both visible repos dirty for immediate catch-up.
+  const toFocused = s.setWindowState('focused')
+  assert.equal(toFocused.changed, true)
+  assert.equal(toFocused.markedDirtyCount, 2)
+  const due = s.tick(60_010)
+  assert.deepEqual(dueKeys(due), [REPO_A, REPO_B])
+  assert.ok(due.every((d) => d.reason === 'activate'))
+})
+
+test('window-state: unfocused throttles periodic heartbeats to 10 s and focus restores immediate catch-up', () => {
+  const s = new GitReconcileScheduler()
+  s.setTaskState('t1', REPO_A, 'focused')
+  s.onReconcileStart(REPO_A); s.onReconcileDone(REPO_A, 0, 20)
+
+  s.setWindowState('unfocused')
+  assert.equal(RECONCILE_UNFOCUSED_WINDOW_INTERVAL_MS, 10_000)
+  assert.deepEqual(s.tick(1_000), [], 'not due at 1 s when window is unfocused')
+  assert.deepEqual(s.tick(9_999), [], 'not due just before 10 s')
+  assert.deepEqual(dueKeys(s.tick(10_000)), [REPO_A], 'due at exactly 10 s')
+
+  s.onReconcileStart(REPO_A); s.onReconcileDone(REPO_A, 10_000, 20)
+  // Regaining focus triggers immediate catch-up without waiting another 10 s.
+  const back = s.setWindowState('focused')
+  assert.equal(back.markedDirtyCount, 1)
+  assert.deepEqual(dueKeys(s.tick(10_100)), [REPO_A])
+})
+
+test('idle decay: computeIdleDecayedIntervalMs stretches exponentially after threshold up to 15 s cap', () => {
+  assert.equal(RECONCILE_IDLE_DECAY_THRESHOLD, 3)
+  assert.equal(RECONCILE_IDLE_DECAY_MAX_INTERVAL_MS, 15_000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 0), 1000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 2), 1000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 3), 2000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 4), 4000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 5), 8000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 6), 15_000)
+  assert.equal(computeIdleDecayedIntervalMs(1000, 50), 15_000)
+  // Visible-unfocused base 3 s: 3s -> 6s -> 12s -> 15s cap.
+  assert.equal(computeIdleDecayedIntervalMs(3000, 3), 6000)
+  assert.equal(computeIdleDecayedIntervalMs(3000, 4), 12_000)
+  assert.equal(computeIdleDecayedIntervalMs(3000, 5), 15_000)
+})
+
+test('idle decay: healthy unchanged heartbeats stretch focused cadence and snap back on activity or change', () => {
+  const s = new GitReconcileScheduler()
+  s.setTaskState('t1', REPO_A, 'focused')
+  let now = 0
+  // 3 consecutive unchanged heartbeats while watcher is healthy.
+  for (let i = 0; i < 3; i += 1) {
+    s.onReconcileStart(REPO_A)
+    s.onReconcileDone(REPO_A, now, 30, { changed: false, watcherHealthy: true })
+    now += 1000
+  }
+  // Streak=3 -> next gap is 2000 ms (not 1000 ms).
+  const lastDone = now - 1000
+  assert.deepEqual(s.tick(lastDone + 1500), [])
+  assert.deepEqual(dueKeys(s.tick(lastDone + 2000)), [REPO_A])
+
+  // Real activity (watcher fire -> resetIdleDecay) snaps immediately back to 1 s.
+  s.onReconcileStart(REPO_A)
+  s.onReconcileDone(REPO_A, lastDone + 2000, 30, { changed: false, watcherHealthy: true })
+  s.resetIdleDecay(REPO_A)
+  assert.deepEqual(dueKeys(s.tick(lastDone + 3000)), [REPO_A])
+
+  // A delta change (`changed: true`) also resets decay to 1 s.
+  s.onReconcileStart(REPO_A)
+  s.onReconcileDone(REPO_A, lastDone + 3000, 30, { changed: true, watcherHealthy: true })
+  assert.deepEqual(dueKeys(s.tick(lastDone + 4000)), [REPO_A])
+
+  // Unhealthy watcher never enters idle decay.
+  for (let i = 0; i < 5; i += 1) {
+    s.onReconcileStart(REPO_A)
+    s.onReconcileDone(REPO_A, 100_000 + i * 1000, 30, { changed: false, watcherHealthy: false })
+  }
+  assert.deepEqual(dueKeys(s.tick(104_000 + 1000)), [REPO_A])
 })

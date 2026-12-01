@@ -869,6 +869,45 @@ export const PERF_TRACE_EVENT = {
   // trace shows whether the mirror surfaced the ref move (and thus whether the
   // History cache re-keyed) vs. swallowed it like the original ref-blind bug did.
   WORKER_GIT_STATE_MIRROR_REFS_DIGEST_CHANGED: 'worker:git-state-mirror.refs-digest-changed',
+  // Refs-digest cache transition / invalidation recompute breadcrumb (ph='i').
+  // Emitted when a repo enters large-ref cached mode or recomputes due to a
+  // refs watcher hit, branchOid change, directory/packed-refs mtime shift,
+  // fallback TTL expiry, or forced trigger. Tagged repoRoot, action, reason, refCount, durationMs.
+  WORKER_GIT_STATE_MIRROR_REFS_DIGEST_CACHE: 'worker:git-state-mirror.refs-digest-cache',
+  // Repo-meta positive cache transition breadcrumb (ph='i'). Emitted when
+  // getRepoMeta populates a cache entry or invalidates one because its .git
+  // entry disappeared/changed, avoiding redundant per-tick `git rev-parse` spawns.
+  WORKER_GIT_STATE_MIRROR_REPO_META_CACHE: 'worker:git-state-mirror.repo-meta-cache',
+  // Persistent `git cat-file --batch` reader lifecycle / fallback breadcrumb (ph='i')
+  // for `readFileBody` (`HEAD:<file>`). Emitted ONLY on batch process spawn, CLI
+  // `git show` fallback, or header-time oversize abort — never on normal reads.
+  WORKER_GIT_STATE_MIRROR_FILE_BODY_BATCH: 'worker:git-state-mirror.file-body-batch',
+  // Zero-spawn `fs.stat()` fast-path gate breadcrumb (ph='i') for background
+  // periodic `reconcile` ticks. Emitted on `hit-skip`, `miss-stat-changed`,
+  // notable reconcile bypasses (ceiling-expired, racy-git-index, submodules,
+  // cap exceeded, etc.), and in-flight baseline rejections (concurrent-mutation /
+  // invalidated-in-flight).
+  WORKER_GIT_STATE_MIRROR_RECONCILE_STAT_GATE: 'worker:git-state-mirror.reconcile-stat-gate',
+  // Unified Layer 3B/4A status-engine outcome breadcrumb (ph='X' when durationMs > 0,
+  // otherwise 'i') covering every mirror status evaluation (`stat-gate`, `ts-fast`,
+  // `gix-sidecar`, `cli-fallback`). Payload: `{ repoRoot, engine, spawned,
+  // fallbackReason, reason, durationMs }`.
+  WORKER_GIT_STATE_MIRROR_STATUS_ENGINE: 'worker:git-state-mirror.status-engine',
+  // Window lifecycle state forwarded to the mirror worker ('focused' | 'unfocused' | 'hidden')
+  // so reconcile heartbeats pause while hidden and throttle while unfocused.
+  MAIN_GIT_STATE_MIRROR_WINDOW_STATE_CHANGED: 'main:git-state-mirror.window-state-changed',
+  // Mirror worker applied a window-state transition and updated reconcile cadence / dirty marks.
+  WORKER_GIT_STATE_MIRROR_WINDOW_STATE_APPLIED: 'worker:git-state-mirror.window-state-applied',
+  // TerminalGitInfoBridge prevented a duplicate internalSubscribe during cold-start
+  // subscribe() when a concurrent cwd-change event already attached the entry.
+  MAIN_TERMINAL_GIT_BRIDGE_DUPLICATE_ATTACH_PREVENTED: 'main:terminal-git-bridge.duplicate-attach-prevented',
+  // TerminalGrid ignored a global OSC cwd or git-info event belonging to another tab's
+  // terminal (emitted once per (source, terminalId) to keep trace overhead bounded).
+  RENDERER_TERMINAL_GRID_FOREIGN_EVENT_IGNORED: 'renderer:terminal-grid.foreign-event-ignored',
+  // TerminalGrid container ResizeObserver fitted visible terminals after an internal
+  // panel toggle/drag (Prompt panel, Settings, banner) or flushed deferred PTY sync
+  // at drag end. Emitted only when at least one terminal resized or flushed PTY.
+  RENDERER_TERMINAL_GRID_CONTAINER_RESIZE_FIT: 'renderer:terminal-grid.container-resize-fit',
   WORKER_GIT_STATE_MIRROR_RECOMPUTE_DONE: 'worker:git-state-mirror.recompute-status-done',
   // Always-on reconcile heartbeat (parallel to the watcher). reconcile-tick fires each worker-local
   // heartbeat that has due repos; reconcile-found-drift fires when a heartbeat

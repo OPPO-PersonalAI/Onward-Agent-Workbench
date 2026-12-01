@@ -90,6 +90,7 @@ import {
   listGitlinkRelPaths,
   type GitSubmoduleInfo
 } from './git-utils'
+import { resolveGitlinkRelPathsFastPath } from './git-bypass-fastpath'
 
 // Re-export the structural unit from its leaf home so existing
 // `import { GitSubmoduleSnapshot } from './git-repository-snapshot-service'`
@@ -334,15 +335,19 @@ export async function captureGitRepositorySnapshot(cwd: string): Promise<GitRepo
   }
 
   const repoRoot = meta.repoRoot
-  // Read the index's gitlink (mode 160000) set with ONE `git ls-files -s`, then
-  // fold it into the pure-fs discovery. This surfaces nested repos the parent
-  // tracks as a gitlink but never declared in `.gitmodules` (e.g. a `git add`-ed
-  // nested repo) — the class the `.gitmodules`-only walk was structurally blind
-  // to. Declared paths win on overlap, so a normal submodule does not double.
-  // The single process amortizes against this service's no-TTL cache: it re-runs
-  // only when a capture re-runs, never on a cache hit. A failure degrades to []
-  // → discovery falls back to `.gitmodules`-only (today's behavior).
-  const gitlinkRelPaths = await listGitlinkRelPaths(repoRoot, meta.gitExecutable)
+  // Read the index's gitlink (mode 160000) set directly from `<gitDir>/index`
+  // with zero git spawns via `extractGitlinkRelPathsFromIndex`, falling back to
+  // CLI `git ls-files -s -z` ONLY when the index cannot be parsed authoritatively
+  // (split-index, sparse-index, SHA-256, corrupt). This surfaces nested repos
+  // tracked as gitlinks even when undeclared in `.gitmodules`. Declared paths
+  // win on overlap, so a normal submodule does not double. A fallback failure
+  // degrades to [] -> discovery falls back to `.gitmodules`-only.
+  const { paths: gitlinkRelPaths } = await resolveGitlinkRelPathsFastPath({
+    repoRoot,
+    gitDir: meta.gitDir,
+    gitExecutable: meta.gitExecutable,
+    cliFallback: listGitlinkRelPaths
+  })
   const submodules = await collectSubmoduleSnapshotsFromDisk(repoRoot, {
     extraGitlinkPaths: gitlinkRelPaths
   })

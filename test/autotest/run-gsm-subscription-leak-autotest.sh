@@ -96,6 +96,7 @@ require_marker "SL-02a-pre-reload-subscribed"
 require_marker "gsm-subscription-leak:reloading"
 require_marker "SL-02b-post-reload-purged"
 require_marker "SL-03-post-reload-round-releases"
+require_marker "SL-04-foreign-osc-event-ignored-no-leak"
 
 echo ""
 echo "GitStateMirror subscription-leak autotest passed"

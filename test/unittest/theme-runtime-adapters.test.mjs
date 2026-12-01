@@ -40,6 +40,7 @@ const traceDependencies = {
   '../utils/performance-trace': { performanceTrace: { summarizeText: () => ({ themeHash: 'redacted' }) } }
 }
 const legacy = loadRendererModule('../../src/themes/terminal-themes.ts', {})
+const resizeScheduler = loadRendererModule('../../src/terminal/terminal-resize-scheduler.ts', {})
 const windowStub = {
   setInterval: () => 0,
   electronAPI: {
@@ -56,7 +57,8 @@ const terminals = loadRendererModule('../../src/terminal/terminal-session-manage
   './terminal-output-scheduler': { TerminalOutputScheduler: class { registerTarget() {} } },
   './terminal-renderer-lifecycle': { createTerminalRendererPolicy: () => ({}), TerminalRendererLifecycle: class {} },
   './terminal-input-adapter': { TerminalInputAdapter: class {} },
-  './terminal-renderer-surface-policy': {}, ...traceDependencies
+  './terminal-renderer-surface-policy': {},
+  './terminal-resize-scheduler': resizeScheduler, ...traceDependencies
 }, { window: windowStub, navigator: { userAgent: 'Node unit test' } })
 const definitions = []
 const editorAdapter = loadRendererModule('../../src/themes/editor-theme.ts', {

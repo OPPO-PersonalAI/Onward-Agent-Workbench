@@ -170,8 +170,14 @@ SCRIPTS: List[str] = [
     # Subscription-leak suite (SL-*): a REAL renderer reload mid-run proves the
     # router purges pre-reload mirror subscriptions (the dead-repo-churn class
     # from the 2026-07-04 diagnostic bundle: 3 of 5 mirrored repos with no live
-    # terminal, ~950 background recomputes each).
+    # terminal, ~950 background recomputes each). SL-04 also locks per-tab
+    # TerminalGrid event isolation against foreign-tab OSC/git-info leaks.
     "test/autotest/run-gsm-subscription-leak-autotest.sh",
+    # Idle CPU Eval gate (ICE-01..06): multi-tab 1,500-loose-ref repo idle,
+    # leave + tab-close subscription cleanup, Project Editor + FileWatch idle,
+    # and window unfocused/hidden zero-recompute gating with structured JSON +
+    # --baseline regression diffing.
+    "test/autotest/run-idle-cpu-eval-autotest.sh",
     # Git-command / revalidate freshness (GCF-*): the FS watcher drops `.git/**`
     # events on EDR Windows, so a `git commit` / `git init` / edit left the diff
     # list + tab status stale until manual refresh (2026-07-05 bundles). Proves
@@ -470,6 +476,10 @@ PER_SCRIPT_TIMEOUT_OVERRIDES_SEC = {
     "test/autotest/run-subpage-navigation-html-diff-autotest.sh": 280,
     "test/autotest/run-subpage-navigation-html-history-autotest.sh": 280,
     "test/autotest/run-unittest-suite-autotest.sh": 300,
+    # Idle CPU Eval (ICE-01..06): 4 idle sampling phases x 10s (up to 3 trials
+    # each) + 1,500-loose-ref temp fixture build; in-app watchdog is 260s, so
+    # 280s (< 300s ceiling) lets the in-app fence trip cleanly first.
+    "test/autotest/run-idle-cpu-eval-autotest.sh": 280,
     # External CDP quit-stress groups (20-35 full Electron launches per group;
     # watcher-service-faults also includes 5 x 10s intentional save-hang deadline
     # trials).

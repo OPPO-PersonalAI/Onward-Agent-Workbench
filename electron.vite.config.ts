@@ -14,7 +14,6 @@ export default defineConfig({
       lib: {
         entry: {
           index: resolve(__dirname, 'electron/main/index.ts'),
-          'git-status-worker-entry': resolve(__dirname, 'electron/main/git-status-worker-entry.ts'),
           'git-ipc-worker-entry': resolve(__dirname, 'electron/main/git-ipc-worker-entry.ts'),
           'git-state-mirror-worker-entry': resolve(__dirname, 'electron/main/git-state-mirror-worker-entry.ts'),
           'watcher-service-entry': resolve(__dirname, 'electron/main/watcher-service-entry.ts'),
