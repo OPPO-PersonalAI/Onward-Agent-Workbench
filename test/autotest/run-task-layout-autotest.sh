@@ -26,6 +26,13 @@
 #           rows/cols + PTY size with zero bottom overflow or dead gap.
 #   TLM-21  Manual vertical drag of Prompt panel resizer adapts terminal rows
 #           live during drag and flushes exact PTY dimensions on mouseup.
+#   TLM-22  Custom layout editor exposes Landscape/Portrait segmented toggle
+#           and defaults orientation from window aspect ratio.
+#   TLM-23  Flipping Landscape <-> Portrait transposes drawn regions losslessly
+#           (N=5 round-trips) with bounded ~156x312 portrait grid & clamping.
+#   TLM-24  Saving/applying a Portrait (2x4) custom layout updates thumbnail,
+#           TerminalGrid 2x4 tracks, PromptSender mirror, and Edit orientation.
+#   TLM-25  Bilingual (en + zh-CN) toggle labels render cleanly without clip.
 #
 # Pure-function semantics (LayoutMode union, validator) are covered by
 # test/unittest/task-layout-utils.test.mts, and the rearrange list/geometry
@@ -113,6 +120,12 @@ fi
 
 if ! grep -q "TLM-20-prompt-toggle-adapts-terminal-height-5x" "$LOG_FILE" || ! grep -q "TLM-21-prompt-drag-adapts-terminal-height-and-syncs-pty" "$LOG_FILE"; then
   echo "Task layout autotest never reached the Prompt-panel terminal resize fit block (TLM-20/21). Log: $LOG_FILE" >&2
+  tail -n 120 "$LOG_FILE" >&2
+  exit 1
+fi
+
+if ! grep -q "TLM-22-custom-layout-orientation-toggle-and-default" "$LOG_FILE" || ! grep -q "TLM-25-custom-layout-orientation-bilingual-i18n" "$LOG_FILE"; then
+  echo "Task layout autotest never reached the Custom layout orientation block (TLM-22..25). Log: $LOG_FILE" >&2
   tail -n 120 "$LOG_FILE" >&2
   exit 1
 fi

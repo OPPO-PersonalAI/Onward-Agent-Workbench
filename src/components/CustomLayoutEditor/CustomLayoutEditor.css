@@ -22,10 +22,61 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
 }
 
 .custom-layout-editor-title {
   font-weight: 600;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.custom-layout-orientation-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px;
+  gap: 2px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.custom-layout-orientation-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--font-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.custom-layout-orientation-option:hover {
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.custom-layout-orientation-option.is-active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg-2));
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.custom-layout-orientation-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }
 
 .custom-layout-editor-name {
@@ -51,17 +102,30 @@
   line-height: 1.4;
 }
 
+.custom-layout-editor-grid-stage {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+
 .custom-layout-editor-grid {
   position: relative;
   display: grid;
   width: 100%;
-  /* 4col x 2row mesh; 2:1 aspect ratio echoes the real terminal area. */
+  /* Landscape: 4col x 2row mesh; 2:1 aspect ratio echoes a wide terminal area. */
   aspect-ratio: 2 / 1;
   background: var(--bg-1);
   border: 1px solid var(--border);
   border-radius: 6px;
   gap: 1px;
   overflow: hidden;
+}
+
+.custom-layout-editor-grid[data-orientation='portrait'] {
+  /* Portrait: 2col x 4row mesh centered and bounded to 156x312px so the
+     popover stays compact and never overflows typical laptop viewports. */
+  width: 156px;
+  aspect-ratio: 1 / 2;
 }
 
 .custom-layout-editor-atom {

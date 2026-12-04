@@ -374,9 +374,11 @@ export interface PersistedTerminalState {
 
 export type PresetCount = 1 | 2 | 4 | 6 | 8
 
+export type CustomLayoutOrientation = 'landscape' | 'portrait'
+
 export interface CustomLayoutCell {
-  rowStart: 1 | 2
-  rowSpan: 1 | 2
+  rowStart: 1 | 2 | 3 | 4
+  rowSpan: 1 | 2 | 3 | 4
   colStart: 1 | 2 | 3 | 4
   colSpan: 1 | 2 | 3 | 4
 }
@@ -385,6 +387,7 @@ export interface CustomLayoutPreset {
   id: string
   name: string
   cells: CustomLayoutCell[]
+  orientation?: CustomLayoutOrientation
   createdAt: number
 }
 

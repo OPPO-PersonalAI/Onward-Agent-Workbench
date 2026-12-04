@@ -1199,7 +1199,11 @@ function AppContent({
     | {
         kind: 'preset-edit'
         presetId: string
-        payload: { name: string; cells: import('./types/prompt').CustomLayoutCell[] }
+        payload: {
+          name: string
+          cells: import('./types/prompt').CustomLayoutCell[]
+          orientation?: import('./types/prompt').CustomLayoutOrientation
+        }
         requiredCount: number
       }
   const [pendingDialog, setPendingDialog] = useState<PendingDialog | null>(null)
@@ -1242,7 +1246,11 @@ function AppContent({
    */
   const handleCommitPresetEdit = useCallback((
     presetId: string,
-    payload: { name: string; cells: import('./types/prompt').CustomLayoutCell[] }
+    payload: {
+      name: string
+      cells: import('./types/prompt').CustomLayoutCell[]
+      orientation?: import('./types/prompt').CustomLayoutOrientation
+    }
   ) => {
     const newCount = payload.cells.length
     const activeAffected = !!activeTab

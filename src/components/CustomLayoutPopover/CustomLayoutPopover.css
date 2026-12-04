@@ -80,6 +80,16 @@
   text-overflow: ellipsis;
 }
 
+.custom-layout-thumbnail-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
 .custom-layout-popover-item-menu-wrapper {
   position: relative;
   padding-right: 4px;

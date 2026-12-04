@@ -4,6 +4,7 @@
  */
 
 import type { AutotestContext, TestResult } from './types'
+import { createTranslator } from '../i18n/core'
 
 /**
  * Lightweight DOM-only sanity for the Task layout extension. Checks that:
@@ -270,6 +271,11 @@ export async function testTaskLayout(ctx: AutotestContext): Promise<TestResult[]
   // ── TLM-20..21: Prompt panel open/collapse + drag adapts terminal height cleanly ──
   if (!cancelled()) {
     await runPromptPanelResizeFitAssertions(ctx, record)
+  }
+
+  // ── TLM-22..25: Custom layout Landscape (4x2) / Portrait (2x4) orientation & i18n ──
+  if (!cancelled()) {
+    await runCustomLayoutOrientationAssertions(ctx, record)
   }
 
   return results
@@ -1114,4 +1120,662 @@ async function runPromptPanelResizeFitAssertions(
       afterDragDown: afterDragDown[0] ?? null
     }
   )
+}
+
+// ───────────────────── Custom Layout Landscape / Portrait ─────────────────────
+
+interface EditorCellSnapshot {
+  taskIndex: number | null
+  rowStart: number
+  rowSpan: number
+  colStart: number
+  colSpan: number
+}
+
+function setNativeInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  setter?.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+function countComputedTracks(template: string): number {
+  return template.trim().split(/\s+/).filter((part) => part && part !== 'none').length
+}
+
+function buttonFitsSingleLine(btn: HTMLElement, containerRect: DOMRect): boolean {
+  const r = btn.getBoundingClientRect()
+  return (
+    r.width > 0 &&
+    r.height > 0 &&
+    r.height <= 36 &&
+    r.left >= containerRect.left - 1 &&
+    r.right <= containerRect.right + 1 &&
+    btn.scrollWidth <= btn.clientWidth + 1
+  )
+}
+
+function readEditorCells(): EditorCellSnapshot[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('.custom-layout-editor-cell'))
+    .map((el) => ({
+      taskIndex: el.dataset.taskIndex ? Number(el.dataset.taskIndex) : null,
+      rowStart: Number(el.dataset.rowStart ?? 0),
+      rowSpan: Number(el.dataset.rowSpan ?? 0),
+      colStart: Number(el.dataset.colStart ?? 0),
+      colSpan: Number(el.dataset.colSpan ?? 0)
+    }))
+    .sort((a, b) => (a.taskIndex ?? 99) - (b.taskIndex ?? 99) || a.rowStart - b.rowStart || a.colStart - b.colStart)
+}
+
+async function paintTurns(count = 2): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  }
+}
+
+async function dragDrawEditorRegion(
+  gridEl: HTMLElement,
+  startRow: number,
+  startCol: number,
+  endRow: number,
+  endCol: number,
+  pointerId: number
+): Promise<void> {
+  const rect = gridEl.getBoundingClientRect()
+  const rows = Number(gridEl.dataset.rows ?? 2)
+  const cols = Number(gridEl.dataset.cols ?? 4)
+  const x1 = rect.left + ((startCol - 0.5) / cols) * rect.width
+  const y1 = rect.top + ((startRow - 0.5) / rows) * rect.height
+  const x2 = rect.left + ((endCol - 0.5) / cols) * rect.width
+  const y2 = rect.top + ((endRow - 0.5) / rows) * rect.height
+
+  // Synthetic PointerEvents have no active browser pointer so native
+  // setPointerCapture throws NotFoundError; temporarily stub capture on the
+  // grid element while exercising the real React pointer handlers & geometry.
+  const origSetCapture = gridEl.setPointerCapture
+  const origReleaseCapture = gridEl.releasePointerCapture
+  gridEl.setPointerCapture = () => {}
+  gridEl.releasePointerCapture = () => {}
+  try {
+    dispatchPointer(gridEl, 'pointerdown', x1, y1, pointerId)
+    await paintTurns(2)
+    dispatchPointer(gridEl, 'pointermove', x2, y2, pointerId)
+    await paintTurns(2)
+    dispatchPointer(gridEl, 'pointerup', x2, y2, pointerId)
+    await paintTurns(2)
+  } finally {
+    gridEl.setPointerCapture = origSetCapture
+    gridEl.releasePointerCapture = origReleaseCapture
+  }
+}
+
+async function assignEditorCellTaskIndex(
+  cellEl: HTMLElement,
+  taskNumber: number,
+  waitFor: AutotestContext['waitFor']
+): Promise<boolean> {
+  cellEl.click()
+  const menuOpen = await waitFor(
+    `custom-layout-picker-open-${taskNumber}`,
+    () => document.querySelector('.custom-layout-cell-context') !== null,
+    2500,
+    25
+  )
+  if (!menuOpen) return false
+  const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('.custom-layout-cell-context-num'))
+  const targetBtn = buttons.find((btn) => btn.textContent?.trim() === String(taskNumber))
+  if (!targetBtn || targetBtn.disabled) return false
+  targetBtn.click()
+  await waitFor(
+    `custom-layout-picker-closed-${taskNumber}`,
+    () => document.querySelector('.custom-layout-cell-context') === null,
+    2000,
+    25
+  )
+  return true
+}
+
+async function openCustomLayoutPopover(
+  waitFor: AutotestContext['waitFor']
+): Promise<HTMLElement | null> {
+  const existing = document.querySelector<HTMLElement>('.custom-layout-popover')
+  if (existing) return existing
+  const customBtn = findSidebarLayoutButton(['custom layout'])
+  if (!customBtn) return null
+  customBtn.click()
+  const opened = await waitFor(
+    'custom-layout-popover-open',
+    () => document.querySelector('.custom-layout-popover') !== null,
+    4000,
+    40
+  )
+  return opened ? document.querySelector<HTMLElement>('.custom-layout-popover') : null
+}
+
+async function closeCustomLayoutPopover(waitFor: AutotestContext['waitFor']): Promise<void> {
+  if (!document.querySelector('.custom-layout-popover')) return
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  await waitFor(
+    'custom-layout-popover-close',
+    () => document.querySelector('.custom-layout-popover') === null,
+    2500,
+    30
+  )
+}
+
+async function openCustomLayoutCreateEditor(
+  waitFor: AutotestContext['waitFor']
+): Promise<HTMLElement | null> {
+  const popover = await openCustomLayoutPopover(waitFor)
+  if (!popover) return null
+  if (!document.querySelector('.custom-layout-editor')) {
+    const createBtn = document.querySelector<HTMLButtonElement>('.custom-layout-popover-create')
+    createBtn?.click()
+  }
+  const editorReady = await waitFor(
+    'custom-layout-editor-open',
+    () => document.querySelector('.custom-layout-editor') !== null,
+    3000,
+    30
+  )
+  return editorReady ? document.querySelector<HTMLElement>('.custom-layout-editor') : null
+}
+
+async function deleteCustomLayoutPresetByName(
+  presetName: string,
+  waitFor: AutotestContext['waitFor'],
+  sleep: AutotestContext['sleep']
+): Promise<boolean> {
+  await closeCustomLayoutPopover(waitFor)
+  const popover = await openCustomLayoutPopover(waitFor)
+  if (!popover) return false
+  if (document.querySelector('.custom-layout-editor')) {
+    const cancelBtn = document.querySelector<HTMLButtonElement>('.custom-layout-editor-actions-end .custom-layout-editor-secondary')
+    cancelBtn?.click()
+    await waitFor('custom-layout-back-to-list', () => document.querySelector('.custom-layout-popover-list') !== null, 2000, 30)
+  }
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('.custom-layout-popover-item'))
+  const row = rows.find((item) => item.querySelector('.custom-layout-popover-item-name')?.textContent?.trim() === presetName)
+  if (!row) {
+    await closeCustomLayoutPopover(waitFor)
+    return false
+  }
+  row.querySelector<HTMLButtonElement>('.custom-layout-popover-item-menu')?.click()
+  const menuOpen = await waitFor(
+    'custom-layout-row-menu-delete',
+    () => row.querySelector('.custom-layout-popover-menu-danger') !== null,
+    2000,
+    25
+  )
+  if (!menuOpen) {
+    await closeCustomLayoutPopover(waitFor)
+    return false
+  }
+  row.querySelector<HTMLButtonElement>('.custom-layout-popover-menu-danger')?.click()
+  await sleep(120)
+  await closeCustomLayoutPopover(waitFor)
+  return true
+}
+
+async function runCustomLayoutOrientationAssertions(
+  ctx: AutotestContext,
+  record: (name: string, ok: boolean, detail?: Record<string, unknown>) => void
+): Promise<void> {
+  const { sleep, waitFor } = ctx
+  const TEST_PRESET_NAME = 'Autotest Portrait 2x4'
+  const appDebug = window.__onwardAppDebug
+  const originalTabId = appDebug?.getActiveTabId() ?? null
+  let tempTabId: string | null = null
+  const promptToggle = findPromptToggleButton()
+  let promptOpenedForCheck = false
+
+  try {
+    // ── TLM-22: Header segmented toggle & window aspect-ratio default (2A + 3A) ──
+    const editor = await openCustomLayoutCreateEditor(waitFor)
+    const toggle = document.querySelector<HTMLElement>('[data-testid="custom-layout-orientation-toggle"]')
+    const landscapeBtn = document.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-landscape"]')
+    const portraitBtn = document.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-portrait"]')
+    const gridEl = document.querySelector<HTMLElement>('.custom-layout-editor-grid')
+
+    const expectedDefault = window.innerHeight > window.innerWidth ? 'portrait' : 'landscape'
+    const actualDefault = gridEl?.dataset.orientation ?? null
+    const editorRect = editor?.getBoundingClientRect()
+    const landscapeFits = Boolean(landscapeBtn && editorRect && buttonFitsSingleLine(landscapeBtn, editorRect))
+    const portraitFits = Boolean(portraitBtn && editorRect && buttonFitsSingleLine(portraitBtn, editorRect))
+    const defaultPressedOk = expectedDefault === 'portrait'
+      ? portraitBtn?.getAttribute('aria-pressed') === 'true' && landscapeBtn?.getAttribute('aria-pressed') === 'false'
+      : landscapeBtn?.getAttribute('aria-pressed') === 'true' && portraitBtn?.getAttribute('aria-pressed') === 'false'
+
+    const tlm22Ok = Boolean(
+      editor &&
+      toggle &&
+      landscapeBtn &&
+      portraitBtn &&
+      gridEl &&
+      actualDefault === expectedDefault &&
+      defaultPressedOk &&
+      landscapeFits &&
+      portraitFits
+    )
+    record('TLM-22-custom-layout-orientation-toggle-and-default', tlm22Ok, {
+      windowSize: { width: window.innerWidth, height: window.innerHeight },
+      expectedDefault,
+      actualDefault,
+      defaultPressedOk,
+      landscapeFits,
+      portraitFits,
+      landscapeLabel: landscapeBtn?.textContent?.trim() ?? null,
+      portraitLabel: portraitBtn?.textContent?.trim() ?? null
+    })
+
+    if (!tlm22Ok || !gridEl || !landscapeBtn || !portraitBtn) {
+      record('TLM-23-custom-layout-transpose-roundtrip-and-portrait-bounds', false, { reason: 'tlm22-precondition-failed' })
+      record('TLM-24-custom-layout-portrait-save-thumbnail-grid-selector-and-edit', false, { reason: 'tlm22-precondition-failed' })
+      record('TLM-25-custom-layout-orientation-bilingual-i18n', false, { reason: 'tlm22-precondition-failed' })
+      return
+    }
+
+    // ── TLM-23: Lossless transpose round-trip (N=5 flips) & portrait bounds/clamping (1A + 4A) ──
+    if (gridEl.dataset.orientation !== 'landscape') {
+      landscapeBtn.click()
+      await waitFor('tlm23-landscape-ready', () => gridEl.dataset.orientation === 'landscape', 2000, 25)
+    }
+
+    // Draw 3 regions covering all 8 atoms of the 4x2 landscape grid:
+    //   Task 1: (row 1..2, col 1..2) -> transpose: (row 1..2, col 1..2)
+    //   Task 2: (row 1..1, col 3..4) -> transpose: (row 3..4, col 1..1)
+    //   Task 3: (row 2..2, col 3..4) -> transpose: (row 3..4, col 2..2)
+    await dragDrawEditorRegion(gridEl, 1, 1, 2, 2, 101)
+    await dragDrawEditorRegion(gridEl, 1, 3, 1, 4, 102)
+    await dragDrawEditorRegion(gridEl, 2, 3, 2, 4, 103)
+
+    const drawnCountOk = await waitFor(
+      'tlm23-three-cells-drawn',
+      () => document.querySelectorAll('.custom-layout-editor-cell').length === 3,
+      2500,
+      25
+    )
+    const drawnEls = Array.from(document.querySelectorAll<HTMLElement>('.custom-layout-editor-cell'))
+    const assign1 = drawnEls[0] ? await assignEditorCellTaskIndex(drawnEls[0], 1, waitFor) : false
+    const assign2 = drawnEls[1] ? await assignEditorCellTaskIndex(drawnEls[1], 2, waitFor) : false
+    const assign3 = drawnEls[2] ? await assignEditorCellTaskIndex(drawnEls[2], 3, waitFor) : false
+
+    const expectedLandscape: EditorCellSnapshot[] = [
+      { taskIndex: 1, rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 2 },
+      { taskIndex: 2, rowStart: 1, rowSpan: 1, colStart: 3, colSpan: 2 },
+      { taskIndex: 3, rowStart: 2, rowSpan: 1, colStart: 3, colSpan: 2 }
+    ]
+    const expectedPortrait: EditorCellSnapshot[] = [
+      { taskIndex: 1, rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 2 },
+      { taskIndex: 2, rowStart: 3, rowSpan: 2, colStart: 1, colSpan: 1 },
+      { taskIndex: 3, rowStart: 3, rowSpan: 2, colStart: 2, colSpan: 1 }
+    ]
+
+    const landscapeSeed = readEditorCells()
+    const seedMatches = JSON.stringify(landscapeSeed) === JSON.stringify(expectedLandscape)
+    let flipCyclesPassed = 0
+    let lastPortraitMetrics: Record<string, unknown> = {}
+
+    for (let trial = 0; trial < 5; trial += 1) {
+      portraitBtn.click()
+      const flippedPortrait = await waitFor(
+        `tlm23-portrait-${trial}`,
+        () => gridEl.dataset.orientation === 'portrait' && gridEl.dataset.rows === '4' && gridEl.dataset.cols === '2',
+        2000,
+        25
+      )
+      await paintTurns(2)
+      const portraitSnap = readEditorCells()
+      const portraitRect = gridEl.getBoundingClientRect()
+      const popoverRect = document.querySelector<HTMLElement>('.custom-layout-popover')?.getBoundingClientRect()
+      const portraitBoundsOk =
+        portraitRect.width >= 130 &&
+        portraitRect.width <= 180 &&
+        portraitRect.height >= 260 &&
+        portraitRect.height <= 360 &&
+        portraitRect.height > portraitRect.width * 1.6
+      const popoverClampedOk = Boolean(
+        popoverRect &&
+        popoverRect.top >= 0 &&
+        popoverRect.bottom <= window.innerHeight + 1
+      )
+      const portraitSnapOk = JSON.stringify(portraitSnap) === JSON.stringify(expectedPortrait)
+      lastPortraitMetrics = {
+        gridWidth: Math.round(portraitRect.width),
+        gridHeight: Math.round(portraitRect.height),
+        popoverTop: popoverRect ? Math.round(popoverRect.top) : null,
+        popoverBottom: popoverRect ? Math.round(popoverRect.bottom) : null,
+        windowHeight: window.innerHeight,
+        portraitBoundsOk,
+        popoverClampedOk,
+        portraitSnapOk
+      }
+
+      landscapeBtn.click()
+      const flippedBack = await waitFor(
+        `tlm23-landscape-back-${trial}`,
+        () => gridEl.dataset.orientation === 'landscape' && gridEl.dataset.rows === '2' && gridEl.dataset.cols === '4',
+        2000,
+        25
+      )
+      await paintTurns(2)
+      const backSnap = readEditorCells()
+      const roundtripOk = JSON.stringify(backSnap) === JSON.stringify(expectedLandscape)
+
+      if (flippedPortrait && portraitSnapOk && portraitBoundsOk && popoverClampedOk && flippedBack && roundtripOk) {
+        flipCyclesPassed += 1
+      }
+    }
+
+    const tlm23Ok = drawnCountOk && assign1 && assign2 && assign3 && seedMatches && flipCyclesPassed === 5
+    record('TLM-23-custom-layout-transpose-roundtrip-and-portrait-bounds', tlm23Ok, {
+      drawnCountOk,
+      assigned: [assign1, assign2, assign3],
+      seedMatches,
+      flipCyclesPassed,
+      trials: 5,
+      lastPortraitMetrics
+    })
+
+    // ── TLM-24: Save portrait 2x4, verify thumbnail, TerminalGrid 2x4, PromptSender mirror, Edit flip ──
+    await closeCustomLayoutPopover(waitFor)
+    if (appDebug) {
+      const beforeTabIds = appDebug.getTabIds()
+      const created = appDebug.createTab()
+      if (created === 'pending') {
+        await waitFor(
+          'tlm24-temp-tab-ready',
+          () => {
+            const ids = appDebug.getTabIds()
+            const active = appDebug.getActiveTabId()
+            return ids.length > beforeTabIds.length && Boolean(active && !beforeTabIds.includes(active))
+          },
+          5000,
+          50
+        )
+        const afterIds = appDebug.getTabIds()
+        tempTabId = afterIds.find((id) => !beforeTabIds.includes(id)) ?? null
+        await sleep(250)
+      }
+    }
+
+    const createEditor = await openCustomLayoutCreateEditor(waitFor)
+    const createGrid = createEditor?.querySelector<HTMLElement>('.custom-layout-editor-grid') ?? null
+    const createLandscapeBtn = createEditor?.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-landscape"]') ?? null
+    const createPortraitBtn = createEditor?.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-portrait"]') ?? null
+    const nameInput = createEditor?.querySelector<HTMLInputElement>('.custom-layout-editor-name') ?? null
+    const saveBtn = createEditor?.querySelector<HTMLButtonElement>('.custom-layout-editor-primary') ?? null
+
+    let tlm24Detail: Record<string, unknown> = {}
+    let tlm24Ok = false
+
+    if (createEditor && createGrid && createLandscapeBtn && createPortraitBtn && nameInput && saveBtn) {
+      if (createGrid.dataset.orientation !== 'landscape') {
+        createLandscapeBtn.click()
+        await waitFor('tlm24-create-landscape', () => createGrid.dataset.orientation === 'landscape', 2000, 25)
+      }
+      await dragDrawEditorRegion(createGrid, 1, 1, 2, 2, 201)
+      await dragDrawEditorRegion(createGrid, 1, 3, 1, 4, 202)
+      await dragDrawEditorRegion(createGrid, 2, 3, 2, 4, 203)
+      await waitFor('tlm24-three-cells', () => document.querySelectorAll('.custom-layout-editor-cell').length === 3, 2500, 25)
+      const cellsToAssign = Array.from(document.querySelectorAll<HTMLElement>('.custom-layout-editor-cell'))
+      await assignEditorCellTaskIndex(cellsToAssign[0], 1, waitFor)
+      await assignEditorCellTaskIndex(cellsToAssign[1], 2, waitFor)
+      await assignEditorCellTaskIndex(cellsToAssign[2], 3, waitFor)
+
+      createPortraitBtn.click()
+      await waitFor('tlm24-create-portrait', () => createGrid.dataset.orientation === 'portrait', 2000, 25)
+      setNativeInputValue(nameInput, TEST_PRESET_NAME)
+      await paintTurns(2)
+
+      const saveEnabledBeforeCreate = !saveBtn.disabled
+      saveBtn.click()
+
+      const gridAppliedPortrait = await waitFor(
+        'tlm24-grid-applied-portrait',
+        () => {
+          const g = visibleGridEl()
+          return (
+            g?.getAttribute('data-layout') === 'custom' &&
+            g?.getAttribute('data-custom-orientation') === 'portrait' &&
+            gridCells().length === 3
+          )
+        },
+        15000,
+        80
+      )
+      await paintTurns(2)
+      const appliedGrid = visibleGridEl()
+      const appliedStyle = appliedGrid ? window.getComputedStyle(appliedGrid) : null
+      const portraitGridCols = appliedStyle ? countComputedTracks(appliedStyle.gridTemplateColumns) : 0
+      const portraitGridRows = appliedStyle ? countComputedTracks(appliedStyle.gridTemplateRows) : 0
+      const gridTracksPortraitOk = portraitGridCols === 2 && portraitGridRows === 4
+
+      // Verify Prompt Sender Task selector mirrors 2x4 portrait without clipping.
+      if (!getVisiblePromptNotebook() && promptToggle) {
+        promptToggle.click()
+        promptOpenedForCheck = await waitFor('tlm24-prompt-open', () => getVisiblePromptNotebook() !== null, 3000, 40)
+      }
+      const selectorPortraitOk = await waitFor(
+        'tlm24-selector-portrait',
+        () => {
+          const layout = window.__onwardPromptSenderDebug?.getGridLayout()
+          return layout?.layoutKind === 'custom' && layout.columns === 2 && layout.rows === 4 && layout.slots.length === 3
+        },
+        6000,
+        60
+      )
+      const selectorPortrait = window.__onwardPromptSenderDebug?.getGridLayout() ?? null
+      const selectorListEl = getVisiblePromptNotebook()?.querySelector<HTMLElement>('.prompt-sender-terminals') ?? null
+      const selectorCards = Array.from(selectorListEl?.querySelectorAll<HTMLElement>('.prompt-sender-terminal') ?? [])
+      const selectorDomOk =
+        selectorCards.length === 3 &&
+        selectorCards.every((card) => {
+          const r = card.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }) &&
+        Boolean(selectorListEl && selectorListEl.scrollWidth <= selectorListEl.clientWidth + 1)
+
+      if (promptOpenedForCheck && promptToggle) {
+        promptToggle.click()
+        await waitFor('tlm24-prompt-closed', () => getVisiblePromptNotebook() === null, 3000, 40)
+        promptOpenedForCheck = false
+      }
+
+      // Re-open Custom Layout Popover list and verify proportional portrait thumbnail.
+      const listPopover = await openCustomLayoutPopover(waitFor)
+      const savedRow = Array.from(listPopover?.querySelectorAll<HTMLElement>('.custom-layout-popover-item') ?? [])
+        .find((row) => row.querySelector('.custom-layout-popover-item-name')?.textContent?.trim() === TEST_PRESET_NAME) ?? null
+      const thumbEl = savedRow?.querySelector<HTMLElement>('.custom-layout-thumbnail') ?? null
+      const thumbRect = thumbEl?.getBoundingClientRect()
+      const thumbnailPortraitOk = Boolean(
+        savedRow?.dataset.orientation === 'portrait' &&
+        thumbEl?.dataset.orientation === 'portrait' &&
+        thumbRect &&
+        thumbRect.height > thumbRect.width
+      )
+
+      // Open Edit on saved portrait preset -> initializes in portrait -> orientation-only flip to landscape saves cleanly!
+      let editInitPortraitOk = false
+      let editFlipToLandscapeSaveEnabled = false
+      let editAppliedLandscapeOk = false
+      let landscapeGridCols = 0
+      let landscapeGridRows = 0
+      if (savedRow) {
+        savedRow.querySelector<HTMLButtonElement>('.custom-layout-popover-item-menu')?.click()
+        await waitFor('tlm24-edit-menu-open', () => savedRow.querySelector('.custom-layout-popover-menu') !== null, 2000, 25)
+        const editBtn = savedRow.querySelector<HTMLButtonElement>('.custom-layout-popover-menu button')
+        editBtn?.click()
+        const editReady = await waitFor(
+          'tlm24-edit-editor-ready',
+          () => document.querySelector('.custom-layout-editor') !== null,
+          2500,
+          25
+        )
+        if (editReady) {
+          const editGrid = document.querySelector<HTMLElement>('.custom-layout-editor-grid')
+          const editPortraitBtn = document.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-portrait"]')
+          const editLandscapeBtn = document.querySelector<HTMLButtonElement>('[data-testid="custom-layout-orientation-landscape"]')
+          const editSaveBtn = document.querySelector<HTMLButtonElement>('.custom-layout-editor-primary')
+          editInitPortraitOk = Boolean(
+            editGrid?.dataset.orientation === 'portrait' &&
+            editPortraitBtn?.getAttribute('aria-pressed') === 'true' &&
+            document.querySelectorAll('.custom-layout-editor-cell').length === 3
+          )
+          editLandscapeBtn?.click()
+          await waitFor('tlm24-edit-flipped-landscape', () => editGrid?.dataset.orientation === 'landscape', 2000, 25)
+          await paintTurns(2)
+          editFlipToLandscapeSaveEnabled = Boolean(editSaveBtn && !editSaveBtn.disabled)
+          editSaveBtn?.click()
+          editAppliedLandscapeOk = await waitFor(
+            'tlm24-edit-applied-landscape',
+            () => {
+              const g = visibleGridEl()
+              const sel = window.__onwardPromptSenderDebug?.getGridLayout()
+              return (
+                g?.getAttribute('data-layout') === 'custom' &&
+                g?.getAttribute('data-custom-orientation') === 'landscape' &&
+                sel?.columns === 4 &&
+                sel?.rows === 2
+              )
+            },
+            6000,
+            60
+          )
+          const postEditGrid = visibleGridEl()
+          const postEditStyle = postEditGrid ? window.getComputedStyle(postEditGrid) : null
+          landscapeGridCols = postEditStyle ? countComputedTracks(postEditStyle.gridTemplateColumns) : 0
+          landscapeGridRows = postEditStyle ? countComputedTracks(postEditStyle.gridTemplateRows) : 0
+        }
+      }
+
+      const presetDeleted = await deleteCustomLayoutPresetByName(TEST_PRESET_NAME, waitFor, sleep)
+
+      tlm24Ok =
+        saveEnabledBeforeCreate &&
+        gridAppliedPortrait &&
+        gridTracksPortraitOk &&
+        selectorPortraitOk &&
+        selectorDomOk &&
+        thumbnailPortraitOk &&
+        editInitPortraitOk &&
+        editFlipToLandscapeSaveEnabled &&
+        editAppliedLandscapeOk &&
+        landscapeGridCols === 4 &&
+        landscapeGridRows === 2 &&
+        presetDeleted
+
+      tlm24Detail = {
+        saveEnabledBeforeCreate,
+        gridAppliedPortrait,
+        portraitGrid: { cols: portraitGridCols, rows: portraitGridRows },
+        selectorPortrait: selectorPortrait ? { cols: selectorPortrait.columns, rows: selectorPortrait.rows, slots: selectorPortrait.slots.length } : null,
+        selectorDomOk,
+        thumbnailPortraitOk,
+        thumbRect: thumbRect ? { width: Math.round(thumbRect.width), height: Math.round(thumbRect.height) } : null,
+        editInitPortraitOk,
+        editFlipToLandscapeSaveEnabled,
+        editAppliedLandscapeOk,
+        landscapeGrid: { cols: landscapeGridCols, rows: landscapeGridRows },
+        presetDeleted
+      }
+    } else {
+      tlm24Detail = { reason: 'create-editor-controls-missing' }
+    }
+
+    record('TLM-24-custom-layout-portrait-save-thumbnail-grid-selector-and-edit', tlm24Ok, tlm24Detail)
+
+    // ── TLM-25: Bilingual i18n (en & zh-CN) toggle labels & single-line non-clipped bounds ──
+    const projectEditorApi = window.__onwardProjectEditorDebug
+    const originalLocale = projectEditorApi?.getLocaleForAutotest?.() ?? 'en'
+    const enT = createTranslator('en')
+    const zhT = createTranslator('zh-CN')
+    let enOk = false
+    let zhOk = false
+    let enSnapshot: Record<string, unknown> = {}
+    let zhSnapshot: Record<string, unknown> = {}
+
+    try {
+      const i18nEditor = await openCustomLayoutCreateEditor(waitFor)
+      if (i18nEditor && projectEditorApi?.setLocaleForAutotest) {
+        const checkLocale = async (
+          locale: 'en' | 'zh-CN',
+          translator: ReturnType<typeof createTranslator>
+        ) => {
+          projectEditorApi.setLocaleForAutotest!(locale)
+          const expectedLandscapeLabel = translator('sidebar.layout.custom.editor.orientation.landscape')
+          const expectedPortraitLabel = translator('sidebar.layout.custom.editor.orientation.portrait')
+          const expectedSaveLabel = translator('sidebar.layout.custom.editor.save')
+
+          const matched = await waitFor(
+            `tlm25-locale-${locale}`,
+            () => {
+              const lBtn = document.querySelector<HTMLElement>('[data-testid="custom-layout-orientation-landscape"]')
+              const pBtn = document.querySelector<HTMLElement>('[data-testid="custom-layout-orientation-portrait"]')
+              const sBtn = document.querySelector<HTMLElement>('.custom-layout-editor-primary')
+              return (
+                lBtn?.textContent?.trim() === expectedLandscapeLabel &&
+                pBtn?.textContent?.trim() === expectedPortraitLabel &&
+                sBtn?.textContent?.trim() === expectedSaveLabel
+              )
+            },
+            4000,
+            40
+          )
+          await paintTurns(2)
+          const edRect = i18nEditor.getBoundingClientRect()
+          const lBtn = document.querySelector<HTMLElement>('[data-testid="custom-layout-orientation-landscape"]')
+          const pBtn = document.querySelector<HTMLElement>('[data-testid="custom-layout-orientation-portrait"]')
+          const sBtn = document.querySelector<HTMLElement>('.custom-layout-editor-primary')
+          const lFits = Boolean(lBtn && buttonFitsSingleLine(lBtn, edRect))
+          const pFits = Boolean(pBtn && buttonFitsSingleLine(pBtn, edRect))
+          const sFits = Boolean(sBtn && buttonFitsSingleLine(sBtn, edRect))
+          return {
+            ok: matched && lFits && pFits && sFits,
+            matched,
+            lFits,
+            pFits,
+            sFits,
+            labels: {
+              landscape: lBtn?.textContent?.trim() ?? null,
+              portrait: pBtn?.textContent?.trim() ?? null,
+              save: sBtn?.textContent?.trim() ?? null
+            }
+          }
+        }
+
+        const enRes = await checkLocale('en', enT)
+        enOk = enRes.ok
+        enSnapshot = enRes
+
+        const zhRes = await checkLocale('zh-CN', zhT)
+        zhOk = zhRes.ok
+        zhSnapshot = zhRes
+      }
+    } finally {
+      projectEditorApi?.setLocaleForAutotest?.(originalLocale)
+      await sleep(60)
+      await closeCustomLayoutPopover(waitFor)
+    }
+
+    record('TLM-25-custom-layout-orientation-bilingual-i18n', enOk && zhOk, {
+      hasLocaleSetter: typeof projectEditorApi?.setLocaleForAutotest === 'function',
+      en: enSnapshot,
+      zhCN: zhSnapshot
+    })
+  } finally {
+    await closeCustomLayoutPopover(waitFor)
+    if (promptOpenedForCheck && promptToggle && getVisiblePromptNotebook()) {
+      promptToggle.click()
+      await sleep(80)
+    }
+    if (tempTabId && appDebug) {
+      if (originalTabId) {
+        appDebug.switchToTabById(originalTabId)
+        await sleep(100)
+      }
+      appDebug.closeTabByIdForAutotest(tempTabId)
+      await sleep(150)
+    }
+  }
 }

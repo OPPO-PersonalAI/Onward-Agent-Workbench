@@ -30,27 +30,38 @@ export interface PromptStore {
 export type PresetCount = 1 | 2 | 4 | 6 | 8
 
 /**
- * Custom layout cell — a rectangular Task footprint inside the 2 (rows) x
- * 4 (cols) atomic grid. Coordinates are 1-based; rowSpan/colSpan are
- * inclusive spans. The set of cells in a preset must:
+ * Orientation of the 8-atom custom layout grid:
+ *  - 'landscape': 4 columns x 2 rows (default, backward-compatible when omitted)
+ *  - 'portrait':  2 columns x 4 rows
+ */
+export type CustomLayoutOrientation = 'landscape' | 'portrait'
+
+/**
+ * Custom layout cell — a rectangular Task footprint inside the 8-atom
+ * custom grid (2 rows x 4 cols for landscape, 4 rows x 2 cols for portrait).
+ * Coordinates are 1-based; rowSpan/colSpan are inclusive spans. The set of
+ * cells in a preset must:
+ *  - stay inside the orientation's (rows x cols) bounds
  *  - be pairwise non-overlapping
- *  - completely cover the 2x4 grid (8 atomic cells, no gaps)
+ *  - completely cover all 8 atomic cells (no gaps)
  * Validation lives in src/utils/custom-layout-validator.ts.
  */
 export interface CustomLayoutCell {
-  rowStart: 1 | 2
-  rowSpan: 1 | 2
+  rowStart: 1 | 2 | 3 | 4
+  rowSpan: 1 | 2 | 3 | 4
   colStart: 1 | 2 | 3 | 4
   colSpan: 1 | 2 | 3 | 4
 }
 
 /**
  * Saved custom layout preset shared globally across all tabs.
+ * Legacy presets persisted without `orientation` default to 'landscape'.
  */
 export interface CustomLayoutPreset {
   id: string
   name: string
   cells: CustomLayoutCell[]
+  orientation?: CustomLayoutOrientation
   createdAt: number
 }
 

@@ -34,10 +34,17 @@ import {
 import {
   CUSTOM_GRID_COLS,
   CUSTOM_GRID_ROWS,
+  getCustomLayoutGridDimensions,
   resolveLayout,
+  transposeCustomLayoutCells,
   type ResolvedLayout
 } from '../../src/utils/layout-mode.ts'
-import type { CustomLayoutCell, CustomLayoutPreset, PresetCount } from '../../src/types/prompt.ts'
+import type {
+  CustomLayoutCell,
+  CustomLayoutOrientation,
+  CustomLayoutPreset,
+  PresetCount
+} from '../../src/types/prompt.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..')
@@ -49,12 +56,19 @@ function preset(count: PresetCount): ResolvedLayout {
   return { kind: 'preset', count, effectiveCount: count }
 }
 
-function custom(cells: CustomLayoutCell[]): ResolvedLayout {
+function custom(
+  cells: CustomLayoutCell[],
+  orientation: CustomLayoutOrientation = 'landscape'
+): ResolvedLayout {
+  const { rows, cols } = getCustomLayoutGridDimensions(orientation)
   return {
     kind: 'custom',
     effectiveCount: cells.length,
     presetId: 'p1',
     presetName: 'Test preset',
+    orientation,
+    rows,
+    columns: cols,
     cells
   }
 }
@@ -79,17 +93,31 @@ function countTracks(value: string): number {
   return value.trim().split(/\s+/).filter(Boolean).length
 }
 
-/** Read the column / row track counts a `[data-layout="X"]` rule declares. */
-function readLayoutRule(css: string, layoutAttr: string): { columns: number; rows: number } {
+/** Read the column / row track counts a `.terminal-grid[data-layout="X"]` rule declares. */
+function readLayoutRule(
+  css: string,
+  layoutAttr: string,
+  extraSelector = ''
+): { columns: number; rows: number } {
+  const escapedExtra = extraSelector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const ruleMatch = new RegExp(
-    `\\.terminal-grid\\[data-layout="${layoutAttr}"\\]\\s*\\{([^}]*)\\}`
+    `\\.terminal-grid\\[data-layout="${layoutAttr}"\\]${escapedExtra}\\s*\\{([^}]*)\\}`
   ).exec(css)
-  assert.ok(ruleMatch, `TerminalGrid.css has no rule for [data-layout="${layoutAttr}"]`)
+  assert.ok(
+    ruleMatch,
+    `TerminalGrid.css has no rule for [data-layout="${layoutAttr}"]${extraSelector}`
+  )
   const body = ruleMatch![1]
   const columnsMatch = /grid-template-columns:\s*([^;]+);/.exec(body)
   const rowsMatch = /grid-template-rows:\s*([^;]+);/.exec(body)
-  assert.ok(columnsMatch, `[data-layout="${layoutAttr}"] declares no grid-template-columns`)
-  assert.ok(rowsMatch, `[data-layout="${layoutAttr}"] declares no grid-template-rows`)
+  assert.ok(
+    columnsMatch,
+    `[data-layout="${layoutAttr}"]${extraSelector} declares no grid-template-columns`
+  )
+  assert.ok(
+    rowsMatch,
+    `[data-layout="${layoutAttr}"]${extraSelector} declares no grid-template-rows`
+  )
   return { columns: countTracks(columnsMatch![1]), rows: countTracks(rowsMatch![1]) }
 }
 
@@ -111,15 +139,31 @@ test('TSG-U-01 preset track counts match the real TerminalGrid CSS', () => {
   }
 })
 
-test('TSG-U-02 custom mesh size matches the real TerminalGrid CSS', () => {
+test('TSG-U-02 custom mesh sizes (landscape 4x2 and portrait 2x4) match the real TerminalGrid CSS', () => {
   const css = readFileSync(TERMINAL_GRID_CSS, 'utf8')
-  const fromCss = readLayoutRule(css, 'custom')
-  assert.equal(fromCss.columns, CUSTOM_GRID_COLS)
-  assert.equal(fromCss.rows, CUSTOM_GRID_ROWS)
+  const landscapeCss = readLayoutRule(css, 'custom')
+  assert.equal(landscapeCss.columns, CUSTOM_GRID_COLS)
+  assert.equal(landscapeCss.rows, CUSTOM_GRID_ROWS)
 
-  const geometry = getTaskSelectorGeometry(custom(L_SHAPED_CELLS), L_SHAPED_CELLS.length)
-  assert.equal(geometry.columns, fromCss.columns)
-  assert.equal(geometry.rows, fromCss.rows)
+  const landscapeGeometry = getTaskSelectorGeometry(
+    custom(L_SHAPED_CELLS, 'landscape'),
+    L_SHAPED_CELLS.length
+  )
+  assert.equal(landscapeGeometry.columns, landscapeCss.columns)
+  assert.equal(landscapeGeometry.rows, landscapeCss.rows)
+
+  const portraitCss = readLayoutRule(css, 'custom', '[data-custom-orientation="portrait"]')
+  const portraitDims = getCustomLayoutGridDimensions('portrait')
+  assert.equal(portraitCss.columns, portraitDims.cols)
+  assert.equal(portraitCss.rows, portraitDims.rows)
+
+  const portraitCells = transposeCustomLayoutCells(L_SHAPED_CELLS)
+  const portraitGeometry = getTaskSelectorGeometry(
+    custom(portraitCells, 'portrait'),
+    portraitCells.length
+  )
+  assert.equal(portraitGeometry.columns, portraitCss.columns)
+  assert.equal(portraitGeometry.rows, portraitCss.rows)
 })
 
 // ───────────────────────── Preset mapping ─────────────────────────
@@ -265,4 +309,46 @@ test('TSG-U-17 a non-finite Task count is treated as zero rather than crashing t
   const geometry = getTaskSelectorGeometry(preset(4), Number.NaN)
   assert.equal(geometry.slots.length, 0)
   assert.equal(geometry.columns, 2)
+})
+
+// ───────────────────────── Portrait custom layouts ─────────────────────────
+
+test('TSG-U-18 portrait custom cells pass through on a 2x4 mesh', () => {
+  const portraitCells = transposeCustomLayoutCells(L_SHAPED_CELLS)
+  const geometry = getTaskSelectorGeometry(custom(portraitCells, 'portrait'), 3)
+  assert.equal(geometry.columns, 2)
+  assert.equal(geometry.rows, 4)
+  assert.deepEqual(geometry.slots, [
+    { colStart: 1, colSpan: 2, rowStart: 1, rowSpan: 2 },
+    { colStart: 1, colSpan: 1, rowStart: 3, rowSpan: 2 },
+    { colStart: 2, colSpan: 1, rowStart: 3, rowSpan: 2 }
+  ])
+})
+
+test('TSG-U-19 portrait custom surplus Tasks compute extra rows over 2 columns', () => {
+  const portraitCells = transposeCustomLayoutCells(L_SHAPED_CELLS)
+  // 3 surplus Tasks across a 2-column portrait mesh -> ceil(3 / 2) = 2 extra rows.
+  const geometry = getTaskSelectorGeometry(custom(portraitCells, 'portrait'), 6)
+  assert.equal(geometry.columns, 2)
+  assert.equal(geometry.rows, 4 + 2)
+  assert.equal(geometry.slots.length, 3)
+})
+
+test('TSG-U-20 resolveLayout feeds portrait tracks into getTaskSelectorGeometry with distinct signature', () => {
+  const portraitCells = transposeCustomLayoutCells(L_SHAPED_CELLS)
+  const presets: CustomLayoutPreset[] = [
+    { id: 'land', name: 'Land', cells: L_SHAPED_CELLS, orientation: 'landscape', createdAt: 1 },
+    { id: 'port', name: 'Port', cells: portraitCells, orientation: 'portrait', createdAt: 2 }
+  ]
+  const resolvedLand = resolveLayout({ kind: 'custom', presetId: 'land' }, presets)
+  const resolvedPort = resolveLayout({ kind: 'custom', presetId: 'port' }, presets)
+  const geoLand = getTaskSelectorGeometry(resolvedLand, 3)
+  const geoPort = getTaskSelectorGeometry(resolvedPort, 3)
+
+  assert.deepEqual({ columns: geoLand.columns, rows: geoLand.rows }, { columns: 4, rows: 2 })
+  assert.deepEqual({ columns: geoPort.columns, rows: geoPort.rows }, { columns: 2, rows: 4 })
+  assert.notEqual(
+    taskSelectorGeometrySignature(geoLand),
+    taskSelectorGeometrySignature(geoPort)
+  )
 })

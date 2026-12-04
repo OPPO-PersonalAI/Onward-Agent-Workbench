@@ -2371,7 +2371,7 @@ export const TerminalGrid = memo(function TerminalGrid({
     if (resolvedDisplayLayout.kind === 'preset') {
       return `preset:${resolvedDisplayLayout.count}`
     }
-    return `custom:${resolvedDisplayLayout.cells
+    return `custom:${resolvedDisplayLayout.orientation}:${resolvedDisplayLayout.cells
       .map(c => `${c.rowStart}-${c.rowSpan}-${c.colStart}-${c.colSpan}`)
       .join('|')}`
   }, [resolvedDisplayLayout])
@@ -3715,6 +3715,7 @@ export const TerminalGrid = memo(function TerminalGrid({
             rearrange.state.draggingIndex !== null ? 'is-dragging' : ''
           ].filter(Boolean).join(' ')}
           data-layout={layoutDataAttr(displayLayoutMode)}
+          data-custom-orientation={resolvedDisplayLayout.kind === 'custom' ? resolvedDisplayLayout.orientation : undefined}
           data-rearranging={rearrangeActive ? 'true' : undefined}
         >
           {visibleTerminals.map((termInfo, index) => {

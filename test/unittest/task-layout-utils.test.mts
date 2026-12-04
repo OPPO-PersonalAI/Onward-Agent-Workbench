@@ -21,23 +21,45 @@ import assert from 'node:assert/strict'
 
 import {
   DEFAULT_LAYOUT_MODE,
+  DEFAULT_CUSTOM_LAYOUT_ORIENTATION,
   PRESET_COUNTS,
   CUSTOM_GRID_TOTAL_CELLS,
+  getCustomLayoutGridDimensions,
+  getDefaultCustomLayoutOrientation,
   getEffectiveCount,
+  isCustomLayoutOrientation,
   isPresetCount,
   isSameLayoutMode,
   layoutDataAttr,
   layoutModeKey,
   migrateLayoutMode,
-  resolveLayout
+  normalizeCustomLayoutOrientation,
+  resolveLayout,
+  transposeCustomLayoutCell,
+  transposeCustomLayoutCells
 } from '../../src/utils/layout-mode.ts'
 import { validateCustomLayout, isValidCustomLayoutCells } from '../../src/utils/custom-layout-validator.ts'
-import type { CustomLayoutCell, CustomLayoutPreset, LayoutMode } from '../../src/types/prompt.ts'
+import type {
+  CustomLayoutCell,
+  CustomLayoutOrientation,
+  CustomLayoutPreset,
+  LayoutMode
+} from '../../src/types/prompt.ts'
 
 const noPresets: readonly CustomLayoutPreset[] = []
 
-function preset(id: string, cells: CustomLayoutCell[]): CustomLayoutPreset {
-  return { id, name: id, cells, createdAt: 1 }
+function preset(
+  id: string,
+  cells: CustomLayoutCell[],
+  orientation?: CustomLayoutOrientation
+): CustomLayoutPreset {
+  return {
+    id,
+    name: id,
+    cells,
+    ...(orientation !== undefined ? { orientation } : {}),
+    createdAt: 1
+  }
 }
 
 // ─────────────── PRESET_COUNTS / DEFAULT_LAYOUT_MODE ───────────────
@@ -222,8 +244,8 @@ test('TLM-U-37 isValidCustomLayoutCells rejects malformed shapes and bad coverag
 
 test('TLM-U-40 spec example: col1 vertical bar + col2 split + col3 vertical bar + col4 split is valid', () => {
   // First column joined top+bottom, second column split, third column
-  // joined, fourth column split. This is the canonical "灵活度" example
-  // the user requested in the design discussion.
+  // joined, fourth column split. This is the canonical flexibility example
+  // from the design discussion.
   const cells: CustomLayoutCell[] = [
     { rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 1 },   // tall col 1
     { rowStart: 1, rowSpan: 1, colStart: 2, colSpan: 1 },   // top col 2
@@ -245,4 +267,171 @@ test('TLM-U-41 spec example: equivalent "1 row x 4 cols" via four 1x2 columns', 
     { rowStart: 1, rowSpan: 2, colStart: 4, colSpan: 1 }
   ]
   assert.equal(validateCustomLayout(cells).valid, true)
+})
+
+// ─────────────── Orientation helpers & Portrait (2x4) ───────────────
+
+test('TLM-U-42 orientation guards, normalization, and grid dimensions', () => {
+  assert.equal(DEFAULT_CUSTOM_LAYOUT_ORIENTATION, 'landscape')
+  assert.equal(isCustomLayoutOrientation('landscape'), true)
+  assert.equal(isCustomLayoutOrientation('portrait'), true)
+  for (const bad of [undefined, null, '', 'vertical', 'PORTRAIT', 0, {}]) {
+    assert.equal(isCustomLayoutOrientation(bad), false, `reject ${String(bad)}`)
+    assert.equal(normalizeCustomLayoutOrientation(bad), 'landscape', `default ${String(bad)}`)
+  }
+  assert.equal(normalizeCustomLayoutOrientation('portrait'), 'portrait')
+  assert.deepEqual(getCustomLayoutGridDimensions(undefined), { rows: 2, cols: 4 })
+  assert.deepEqual(getCustomLayoutGridDimensions('landscape'), { rows: 2, cols: 4 })
+  assert.deepEqual(getCustomLayoutGridDimensions('portrait'), { rows: 4, cols: 2 })
+})
+
+test('TLM-U-43 getDefaultCustomLayoutOrientation chooses portrait only for tall valid viewports', () => {
+  assert.equal(getDefaultCustomLayoutOrientation(900, 1440), 'portrait')
+  assert.equal(getDefaultCustomLayoutOrientation(1440, 900), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(1000, 1000), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(0, 1000), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(1000, 0), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(-500, 1000), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(Number.NaN, 1000), 'landscape')
+  assert.equal(getDefaultCustomLayoutOrientation(900, Number.POSITIVE_INFINITY), 'landscape')
+})
+
+test('TLM-U-44 transposeCustomLayoutCells is lossless, involutionary, and preserves Task order', () => {
+  const landscape: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 1 },
+    { rowStart: 1, rowSpan: 1, colStart: 2, colSpan: 2 },
+    { rowStart: 2, rowSpan: 1, colStart: 2, colSpan: 2 },
+    { rowStart: 1, rowSpan: 2, colStart: 4, colSpan: 1 }
+  ]
+  const portrait = transposeCustomLayoutCells(landscape)
+  assert.deepEqual(portrait, [
+    { rowStart: 1, rowSpan: 1, colStart: 1, colSpan: 2 },
+    { rowStart: 2, rowSpan: 2, colStart: 1, colSpan: 1 },
+    { rowStart: 2, rowSpan: 2, colStart: 2, colSpan: 1 },
+    { rowStart: 4, rowSpan: 1, colStart: 1, colSpan: 2 }
+  ])
+  assert.equal(validateCustomLayout(landscape, 'landscape').valid, true)
+  assert.equal(validateCustomLayout(portrait, 'portrait').valid, true)
+  assert.deepEqual(transposeCustomLayoutCells(portrait), landscape)
+  assert.deepEqual(
+    transposeCustomLayoutCell({ rowStart: 1, rowSpan: 2, colStart: 3, colSpan: 1 }),
+    { rowStart: 3, rowSpan: 1, colStart: 1, colSpan: 2 }
+  )
+  assert.deepEqual(transposeCustomLayoutCells([]), [])
+})
+
+test('TLM-U-45 resolveLayout populates orientation, rows, and columns for legacy and portrait presets', () => {
+  const landscapeCells: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 2 },
+    { rowStart: 1, rowSpan: 2, colStart: 3, colSpan: 2 }
+  ]
+  const portraitCells = transposeCustomLayoutCells(landscapeCells)
+
+  const legacyResolved = resolveLayout(
+    { kind: 'custom', presetId: 'legacy' },
+    [preset('legacy', landscapeCells)]
+  )
+  assert.equal(legacyResolved.kind, 'custom')
+  if (legacyResolved.kind === 'custom') {
+    assert.equal(legacyResolved.orientation, 'landscape')
+    assert.equal(legacyResolved.rows, 2)
+    assert.equal(legacyResolved.columns, 4)
+  }
+
+  const portraitResolved = resolveLayout(
+    { kind: 'custom', presetId: 'tall' },
+    [preset('tall', portraitCells, 'portrait')]
+  )
+  assert.equal(portraitResolved.kind, 'custom')
+  if (portraitResolved.kind === 'custom') {
+    assert.equal(portraitResolved.orientation, 'portrait')
+    assert.equal(portraitResolved.rows, 4)
+    assert.equal(portraitResolved.columns, 2)
+    assert.deepEqual(portraitResolved.cells, portraitCells)
+  }
+})
+
+test('TLM-U-46 validateCustomLayout accepts valid portrait 2x4 layouts (single, 8-atom, composite)', () => {
+  assert.equal(
+    validateCustomLayout([{ rowStart: 1, rowSpan: 4, colStart: 1, colSpan: 2 }], 'portrait').valid,
+    true
+  )
+
+  const eightAtoms: CustomLayoutCell[] = []
+  for (let r = 1; r <= 4; r++) {
+    for (let c = 1; c <= 2; c++) {
+      eightAtoms.push({
+        rowStart: r as 1 | 2 | 3 | 4,
+        rowSpan: 1,
+        colStart: c as 1 | 2,
+        colSpan: 1
+      })
+    }
+  }
+  assert.equal(validateCustomLayout(eightAtoms, 'portrait').valid, true)
+  assert.equal(eightAtoms.length, CUSTOM_GRID_TOTAL_CELLS)
+
+  const portraitComposite: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 1, colStart: 1, colSpan: 2 },
+    { rowStart: 2, rowSpan: 2, colStart: 1, colSpan: 1 },
+    { rowStart: 2, rowSpan: 2, colStart: 2, colSpan: 1 },
+    { rowStart: 4, rowSpan: 1, colStart: 1, colSpan: 2 }
+  ]
+  assert.equal(validateCustomLayout(portraitComposite, 'portrait').valid, true)
+})
+
+test('TLM-U-47 validateCustomLayout rejects cross-orientation out-of-bounds cells', () => {
+  const landscapeOnly: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 4 }
+  ]
+  const portraitOnly: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 4, colStart: 1, colSpan: 2 }
+  ]
+
+  const landscapeAsPortrait = validateCustomLayout(landscapeOnly, 'portrait')
+  assert.equal(landscapeAsPortrait.valid, false)
+  assert.equal(landscapeAsPortrait.error, 'out-of-bounds')
+  assert.equal(landscapeAsPortrait.failingCellIndex, 0)
+
+  const portraitAsLandscape = validateCustomLayout(portraitOnly, 'landscape')
+  assert.equal(portraitAsLandscape.valid, false)
+  assert.equal(portraitAsLandscape.error, 'out-of-bounds')
+  assert.equal(portraitAsLandscape.failingCellIndex, 0)
+
+  const portraitAsDefault = validateCustomLayout(portraitOnly)
+  assert.equal(portraitAsDefault.valid, false)
+  assert.equal(portraitAsDefault.error, 'out-of-bounds')
+})
+
+test('TLM-U-48 validateCustomLayout detects overlap and incomplete coverage in portrait 2x4', () => {
+  const overlapping: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 3, colStart: 1, colSpan: 1 },
+    { rowStart: 3, rowSpan: 2, colStart: 1, colSpan: 2 }
+  ]
+  const overlapRes = validateCustomLayout(overlapping, 'portrait')
+  assert.equal(overlapRes.valid, false)
+  assert.equal(overlapRes.error, 'overlap')
+  assert.equal(overlapRes.failingCellIndex, 1)
+
+  const missingCorner: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 3, colStart: 1, colSpan: 2 },
+    { rowStart: 4, rowSpan: 1, colStart: 1, colSpan: 1 }
+  ]
+  const gapRes = validateCustomLayout(missingCorner, 'portrait')
+  assert.equal(gapRes.valid, false)
+  assert.equal(gapRes.error, 'incomplete-coverage')
+})
+
+test('TLM-U-49 isValidCustomLayoutCells respects orientation argument', () => {
+  const portraitCells: CustomLayoutCell[] = [
+    { rowStart: 1, rowSpan: 2, colStart: 1, colSpan: 2 },
+    { rowStart: 3, rowSpan: 2, colStart: 1, colSpan: 2 }
+  ]
+  assert.equal(isValidCustomLayoutCells(portraitCells, 'portrait'), true)
+  assert.equal(isValidCustomLayoutCells(portraitCells, 'landscape'), false)
+  assert.equal(isValidCustomLayoutCells(portraitCells), false)
+  assert.equal(
+    isValidCustomLayoutCells([{ rowStart: 1, rowSpan: 4, colStart: 1 }], 'portrait'),
+    false
+  )
 })

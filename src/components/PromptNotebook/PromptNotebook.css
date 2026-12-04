@@ -2351,13 +2351,14 @@ body.resizing-editor-height * {
  * layout's shape is recognisable here too.
  */
 .prompt-sender-selection-indicator {
+  --task-indicator-row-h: clamp(3px, calc(16px / var(--task-slot-rows, 1)), 6px);
   flex: 0 0 auto;
   min-width: 10px;
   padding: 1px 0 1px 2px;
   display: grid;
   grid-template-columns: repeat(var(--task-slot-cols, 2), 3px);
-  grid-template-rows: repeat(var(--task-slot-rows, 1), 6px);
-  grid-auto-rows: 6px;
+  grid-template-rows: repeat(var(--task-slot-rows, 1), var(--task-indicator-row-h));
+  grid-auto-rows: var(--task-indicator-row-h);
   grid-auto-flow: row;
   align-items: stretch;
   justify-content: center;

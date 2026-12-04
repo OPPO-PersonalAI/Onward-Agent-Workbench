@@ -5,7 +5,6 @@
 
 import type { PresetCount } from '../types/prompt.ts'
 import type { ResolvedLayout } from './layout-mode.ts'
-import { CUSTOM_GRID_COLS, CUSTOM_GRID_ROWS } from './layout-mode.ts'
 
 /**
  * A Task's footprint inside the mirrored mesh. 1-based, spans inclusive —
@@ -64,6 +63,8 @@ export function getTaskSelectorGeometry(
   const count = Number.isFinite(taskCount) ? Math.max(0, Math.floor(taskCount)) : 0
 
   if (layout.kind === 'custom') {
+    const columns = layout.columns
+    const rows = layout.rows
     const slots = layout.cells.slice(0, count).map(cell => ({
       colStart: cell.colStart,
       colSpan: cell.colSpan,
@@ -74,10 +75,10 @@ export function getTaskSelectorGeometry(
     // explicit slot and fall through to auto-placement, so reserve rows for
     // them instead of letting them silently overlay the stored rectangles.
     const overflow = Math.max(0, count - layout.cells.length)
-    const extraRows = Math.ceil(overflow / CUSTOM_GRID_COLS)
+    const extraRows = Math.ceil(overflow / columns)
     return {
-      columns: CUSTOM_GRID_COLS,
-      rows: CUSTOM_GRID_ROWS + extraRows,
+      columns,
+      rows: rows + extraRows,
       slots
     }
   }

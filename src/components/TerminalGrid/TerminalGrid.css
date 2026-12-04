@@ -113,14 +113,20 @@
 }
 
 /*
- * Custom layout. The grid is always the 4col x 2row atomic mesh; each
- * Task cell carries inline grid-column / grid-row styles to claim its
- * rectangle. Cells must collectively cover all 8 atomic cells (validated
- * before save) so there are no visible gaps.
+ * Custom layout. Landscape (default, also legacy presets without orientation)
+ * uses the 4col x 2row atomic mesh; portrait uses the transposed 2col x 4row
+ * atomic mesh. Each Task cell carries inline grid-column / grid-row styles to
+ * claim its rectangle, and cells must collectively cover all 8 atomic cells
+ * (validated before save) so there are no visible gaps.
  */
 .terminal-grid[data-layout="custom"] {
   grid-template-columns: repeat(4, 1fr);
   grid-template-rows: repeat(2, 1fr);
+}
+
+.terminal-grid[data-layout="custom"][data-custom-orientation="portrait"] {
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: repeat(4, 1fr);
 }
 
 /* terminal cell */

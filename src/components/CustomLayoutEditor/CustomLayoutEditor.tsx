@@ -9,15 +9,17 @@ import { createPortal } from 'react-dom'
 import { useI18n } from '../../i18n/useI18n'
 import { useViewportMenuPosition } from '../../hooks/useViewportMenuPosition'
 import {
-  CUSTOM_GRID_COLS,
-  CUSTOM_GRID_ROWS,
-  CUSTOM_GRID_TOTAL_CELLS
+  CUSTOM_GRID_TOTAL_CELLS,
+  getCustomLayoutGridDimensions,
+  getDefaultCustomLayoutOrientation,
+  normalizeCustomLayoutOrientation,
+  transposeCustomLayoutCells
 } from '../../utils/layout-mode'
 import {
   validateCustomLayout,
   type CustomLayoutValidationError
 } from '../../utils/custom-layout-validator'
-import type { CustomLayoutCell } from '../../types/prompt'
+import type { CustomLayoutCell, CustomLayoutOrientation } from '../../types/prompt'
 import { perfTrace } from '../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
 import './CustomLayoutEditor.css'
@@ -51,10 +53,10 @@ const newCellId = () => `cell-${Date.now().toString(36)}-${++cellIdSeq}`
 
 function rectToCell(rect: CandidateRect): CustomLayoutCell {
   return {
-    rowStart: rect.rowStart as 1 | 2,
-    rowSpan: (rect.rowEnd - rect.rowStart + 1) as 1 | 2,
-    colStart: rect.colStart as 1 | 2 | 3 | 4,
-    colSpan: (rect.colEnd - rect.colStart + 1) as 1 | 2 | 3 | 4
+    rowStart: rect.rowStart as CustomLayoutCell['rowStart'],
+    rowSpan: (rect.rowEnd - rect.rowStart + 1) as CustomLayoutCell['rowSpan'],
+    colStart: rect.colStart as CustomLayoutCell['colStart'],
+    colSpan: (rect.colEnd - rect.colStart + 1) as CustomLayoutCell['colSpan']
   }
 }
 
@@ -124,34 +126,59 @@ type EditorValidationError = 'unassigned' | 'non-contiguous'
  * This is the same approach react-grid-layout, react-resizable and
  * react-selectable use for their marquee maths.
  */
-function pointToAtom(gridEl: HTMLDivElement | null, clientX: number, clientY: number): AtomCoord | null {
+function pointToAtom(
+  gridEl: HTMLDivElement | null,
+  clientX: number,
+  clientY: number,
+  gridRows: number,
+  gridCols: number
+): AtomCoord | null {
   if (!gridEl) return null
   const rect = gridEl.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return null
-  const cellW = rect.width / CUSTOM_GRID_COLS
-  const cellH = rect.height / CUSTOM_GRID_ROWS
+  const cellW = rect.width / gridCols
+  const cellH = rect.height / gridRows
   const localX = clientX - rect.left
   const localY = clientY - rect.top
-  const col = Math.max(1, Math.min(CUSTOM_GRID_COLS, Math.floor(localX / cellW) + 1))
-  const row = Math.max(1, Math.min(CUSTOM_GRID_ROWS, Math.floor(localY / cellH) + 1))
+  const col = Math.max(1, Math.min(gridCols, Math.floor(localX / cellW) + 1))
+  const row = Math.max(1, Math.min(gridRows, Math.floor(localY / cellH) + 1))
   return { row, col }
 }
 
 interface CustomLayoutEditorProps {
   initialName?: string
   initialCells?: CustomLayoutCell[]
-  onSave: (payload: { name: string; cells: CustomLayoutCell[] }) => void
+  initialOrientation?: CustomLayoutOrientation
+  onSave: (payload: {
+    name: string
+    cells: CustomLayoutCell[]
+    orientation: CustomLayoutOrientation
+  }) => void
   onCancel: () => void
 }
 
 export function CustomLayoutEditor({
   initialName,
   initialCells,
+  initialOrientation,
   onSave,
   onCancel
 }: CustomLayoutEditorProps) {
   const { t } = useI18n()
   const [name, setName] = useState<string>(initialName ?? '')
+  const [orientation, setOrientation] = useState<CustomLayoutOrientation>(() => {
+    if (initialCells !== undefined || initialOrientation !== undefined) {
+      return normalizeCustomLayoutOrientation(initialOrientation)
+    }
+    if (typeof window !== 'undefined') {
+      return getDefaultCustomLayoutOrientation(window.innerWidth, window.innerHeight)
+    }
+    return 'landscape'
+  })
+  const { rows: gridRows, cols: gridCols } = useMemo(
+    () => getCustomLayoutGridDimensions(orientation),
+    [orientation]
+  )
 
   const [cells, setCells] = useState<EditorCell[]>(() => {
     if (!initialCells) return []
@@ -195,7 +222,7 @@ export function CustomLayoutEditor({
   const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return // left button only
     if (contextMenu) return
-    const atom = pointToAtom(gridRef.current, event.clientX, event.clientY)
+    const atom = pointToAtom(gridRef.current, event.clientX, event.clientY, gridRows, gridCols)
     if (!atom) return
     if (cellsRef.current.some(c => rectContainsAtom(c.rect, atom))) return
     event.preventDefault()
@@ -208,15 +235,15 @@ export function CustomLayoutEditor({
     }
     setServerError(null)
     setDrag({ pointerId: event.pointerId, origin: atom, current: atom })
-  }, [contextMenu])
+  }, [contextMenu, gridRows, gridCols])
 
   const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!drag || drag.pointerId !== event.pointerId) return
-    const atom = pointToAtom(gridRef.current, event.clientX, event.clientY)
+    const atom = pointToAtom(gridRef.current, event.clientX, event.clientY, gridRows, gridCols)
     if (!atom) return
     if (atom.row === drag.current.row && atom.col === drag.current.col) return
     setDrag({ ...drag, current: atom })
-  }, [drag])
+  }, [drag, gridRows, gridCols])
 
   const finishDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>, commit: boolean) => {
     if (!drag || drag.pointerId !== event.pointerId) return
@@ -263,6 +290,22 @@ export function CustomLayoutEditor({
     setServerError(null)
   }, [])
 
+  const handleOrientationChange = useCallback((next: CustomLayoutOrientation) => {
+    if (next === orientation) return
+    setOrientation(next)
+    setCells(prev => {
+      if (prev.length === 0) return prev
+      const transposed = transposeCustomLayoutCells(prev.map(c => rectToCell(c.rect)))
+      return prev.map((cell, index) => ({
+        ...cell,
+        rect: cellToRect(transposed[index])
+      }))
+    })
+    setDrag(null)
+    setContextMenu(null)
+    setServerError(null)
+  }, [orientation])
+
   const assignNumber = useCallback((cellId: string, taskIndex: number | null) => {
     setCells(prev => {
       const stripped = prev.map(c =>
@@ -308,10 +351,10 @@ export function CustomLayoutEditor({
   >(() => {
     if (!allAssigned) return { valid: false, error: 'unassigned' }
     if (!isContiguous) return { valid: false, error: 'non-contiguous' }
-    const geom = validateCustomLayout(sortedCells.map(c => rectToCell(c.rect)))
+    const geom = validateCustomLayout(sortedCells.map(c => rectToCell(c.rect)), orientation)
     if (!geom.valid && geom.error) return { valid: false, error: geom.error }
     return { valid: true, error: null }
-  }, [allAssigned, isContiguous, sortedCells])
+  }, [allAssigned, isContiguous, sortedCells, orientation])
 
   const handleSave = useCallback(() => {
     if (!validation.valid) {
@@ -319,7 +362,7 @@ export function CustomLayoutEditor({
       return
     }
     const exportCells = sortedCells.map(c => rectToCell(c.rect))
-    const geom = validateCustomLayout(exportCells)
+    const geom = validateCustomLayout(exportCells, orientation)
     if (!geom.valid && geom.error) {
       setServerError(geom.error)
       return
@@ -327,9 +370,10 @@ export function CustomLayoutEditor({
     const trimmed = name.trim()
     onSave({
       name: trimmed.length > 0 ? trimmed : t('sidebar.layout.custom.untitled'),
-      cells: exportCells
+      cells: exportCells,
+      orientation
     })
-  }, [validation.valid, sortedCells, name, onSave, t])
+  }, [validation.valid, sortedCells, orientation, name, onSave, t])
 
   const errorMessageKey = useMemo(() => {
     if (serverError) return ERROR_KEY[serverError]
@@ -343,9 +387,65 @@ export function CustomLayoutEditor({
   const contextMenuTarget = contextMenu ? cells.find(c => c.id === contextMenu.cellId) ?? null : null
 
   return (
-    <div className="custom-layout-editor" role="dialog" aria-modal="true">
+    <div
+      className="custom-layout-editor"
+      role="dialog"
+      aria-modal="true"
+      data-orientation={orientation}
+    >
       <div className="custom-layout-editor-header">
         <span className="custom-layout-editor-title">{t('sidebar.layout.custom.editor.title')}</span>
+        <div
+          className="custom-layout-orientation-toggle"
+          role="group"
+          aria-label={t('sidebar.layout.custom.editor.orientation.label')}
+          data-testid="custom-layout-orientation-toggle"
+        >
+          <button
+            type="button"
+            className={`custom-layout-orientation-option ${orientation === 'landscape' ? 'is-active' : ''}`}
+            aria-pressed={orientation === 'landscape'}
+            data-orientation="landscape"
+            data-testid="custom-layout-orientation-landscape"
+            title={t('sidebar.layout.custom.editor.orientation.landscapeTitle')}
+            onClick={() => handleOrientationChange('landscape')}
+          >
+            <svg
+              className="custom-layout-orientation-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              <rect x="1.5" y="4" width="13" height="8" rx="1.5" />
+              <line x1="8" y1="4" x2="8" y2="12" />
+            </svg>
+            <span>{t('sidebar.layout.custom.editor.orientation.landscape')}</span>
+          </button>
+          <button
+            type="button"
+            className={`custom-layout-orientation-option ${orientation === 'portrait' ? 'is-active' : ''}`}
+            aria-pressed={orientation === 'portrait'}
+            data-orientation="portrait"
+            data-testid="custom-layout-orientation-portrait"
+            title={t('sidebar.layout.custom.editor.orientation.portraitTitle')}
+            onClick={() => handleOrientationChange('portrait')}
+          >
+            <svg
+              className="custom-layout-orientation-icon"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              <rect x="4" y="1.5" width="8" height="13" rx="1.5" />
+              <line x1="4" y1="8" x2="12" y2="8" />
+            </svg>
+            <span>{t('sidebar.layout.custom.editor.orientation.portrait')}</span>
+          </button>
+        </div>
       </div>
 
       <input
@@ -359,96 +459,108 @@ export function CustomLayoutEditor({
 
       <p className="custom-layout-editor-hint">{t('sidebar.layout.custom.editor.hint')}</p>
 
-      <div
-        ref={gridRef}
-        className={`custom-layout-editor-grid ${drag ? 'is-dragging' : ''}`}
-        style={{
-          gridTemplateColumns: `repeat(${CUSTOM_GRID_COLS}, 1fr)`,
-          gridTemplateRows: `repeat(${CUSTOM_GRID_ROWS}, 1fr)`,
-          touchAction: 'none'
-        }}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-      >
-        {Array.from({ length: CUSTOM_GRID_ROWS }, (_, r) =>
-          Array.from({ length: CUSTOM_GRID_COLS }, (_, c) => {
-            const row = r + 1
-            const col = c + 1
+      <div className="custom-layout-editor-grid-stage">
+        <div
+          ref={gridRef}
+          className={`custom-layout-editor-grid ${drag ? 'is-dragging' : ''}`}
+          data-orientation={orientation}
+          data-rows={gridRows}
+          data-cols={gridCols}
+          style={{
+            gridTemplateColumns: `repeat(${gridCols}, 1fr)`,
+            gridTemplateRows: `repeat(${gridRows}, 1fr)`,
+            touchAction: 'none'
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+        >
+          {Array.from({ length: gridRows }, (_, r) =>
+            Array.from({ length: gridCols }, (_, c) => {
+              const row = r + 1
+              const col = c + 1
+              return (
+                <div
+                  key={`atom-${row}-${col}`}
+                  className="custom-layout-editor-atom"
+                  data-atom-row={row}
+                  data-atom-col={col}
+                />
+              )
+            })
+          )}
+
+          {cells.map((cell) => {
+            const assigned = cell.taskIndex !== null
+            const colSpan = cell.rect.colEnd - cell.rect.colStart + 1
+            const rowSpan = cell.rect.rowEnd - cell.rect.rowStart + 1
             return (
               <div
-                key={`atom-${row}-${col}`}
-                className="custom-layout-editor-atom"
-                data-atom-row={row}
-                data-atom-col={col}
-              />
-            )
-          })
-        )}
-
-        {cells.map((cell) => {
-          const assigned = cell.taskIndex !== null
-          return (
-            <div
-              key={cell.id}
-              className={`custom-layout-editor-cell ${assigned ? 'is-assigned' : 'is-unassigned'}`}
-              style={{
-                gridColumn: `${cell.rect.colStart} / span ${cell.rect.colEnd - cell.rect.colStart + 1}`,
-                gridRow: `${cell.rect.rowStart} / span ${cell.rect.rowEnd - cell.rect.rowStart + 1}`
-              }}
-              onClick={(e) => {
-                // Single click on a settled region opens the Task-number
-                // picker. We stop propagation so the click never bubbles
-                // to the grid container — only the close-on-outside
-                // listener inside CellContextMenu should observe further
-                // clicks while the menu is open.
-                e.stopPropagation()
-                setContextMenu({ cellId: cell.id, x: e.clientX, y: e.clientY })
-              }}
-              onContextMenu={(e) => {
-                // Suppress the OS context menu on right-click — assignment
-                // is now a left-click action and showing the system menu
-                // here would distract.
-                e.preventDefault()
-              }}
-            >
-              <span className={`custom-layout-editor-cell-label ${assigned ? '' : 'is-unassigned-label'}`}>
-                {assigned
-                  ? t('sidebar.layout.custom.editor.cellLabel', { index: cell.taskIndex! })
-                  : t('sidebar.layout.custom.editor.unassigned')}
-              </span>
-              <button
-                type="button"
-                className="custom-layout-editor-cell-remove"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  removeCell(cell.id)
+                key={cell.id}
+                className={`custom-layout-editor-cell ${assigned ? 'is-assigned' : 'is-unassigned'}`}
+                data-task-index={cell.taskIndex ?? undefined}
+                data-row-start={cell.rect.rowStart}
+                data-row-span={rowSpan}
+                data-col-start={cell.rect.colStart}
+                data-col-span={colSpan}
+                style={{
+                  gridColumn: `${cell.rect.colStart} / span ${colSpan}`,
+                  gridRow: `${cell.rect.rowStart} / span ${rowSpan}`
                 }}
-                aria-label={t('sidebar.layout.custom.delete')}
+                onClick={(e) => {
+                  // Single click on a settled region opens the Task-number
+                  // picker. We stop propagation so the click never bubbles
+                  // to the grid container — only the close-on-outside
+                  // listener inside CellContextMenu should observe further
+                  // clicks while the menu is open.
+                  e.stopPropagation()
+                  setContextMenu({ cellId: cell.id, x: e.clientX, y: e.clientY })
+                }}
+                onContextMenu={(e) => {
+                  // Suppress the OS context menu on right-click — assignment
+                  // is now a left-click action and showing the system menu
+                  // here would distract.
+                  e.preventDefault()
+                }}
               >
-                ×
-              </button>
-            </div>
-          )
-        })}
+                <span className={`custom-layout-editor-cell-label ${assigned ? '' : 'is-unassigned-label'}`}>
+                  {assigned
+                    ? t('sidebar.layout.custom.editor.cellLabel', { index: cell.taskIndex! })
+                    : t('sidebar.layout.custom.editor.unassigned')}
+                </span>
+                <button
+                  type="button"
+                  className="custom-layout-editor-cell-remove"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    removeCell(cell.id)
+                  }}
+                  aria-label={t('sidebar.layout.custom.delete')}
+                >
+                  ×
+                </button>
+              </div>
+            )
+          })}
 
-        {candidate && (
-          <div
-            className={`custom-layout-editor-candidate ${candidate.conflicts ? 'is-invalid' : ''}`}
-            style={{
-              gridColumn: `${candidate.rect.colStart} / span ${candidate.rect.colEnd - candidate.rect.colStart + 1}`,
-              gridRow: `${candidate.rect.rowStart} / span ${candidate.rect.rowEnd - candidate.rect.rowStart + 1}`
-            }}
-          />
-        )}
+          {candidate && (
+            <div
+              className={`custom-layout-editor-candidate ${candidate.conflicts ? 'is-invalid' : ''}`}
+              style={{
+                gridColumn: `${candidate.rect.colStart} / span ${candidate.rect.colEnd - candidate.rect.colStart + 1}`,
+                gridRow: `${candidate.rect.rowStart} / span ${candidate.rect.rowEnd - candidate.rect.rowStart + 1}`
+              }}
+            />
+          )}
+        </div>
       </div>
 
       {errorMessageKey && (
         <div className="custom-layout-editor-error">
           {/* All keys come from the editor's own subtree; cast widens to t's typed union for the lookup. */}
-          {t(errorMessageKey as Parameters<typeof t>[0])}
+          {t(errorMessageKey as Parameters<typeof t>[0], { rows: gridRows, cols: gridCols })}
         </div>
       )}
 

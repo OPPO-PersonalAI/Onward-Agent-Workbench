@@ -33,6 +33,7 @@ import {
   normalizePromptBottomSenderWidth,
   normalizePromptBottomAttachmentWidth
 } from '../../src/utils/prompt-panel-layout'
+import { sanitizeCustomLayoutPresets } from '../../src/utils/custom-layout-validator'
 
 /**
  * Prompt data structure
@@ -121,9 +122,11 @@ interface PromptCleanupConfig {
  */
 type PresetCount = 1 | 2 | 4 | 6 | 8
 
+type CustomLayoutOrientation = 'landscape' | 'portrait'
+
 interface CustomLayoutCell {
-  rowStart: 1 | 2
-  rowSpan: 1 | 2
+  rowStart: 1 | 2 | 3 | 4
+  rowSpan: 1 | 2 | 3 | 4
   colStart: 1 | 2 | 3 | 4
   colSpan: 1 | 2 | 3 | 4
 }
@@ -132,6 +135,7 @@ interface CustomLayoutPreset {
   id: string
   name: string
   cells: CustomLayoutCell[]
+  orientation?: CustomLayoutOrientation
   createdAt: number
 }
 
@@ -220,9 +224,6 @@ interface LegacyTerminalConfig {
 }
 
 const VALID_PRESET_COUNTS: readonly PresetCount[] = [1, 2, 4, 6, 8]
-const CUSTOM_GRID_ROWS = 2
-const CUSTOM_GRID_COLS = 4
-const CUSTOM_GRID_TOTAL = CUSTOM_GRID_ROWS * CUSTOM_GRID_COLS
 
 function isPresetCount(value: unknown): value is PresetCount {
   return typeof value === 'number' && (VALID_PRESET_COUNTS as readonly number[]).includes(value)
@@ -246,62 +247,12 @@ function migrateLayoutMode(value: unknown): LayoutMode {
   return { kind: 'preset', count: 1 }
 }
 
-function isValidCustomLayoutCellShape(cell: unknown): cell is CustomLayoutCell {
-  if (!cell || typeof cell !== 'object') return false
-  const c = cell as Partial<CustomLayoutCell>
-  return (
-    Number.isInteger(c.rowStart) && (c.rowStart as number) >= 1 && (c.rowStart as number) <= CUSTOM_GRID_ROWS &&
-    Number.isInteger(c.rowSpan) && (c.rowSpan as number) >= 1 && (c.rowSpan as number) <= CUSTOM_GRID_ROWS &&
-    Number.isInteger(c.colStart) && (c.colStart as number) >= 1 && (c.colStart as number) <= CUSTOM_GRID_COLS &&
-    Number.isInteger(c.colSpan) && (c.colSpan as number) >= 1 && (c.colSpan as number) <= CUSTOM_GRID_COLS
-  )
-}
-
-function isValidCustomLayoutCellList(cells: unknown): cells is CustomLayoutCell[] {
-  if (!Array.isArray(cells) || cells.length === 0 || cells.length > CUSTOM_GRID_TOTAL) return false
-  const occupancy: boolean[][] = Array.from(
-    { length: CUSTOM_GRID_ROWS },
-    () => Array.from({ length: CUSTOM_GRID_COLS }, () => false)
-  )
-  for (const cell of cells) {
-    if (!isValidCustomLayoutCellShape(cell)) return false
-    const rEnd = cell.rowStart + cell.rowSpan - 1
-    const cEnd = cell.colStart + cell.colSpan - 1
-    if (rEnd > CUSTOM_GRID_ROWS || cEnd > CUSTOM_GRID_COLS) return false
-    for (let r = cell.rowStart; r <= rEnd; r++) {
-      for (let c = cell.colStart; c <= cEnd; c++) {
-        if (occupancy[r - 1][c - 1]) return false
-        occupancy[r - 1][c - 1] = true
-      }
-    }
-  }
-  for (let r = 0; r < CUSTOM_GRID_ROWS; r++) {
-    for (let c = 0; c < CUSTOM_GRID_COLS; c++) {
-      if (!occupancy[r][c]) return false
-    }
-  }
-  return true
-}
-
+/**
+ * Validate persisted custom layout presets via the shared orientation-aware
+ * validator so main-process storage and renderer state never drift.
+ */
 function validateCustomLayoutPresets(value: unknown): CustomLayoutPreset[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const out: CustomLayoutPreset[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue
-    const p = item as Partial<CustomLayoutPreset>
-    if (typeof p.id !== 'string' || p.id.length === 0 || seen.has(p.id)) continue
-    if (typeof p.name !== 'string') continue
-    if (!isValidCustomLayoutCellList(p.cells)) continue
-    seen.add(p.id)
-    out.push({
-      id: p.id,
-      name: p.name,
-      cells: p.cells as CustomLayoutCell[],
-      createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now()
-    })
-  }
-  return out
+  return sanitizeCustomLayoutPresets(value)
 }
 
 const DEFAULT_PROMPT_EDITOR_HEIGHT = 350

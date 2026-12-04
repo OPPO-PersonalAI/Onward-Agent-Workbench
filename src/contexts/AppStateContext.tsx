@@ -7,7 +7,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import type { AppState, TabState, GlobalPrompt, LocalPrompt, EditorDraft, ProjectEditorState, PromptCleanupConfig, PromptSchedule, UIPreferences, PersistedTerminalState } from '../types/tab.d.ts'
 import { findTerminalNameState, type TerminalNameState } from '../utils/terminal-name-state.ts'
 import type { Prompt } from '../types/electron.d.ts'
-import type { CustomLayoutPreset } from '../types/prompt'
+import type { CustomLayoutOrientation, CustomLayoutPreset } from '../types/prompt'
 import { normalizeProjectCwd as normalizeProjectCwdImpl } from '../utils/pathNormalize'
 import {
   buildProjectEditorStateKey,
@@ -18,7 +18,7 @@ import { perfTrace, perfTraceDiagnostic } from '../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
 import { migrateLayoutMode, DEFAULT_LAYOUT_MODE } from '../utils/layout-mode'
 import { reorderByInsert } from '../utils/task-reorder'
-import { isValidCustomLayoutCells } from '../utils/custom-layout-validator'
+import { sanitizeCustomLayoutPresets } from '../utils/custom-layout-validator'
 import { canonicalizeTerminalCwdForPersist } from '../utils/terminal-cwd-osc'
 import { appStateContentChanged } from '../utils/app-state-diff'
 import { trackFeatureUse } from '../telemetry/track-feature-use'
@@ -339,30 +339,12 @@ function createDefaultAppState(): AppState {
 }
 
 /**
- * Sanitise the persisted custom-layout preset list. Drops entries whose
- * cells fail validation (overlap / gap / non-rectangular) so a corrupted
- * file cannot brick the renderer.
+ * Sanitise the persisted custom-layout preset list. Delegates to the shared
+ * orientation-aware validator so renderer and main storage enforce identical
+ * rules and cannot drift.
  */
 function normalizeCustomLayoutPresets(value: unknown): CustomLayoutPreset[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const out: CustomLayoutPreset[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue
-    const candidate = item as Partial<CustomLayoutPreset>
-    if (typeof candidate.id !== 'string' || candidate.id.length === 0) continue
-    if (seen.has(candidate.id)) continue
-    if (typeof candidate.name !== 'string') continue
-    if (!Array.isArray(candidate.cells) || !isValidCustomLayoutCells(candidate.cells)) continue
-    seen.add(candidate.id)
-    out.push({
-      id: candidate.id,
-      name: candidate.name,
-      cells: candidate.cells,
-      createdAt: typeof candidate.createdAt === 'number' ? candidate.createdAt : Date.now()
-    })
-  }
-  return out
+  return sanitizeCustomLayoutPresets(value)
 }
 
 const APP_STATE_PATCH_KEYS: Array<keyof AppState> = [
@@ -501,8 +483,15 @@ interface AppStateContextValue {
   deleteSchedule: (promptId: string) => void
 
   // Custom layout preset CRUD (globally shared across tabs)
-  addCustomLayoutPreset: (payload: { name: string; cells: CustomLayoutPreset['cells'] }) => string
-  updateCustomLayoutPreset: (id: string, patch: Partial<Pick<CustomLayoutPreset, 'name' | 'cells'>>) => void
+  addCustomLayoutPreset: (payload: {
+    name: string
+    cells: CustomLayoutPreset['cells']
+    orientation?: CustomLayoutOrientation
+  }) => string
+  updateCustomLayoutPreset: (
+    id: string,
+    patch: Partial<Pick<CustomLayoutPreset, 'name' | 'cells' | 'orientation'>>
+  ) => void
   duplicateCustomLayoutPreset: (id: string) => string
   deleteCustomLayoutPreset: (id: string) => void
   /**
@@ -525,7 +514,11 @@ interface AppStateContextValue {
    */
   commitCustomLayoutPresetEdit: (
     presetId: string,
-    payload: { name: string; cells: CustomLayoutPreset['cells'] },
+    payload: {
+      name: string
+      cells: CustomLayoutPreset['cells']
+      orientation?: CustomLayoutOrientation
+    },
     activeTabKeepIds: string[] | null
   ) => void
 }
@@ -1670,7 +1663,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   // Presets are global (AppState.customLayoutPresets) so they show up in
   // every tab's popover. Tabs that referenced a preset by id automatically
   // fall back to preset 1 in resolveLayout when the preset is deleted.
-  const addCustomLayoutPreset = useCallback((payload: { name: string; cells: CustomLayoutPreset['cells'] }) => {
+  const addCustomLayoutPreset = useCallback((payload: {
+    name: string
+    cells: CustomLayoutPreset['cells']
+    orientation?: CustomLayoutOrientation
+  }) => {
     const id = generateId()
     updateState(prev => ({
       ...prev,
@@ -1680,6 +1677,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           id,
           name: payload.name,
           cells: payload.cells,
+          ...(payload.orientation !== undefined ? { orientation: payload.orientation } : {}),
           createdAt: Date.now()
         }
       ]
@@ -1687,7 +1685,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return id
   }, [updateState])
 
-  const updateCustomLayoutPreset = useCallback((id: string, patch: Partial<Pick<CustomLayoutPreset, 'name' | 'cells'>>) => {
+  const updateCustomLayoutPreset = useCallback((
+    id: string,
+    patch: Partial<Pick<CustomLayoutPreset, 'name' | 'cells' | 'orientation'>>
+  ) => {
     updateState(prev => ({
       ...prev,
       customLayoutPresets: prev.customLayoutPresets.map(preset =>
@@ -1695,7 +1696,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           ? {
             ...preset,
             ...(patch.name !== undefined ? { name: patch.name } : {}),
-            ...(patch.cells !== undefined ? { cells: patch.cells } : {})
+            ...(patch.cells !== undefined ? { cells: patch.cells } : {}),
+            ...(patch.orientation !== undefined ? { orientation: patch.orientation } : {})
           }
           : preset
       )
@@ -1715,6 +1717,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             id: newId,
             name: `${source.name} (copy)`,
             cells: source.cells,
+            ...(source.orientation !== undefined ? { orientation: source.orientation } : {}),
             createdAt: Date.now()
           }
         ]
@@ -1725,14 +1728,23 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const commitCustomLayoutPresetEdit = useCallback((
     presetId: string,
-    payload: { name: string; cells: CustomLayoutPreset['cells'] },
+    payload: {
+      name: string
+      cells: CustomLayoutPreset['cells']
+      orientation?: CustomLayoutOrientation
+    },
     activeTabKeepIds: string[] | null
   ) => {
     updateState(prev => {
       const newCount = payload.cells.length
       const newPresets = prev.customLayoutPresets.map(p =>
         p.id === presetId
-          ? { ...p, name: payload.name, cells: payload.cells }
+          ? {
+            ...p,
+            name: payload.name,
+            cells: payload.cells,
+            ...(payload.orientation !== undefined ? { orientation: payload.orientation } : {})
+          }
           : p
       )
       const activeKeep = activeTabKeepIds ? new Set(activeTabKeepIds) : null

@@ -7,6 +7,7 @@ import type {
   LayoutMode,
   PresetCount,
   CustomLayoutCell,
+  CustomLayoutOrientation,
   CustomLayoutPreset
 } from '../types/prompt.ts'
 
@@ -14,17 +15,82 @@ export const PRESET_COUNTS: readonly PresetCount[] = [1, 2, 4, 6, 8] as const
 export const CUSTOM_GRID_ROWS = 2
 export const CUSTOM_GRID_COLS = 4
 export const CUSTOM_GRID_TOTAL_CELLS = CUSTOM_GRID_ROWS * CUSTOM_GRID_COLS
+export const DEFAULT_CUSTOM_LAYOUT_ORIENTATION: CustomLayoutOrientation = 'landscape'
+
+export interface CustomLayoutGridDimensions {
+  rows: 2 | 4
+  cols: 4 | 2
+}
 
 export function isPresetCount(value: unknown): value is PresetCount {
   return typeof value === 'number' && (PRESET_COUNTS as readonly number[]).includes(value)
+}
+
+export function isCustomLayoutOrientation(value: unknown): value is CustomLayoutOrientation {
+  return value === 'landscape' || value === 'portrait'
+}
+
+export function normalizeCustomLayoutOrientation(value: unknown): CustomLayoutOrientation {
+  return value === 'portrait' ? 'portrait' : DEFAULT_CUSTOM_LAYOUT_ORIENTATION
+}
+
+export function getCustomLayoutGridDimensions(
+  orientation?: CustomLayoutOrientation
+): CustomLayoutGridDimensions {
+  return orientation === 'portrait'
+    ? { rows: 4, cols: 2 }
+    : { rows: CUSTOM_GRID_ROWS, cols: CUSTOM_GRID_COLS }
+}
+
+/**
+ * Choose the default orientation for a new custom layout from viewport
+ * aspect ratio: tall viewports default to portrait (2 cols x 4 rows),
+ * while landscape, square, or invalid dimensions default to landscape.
+ */
+export function getDefaultCustomLayoutOrientation(
+  viewportWidth: number,
+  viewportHeight: number
+): CustomLayoutOrientation {
+  if (
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0
+  ) {
+    return DEFAULT_CUSTOM_LAYOUT_ORIENTATION
+  }
+  return viewportHeight > viewportWidth ? 'portrait' : 'landscape'
+}
+
+/**
+ * Transpose a single custom layout cell across the main diagonal
+ * (rowStart <-> colStart, rowSpan <-> colSpan). Applying twice is an
+ * exact identity transform.
+ */
+export function transposeCustomLayoutCell(cell: CustomLayoutCell): CustomLayoutCell {
+  return {
+    rowStart: cell.colStart,
+    rowSpan: cell.colSpan,
+    colStart: cell.rowStart,
+    colSpan: cell.rowSpan
+  }
+}
+
+/**
+ * Losslessly transpose a list of custom layout cells between landscape
+ * (4x2) and portrait (2x4) orientations while preserving array / Task order.
+ */
+export function transposeCustomLayoutCells(cells: readonly CustomLayoutCell[]): CustomLayoutCell[] {
+  return cells.map(transposeCustomLayoutCell)
 }
 
 /**
  * Resolved view of a LayoutMode for renderer consumption.
  * - kind: 'preset' uses the legacy [data-layout="N"] CSS path with N
  *   uniform 1fr cells (no cells array needed at the call site).
- * - kind: 'custom' uses a 4col x 2row atomic grid where each Task is a
- *   stored rectangle. Custom mode is the only mode that exposes cells.
+ * - kind: 'custom' uses an 8-atom grid (4col x 2row for landscape,
+ *   2col x 4row for portrait) where each Task is a stored rectangle.
+ *   Custom mode is the only mode that exposes cells.
  */
 export type ResolvedLayout =
   | {
@@ -37,6 +103,9 @@ export type ResolvedLayout =
       effectiveCount: number
       presetId: string
       presetName: string
+      orientation: CustomLayoutOrientation
+      rows: 2 | 4
+      columns: 4 | 2
       cells: CustomLayoutCell[]
     }
 
@@ -55,11 +124,16 @@ export function resolveLayout(
   if (!preset || preset.cells.length === 0) {
     return { kind: 'preset', count: 1, effectiveCount: 1 }
   }
+  const orientation = normalizeCustomLayoutOrientation(preset.orientation)
+  const { rows, cols } = getCustomLayoutGridDimensions(orientation)
   return {
     kind: 'custom',
     effectiveCount: preset.cells.length,
     presetId: preset.id,
     presetName: preset.name,
+    orientation,
+    rows,
+    columns: cols,
     cells: preset.cells
   }
 }

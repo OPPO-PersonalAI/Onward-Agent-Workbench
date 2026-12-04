@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useRef, useState } from 'react'
-import { LayoutMode, PresetCount, CustomLayoutCell } from '../../types/prompt'
+import { LayoutMode, PresetCount, CustomLayoutCell, CustomLayoutOrientation } from '../../types/prompt'
 import { useI18n } from '../../i18n/useI18n'
 import { useAppState } from '../../contexts/AppStateContext'
 import { CustomLayoutPopover } from '../CustomLayoutPopover/CustomLayoutPopover'
@@ -38,7 +38,10 @@ interface SidebarProps {
    * (id + new payload) and the parent decides whether to gate on a
    * downsize dialog before committing — see App.tsx::handleCommitPresetEdit.
    */
-  onCommitPresetEdit: (presetId: string, payload: { name: string; cells: CustomLayoutCell[] }) => void
+  onCommitPresetEdit: (
+    presetId: string,
+    payload: { name: string; cells: CustomLayoutCell[]; orientation?: CustomLayoutOrientation }
+  ) => void
   onChangeLogToggle: () => void
 }
 
