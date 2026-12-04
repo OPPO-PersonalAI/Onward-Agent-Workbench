@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { perfTrace } from '../utils/perf-trace'
+import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
+
 type SchedulingNavigator = Navigator & {
   scheduling?: {
     isInputPending?: (options?: { includeContinuous?: boolean }) => boolean
@@ -18,8 +21,13 @@ const PROMPT_INPUT_SELECTOR = [
 const DEFAULT_INPUT_PROTECTION_MS = 140
 
 function isPromptInputTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false
-  return Boolean(target.closest(PROMPT_INPUT_SELECTOR))
+  if (!target || typeof target !== 'object') return false
+  if (typeof Element !== 'undefined') {
+    if (!(target instanceof Element)) return false
+    return Boolean(target.closest(PROMPT_INPUT_SELECTOR))
+  }
+  const maybeElement = target as { closest?: (selector: string) => unknown }
+  return typeof maybeElement.closest === 'function' && Boolean(maybeElement.closest(PROMPT_INPUT_SELECTOR))
 }
 
 export class InputPriorityLane {
@@ -27,6 +35,8 @@ export class InputPriorityLane {
   private promptInputUntil = 0
   private focusedTaskInputUntil = 0
   private promptFocused = false
+  private focusRefreshTimerId: number | null = null
+  private readonly promptReleaseListeners = new Set<() => void>()
 
   start(): void {
     if (this.listening || typeof document === 'undefined') return
@@ -55,6 +65,10 @@ export class InputPriorityLane {
     document.removeEventListener('compositionend', this.handleInputEvent, true)
     document.removeEventListener('focusin', this.handleFocusEvent, true)
     document.removeEventListener('focusout', this.handleFocusEvent, true)
+    if (this.focusRefreshTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.focusRefreshTimerId)
+      this.focusRefreshTimerId = null
+    }
   }
 
   noteHighPriorityInput(windowMs = DEFAULT_INPUT_PROTECTION_MS): void {
@@ -63,6 +77,34 @@ export class InputPriorityLane {
 
   notePromptInput(windowMs = DEFAULT_INPUT_PROTECTION_MS): void {
     this.promptInputUntil = Math.max(this.promptInputUntil, performance.now() + windowMs)
+  }
+
+  /**
+   * Immediately release an active prompt-typing deferral window (e.g. when a
+   * validated prompt send dispatches or focus leaves the prompt editor) so
+   * resulting TUI echoes flush immediately. Intentionally preserves
+   * `promptFocused` so subsequent keystrokes while the editor remains focused
+   * keep `isInputPending()` protection.
+   */
+  releasePromptInput(reason: 'send' | 'blur' = 'send'): void {
+    const remainingMs = this.promptInputUntil - performance.now()
+    const wasActive = remainingMs > 0
+    this.promptInputUntil = 0
+    if (!wasActive) return
+    perfTrace(PERF_TRACE_EVENT.RENDERER_PROMPT_INPUT_RELEASED, {
+      reason,
+      remainingMs: +remainingMs.toFixed(2)
+    })
+    for (const listener of this.promptReleaseListeners) {
+      listener()
+    }
+  }
+
+  onPromptInputReleased(listener: () => void): () => void {
+    this.promptReleaseListeners.add(listener)
+    return () => {
+      this.promptReleaseListeners.delete(listener)
+    }
   }
 
   noteFocusedTaskInput(windowMs = DEFAULT_INPUT_PROTECTION_MS): void {
@@ -94,6 +136,7 @@ export class InputPriorityLane {
   }
 
   private hasBrowserInputPending(): boolean {
+    if (typeof navigator === 'undefined') return false
     const scheduling = (navigator as SchedulingNavigator).scheduling
     try {
       return scheduling?.isInputPending?.({ includeContinuous: false }) === true
@@ -109,17 +152,27 @@ export class InputPriorityLane {
   }
 
   private handleFocusEvent = (): void => {
-    window.setTimeout(() => this.refreshPromptFocus(), 0)
+    if (this.focusRefreshTimerId !== null) {
+      window.clearTimeout(this.focusRefreshTimerId)
+    }
+    this.focusRefreshTimerId = window.setTimeout(() => {
+      this.focusRefreshTimerId = null
+      this.refreshPromptFocus()
+    }, 0)
   }
 
   private refreshPromptFocus(): void {
-    this.promptFocused = isPromptInputTarget(document.activeElement)
+    const wasFocused = this.promptFocused
+    const nextFocused = isPromptInputTarget(document.activeElement)
+    this.promptFocused = nextFocused
+    if (wasFocused && !nextFocused) {
+      this.releasePromptInput('blur')
+    }
   }
 }
 
 export const inputPriorityLane = new InputPriorityLane()
 
 if (typeof window !== 'undefined') {
-  inputPriorityLane.start()
   ;(window as unknown as { __onwardInputPriorityLane?: InputPriorityLane }).__onwardInputPriorityLane = inputPriorityLane
 }

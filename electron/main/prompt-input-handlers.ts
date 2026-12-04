@@ -28,7 +28,8 @@ export function isPromptInputPayload(value: unknown): value is PromptInputPayloa
 export function registerPromptInputHandlers(
   window: BrowserWindow,
   ownsTerminal: (id: string) => boolean,
-  bracketedPasteEnabled: (id: string) => boolean
+  bracketedPasteEnabled: (id: string) => boolean,
+  notifyInteractiveInput?: (id: string) => void
 ): void {
   const trusted = (event: IpcMainInvokeEvent): boolean => !window.isDestroyed() &&
     !window.webContents.isDestroyed() && event.sender === window.webContents &&
@@ -80,9 +81,16 @@ export function registerPromptInputHandlers(
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROMPT_INPUT, { stage: 'ipc-rejected', reason: 'unavailable', terminalId })
       return { ok: false, phase: payload.includePrompt ? 'content' : 'key', contentDelivered: false, reason: 'unavailable' }
     }
-    const result = await ptyManager.sendPromptInput(terminalId, {
-      content: payload.content, includePrompt: payload.includePrompt, terminalKey: payload.terminalKey
-    }, () => bracketedPasteEnabled(terminalId))
+    notifyInteractiveInput?.(terminalId)
+    const result = await ptyManager.sendPromptInput(
+      terminalId,
+      { content: payload.content, includePrompt: payload.includePrompt, terminalKey: payload.terminalKey },
+      () => bracketedPasteEnabled(terminalId),
+      () => notifyInteractiveInput?.(terminalId)
+    )
+    if (result.ok || result.contentDelivered) {
+      notifyInteractiveInput?.(terminalId)
+    }
     if (result.ok && payload.terminalKey === 'Enter') {
       performanceTrace.markTaskRunning(terminalId, undefined, { reason: 'prompt-input-enter' })
     }

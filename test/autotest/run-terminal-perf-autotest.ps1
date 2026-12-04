@@ -93,8 +93,8 @@ if ($content -match "\[AutoTest\] FAIL") {
   exit 1
 }
 
-if ($content -notmatch "TP-09-mode-2026-sync-frame-latency") {
-  Write-Host "Missing TP-09 result; the test may not have executed correctly" -ForegroundColor Yellow
+if ($content -notmatch "TP-14-prompt-send-button-releases-input-priority-keeping-focus") {
+  Write-Host "Missing TP-14 result; the test may not have executed correctly" -ForegroundColor Yellow
   Get-Content $LogFile -Tail 40
   exit 1
 }

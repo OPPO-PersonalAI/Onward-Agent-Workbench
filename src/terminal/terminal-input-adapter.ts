@@ -46,6 +46,7 @@ export class TerminalInputAdapter {
       services.trace('protocol', { reason: 'buffer-switched', buffer: buffer.type, flags: this.protocol.flags })
     }))
     this.subscriptions.push(terminal.parser.registerEscHandler({ final: 'c' }, () => { this.reset('ris'); return false }))
+    this.subscriptions.push(terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { this.resetProtocol('decstr'); return false }))
     terminal.attachCustomKeyEventHandler(event => this.handleKey(event))
   }
 
@@ -65,10 +66,15 @@ export class TerminalInputAdapter {
     void this.paste('native', payload?.kind === 'empty' ? undefined : payload)
   }
 
+  private isApplicationCursorKeys(): boolean {
+    return Boolean(this.terminal.modes?.applicationCursorKeysMode)
+  }
+
   private blur = (): void => {
     // Release only keys whose press reached this exact session before focus moved.
+    const applicationCursorKeys = this.isApplicationCursorKeys()
     for (const { event, flags } of this.held.values()) {
-      const data = encodeTerminalKey({ ...event, type: 'keyup' }, flags, this.services.platform, this.terminal.options.macOptionIsMeta, true)
+      const data = encodeTerminalKey({ ...event, type: 'keyup' }, flags, this.services.platform, this.terminal.options.macOptionIsMeta, true, applicationCursorKeys)
       if (data) this.terminal.input(data, true)
     }
     if (this.held.size || this.consumed.size) this.services.trace('protocol', { reason: 'focus-released', held: this.held.size })
@@ -99,7 +105,7 @@ export class TerminalInputAdapter {
       if (!pressed) return true
       const data = encodeTerminalKey({ ...pressed.event, type: 'keyup', shiftKey: event.shiftKey,
         altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey }, pressed.flags,
-      this.services.platform, this.terminal.options.macOptionIsMeta, true)
+      this.services.platform, this.terminal.options.macOptionIsMeta, true, this.isApplicationCursorKeys())
       if (data) { this.terminal.input(data, true); this.note('releases') }
       event.preventDefault()
       return false
@@ -124,7 +130,14 @@ export class TerminalInputAdapter {
         return false
       }
     }
-    const data = encodeTerminalKey(event, this.protocol.flags, this.services.platform, this.terminal.options.macOptionIsMeta)
+    const data = encodeTerminalKey(
+      event,
+      this.protocol.flags,
+      this.services.platform,
+      this.terminal.options.macOptionIsMeta,
+      false,
+      this.isApplicationCursorKeys()
+    )
     if (data === null) { this.note('legacy'); return true }
     if (data) {
       // Store fields explicitly: native KeyboardEvent properties are not enumerable.
@@ -166,14 +179,18 @@ export class TerminalInputAdapter {
     return this.pending
   }
 
-  reset(reason = 'reset'): void {
-    this.generation++
-    this.pending = Promise.resolve()
+  private resetProtocol(reason: string): void {
     this.held.clear()
-    this.consumed.clear()
     this.protocol.reset()
     this.protocol.buffer = this.terminal.buffer.active.type
     this.services.trace('protocol', { reason, flags: 0 })
+  }
+
+  reset(reason = 'reset'): void {
+    this.generation++
+    this.pending = Promise.resolve()
+    this.consumed.clear()
+    this.resetProtocol(reason)
   }
 
   private unbindElement(): void {

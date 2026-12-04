@@ -27,6 +27,7 @@ import { getTelemetryService } from './telemetry/telemetry-service'
 import { getTelemetryConsent, setTelemetryConsent } from './telemetry/telemetry-consent'
 import { applyTerminalUserEnvVars, sanitizeTerminalEnvWithReport } from './terminal-env'
 import { TerminalDataBuffer } from './terminal-data-buffer'
+import { classifyAutomatedTerminalProtocolReply } from '../shared/terminal-protocol-reply'
 import { createScreenModeState, scanScreenMode, shouldBlockChangeWorkdirForTui, TerminalScreenModeState } from './terminal-screen-mode'
 import {
   getTerminalCwd,
@@ -210,6 +211,29 @@ function updateBracketedPasteMode(id: string, current: boolean, data: string): b
 // Active data buffers keyed by terminal ID
 const terminalDataBuffers = new Map<string, TerminalDataBuffer>()
 let focusedTerminalDataBufferId: string | null = null
+
+function notifyTerminalInteractiveInput(id: string): void {
+  const buf = terminalDataBuffers.get(id)
+  if (buf) buf.notifyInteractiveInput()
+}
+
+function maybeNotifyInteractiveInputForPayload(
+  id: string,
+  channel: 'terminal:write' | 'terminal:send-input-sequence',
+  data: string
+): void {
+  if (!data) return
+  const replyKind = classifyAutomatedTerminalProtocolReply(data)
+  if (replyKind !== null) {
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_PROTOCOL_REPLY_SKIPPED, {
+      terminalId: id,
+      channel,
+      kind: replyKind
+    })
+    return
+  }
+  notifyTerminalInteractiveInput(id)
+}
 
 function setFocusedTerminalDataBuffer(nextTerminalId: string | null): void {
   if (focusedTerminalDataBufferId === nextTerminalId) return
@@ -1704,6 +1728,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   ipcMain.handle(IPC.TERMINAL_WRITE, async (_, id: string, data: string, traceContext?: TraceContext) => {
     // Git activity notification moved to ptyProcess.onData with 500ms throttle
     // (user keystrokes don't change git state; PTY output means command execution)
+    if (typeof data === 'string') {
+      maybeNotifyInteractiveInputForPayload(id, 'terminal:write', data)
+    }
     const flowId = traceContext?.traceFlowId
     const includesEnter = data.includes('\r') || data.includes('\n')
     performanceTrace.markTaskInput(id, flowId, {
@@ -1753,6 +1780,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   })
 
   ipcMain.handle(IPC.TERMINAL_SEND_INPUT_SEQUENCE, async (_, id: string, payload: TerminalInputSequencePayload) => {
+    if (typeof payload?.content === 'string') {
+      maybeNotifyInteractiveInputForPayload(id, 'terminal:send-input-sequence', payload.content)
+    }
     const flowId = payload.traceContext?.traceFlowId
     performanceTrace.markTaskInput(id, flowId, {
       inputKind: payload.kind,
@@ -2518,10 +2548,12 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     // Save cwd so the renderer's restartShell can restore it after agent exit
     agentRestartCwdMap.set(terminalId, restartCwd)
 
-    // Use the same cleanup path as terminal:dispose to drain buffers and unsubscribe watchers
+    // Dispose the previous terminal buffer discarding any pending dead-PTY
+    // bytes so stale output never flushes into the reused session after the
+    // replacement agent PTY spawns.
     const buf = terminalDataBuffers.get(terminalId)
     if (buf) {
-      buf.dispose()
+      buf.dispose({ discardPending: true })
       terminalDataBuffers.delete(terminalId)
     }
     ipcDataCounters.delete(terminalId)
@@ -3069,7 +3101,12 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   windowShortcutLookup = buildWindowShortcutLookup(windowShortcutSnapshot, normalizeAccelerator)
   const ownsTerminal = (id: string) => !mainWindow.isDestroyed() && terminalOwners.get(id) === mainWindow.webContents.id && ptyManager.hasLiveTerminal(id)
   promptInputShortcuts.init(mainWindow, initialSettings.promptInput, ownsTerminal)
-  registerPromptInputHandlers(mainWindow, ownsTerminal, id => terminalBracketedPasteState.get(id) ?? false)
+  registerPromptInputHandlers(
+    mainWindow,
+    ownsTerminal,
+    id => terminalBracketedPasteState.get(id) ?? false,
+    notifyTerminalInteractiveInput
+  )
   const settingsChanged = (registerShortcuts = true) => {
     const next = settingsStorage.get()
     windowShortcutSnapshot = next.shortcuts

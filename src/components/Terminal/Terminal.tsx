@@ -11,11 +11,12 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { SearchAddon } from '@xterm/addon-search'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { installOscCwdAddon } from './oscCwdAddon'
+import { applyTerminalStandards } from '../../terminal/terminal-standards'
 import { getTheme, ThemeName } from '../../themes/terminal-themes'
 import { DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_FONT_FAMILY } from '../../constants/terminal'
 import { requestOpenExternalHttpLink } from '../../utils/externalLink'
 import { useI18n } from '../../i18n/useI18n'
-import { perfTrace } from '../../utils/perf-trace'
+import { perfTrace, perfTraceDiagnostic } from '../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
 import '@xterm/xterm/css/xterm.css'
 import './Terminal.css'
@@ -109,7 +110,7 @@ export function Terminal({
       cursorStyle: 'block',
       allowProposedApi: true,
       scrollback: 10000,
-      tabStopWidth: 4,
+      tabStopWidth: 8,
       rightClickSelectsWord: true
     })
 
@@ -126,6 +127,13 @@ export function Terminal({
     terminal.loadAddon(fitAddon)
     terminal.loadAddon(webLinksAddon)
     terminal.loadAddon(searchAddon)
+    const standards = applyTerminalStandards(terminal, {
+      onUnicode11Fallback: (error) => {
+        perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_UNICODE11_FALLBACK, {
+          reason: error instanceof Error ? error.message : String(error)
+        })
+      }
+    })
 
     // Windows/Linux: Ctrl+C copies selected text, otherwise sends interrupt;
     // Ctrl+V pastes from clipboard. On macOS Cmd+C/V handle copy/paste
@@ -261,6 +269,9 @@ export function Terminal({
       unsubscribeData()
       unsubscribeExit()
       try { oscDisposer.dispose() } catch { /* ignore */ }
+      for (const disposable of standards.disposables) {
+        try { disposable.dispose() } catch { /* ignore */ }
+      }
       window.electronAPI.terminal.dispose(id)
       terminal.dispose()
       isInitialized.current = false

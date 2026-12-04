@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Terminal as XTerm, type ITheme } from '@xterm/xterm'
+import { Terminal as XTerm, type IDisposable, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { SearchAddon } from '@xterm/addon-search'
@@ -43,6 +43,14 @@ import {
 import { performanceTrace } from '../utils/performance-trace'
 import { TerminalInputAdapter } from './terminal-input-adapter'
 import { shouldSkipSubCellFit } from './terminal-resize-scheduler'
+import {
+  applyTerminalStandards,
+  buildSessionReuseModeResetSequence,
+  createSyncBoundaryState,
+  hasNonDefaultScrollRegionOrOriginMode,
+  takePendingDataChunkPreservingSyncBoundary,
+  type SyncBoundaryState
+} from './terminal-standards'
 
 export type { TerminalRendererSurfaceEvent } from './terminal-renderer-lifecycle'
 
@@ -145,6 +153,9 @@ interface TerminalSession {
   outputVisible: boolean
   pendingData: string[]
   pendingDataBytes: number
+  yieldAfterChunk: boolean
+  syncBoundaryState: SyncBoundaryState
+  standardsDisposables: IDisposable[]
   interactiveBoostUntil: number
 }
 
@@ -436,13 +447,15 @@ export class TerminalSessionManager {
       const outputActive = this.isOutputActive(session)
 
       // Fast path: only pure short character echoes (no ESC/CSI control
-      // sequences, <= 64 B, empty pending queue) write synchronously so
-      // typing stays immediate while ANSI erase/redraw frames always coalesce
-      // onto the animation frame without tearing.
+      // sequences, <= 64 B, empty pending queue, outside an open/partial
+      // synchronized output block) write synchronously so typing stays
+      // immediate while ANSI erase/redraw frames always coalesce cleanly.
       if (
         outputActive &&
         session.terminal &&
         session.pendingDataBytes === 0 &&
+        !session.syncBoundaryState.inSync &&
+        session.syncBoundaryState.carry.length === 0 &&
         data.length > 0 &&
         data.length <= TerminalSessionManager.INTERACTIVE_FAST_PATH_BYTES &&
         !containsTerminalEscapeSequence(data)
@@ -514,10 +527,12 @@ export class TerminalSessionManager {
           : session.pendingData.join('')
         session.pendingData = []
         session.pendingDataBytes = 0
+        session.yieldAfterChunk = false
         this.outputScheduler.removeDirty(termId)
         this.writeTerminalData(session, remaining)
       }
 
+      session.syncBoundaryState = createSyncBoundaryState()
       session.inputAdapter.reset('pty-exited')
       session.terminal.writeln(`\x1b[?2026l\r\n[Process exited with code ${exitCode}]`)
       session.terminal.writeln('\r\n[Press any key to restart...]')
@@ -1027,7 +1042,8 @@ export class TerminalSessionManager {
       allowProposedApi: true,
       macOptionIsMeta: options.macOptionIsMeta === true,
       scrollback: 10000,
-      tabStopWidth: 4,
+      // Standard VT100/xterm-256color `it#8` (keep literal for cli-shortcut-compatibility-support eval)
+      tabStopWidth: 8,
       rightClickSelectsWord: true,
       // Auto-follow semantics live entirely in xterm: when the user hasn't
       // scrolled away, output stays pinned to the bottom; when they have,
@@ -1049,6 +1065,13 @@ export class TerminalSessionManager {
     terminal.loadAddon(fitAddon)
     terminal.loadAddon(webLinksAddon)
     terminal.loadAddon(searchAddon)
+    const standards = applyTerminalStandards(terminal, {
+      onUnicode11Fallback: (error) => {
+        perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_UNICODE11_FALLBACK, {
+          reason: error instanceof Error ? error.message : String(error)
+        })
+      }
+    })
 
     // GitStateMirror cwd push: parse OSC 7 / 633 / 1337 / 9 from PTY data
     // and notify both the worker (so it can switch its watcher root) AND
@@ -1164,6 +1187,9 @@ export class TerminalSessionManager {
       outputVisible: this.outputVisibilityState.get(id) ?? true,
       pendingData: [],
       pendingDataBytes: 0,
+      yieldAfterChunk: false,
+      syncBoundaryState: createSyncBoundaryState(),
+      standardsDisposables: standards.disposables,
       interactiveBoostUntil: 0
     }
 
@@ -1174,7 +1200,8 @@ export class TerminalSessionManager {
       isOutputActive: () => this.isOutputActive(session),
       isInteractive: () => this.shouldUseInteractiveBoost(session),
       consumeChunk: (maxBytes) => this.consumePendingDataChunk(session, maxBytes),
-      writeData: (data) => this.writeTerminalData(session, data)
+      shouldYieldAfterChunk: () => session.yieldAfterChunk,
+      writeData: (data, onParsed) => this.writeTerminalData(session, data, onParsed)
     })
     this.syncMainOutputVisibility(session)
     return session
@@ -1351,6 +1378,21 @@ export class TerminalSessionManager {
     const merged = this.consumePendingDataChunk(session, PENDING_DATA_MAX_BYTES)
     if (!merged) return
 
+    // If the chunk stopped at a completed DEC Mode 2026 frame boundary with
+    // another synchronized frame queued, hold the target in the output
+    // scheduler before writing so the immediate `markDirty` call on
+    // visibility restore cannot bypass the paint yield.
+    if (session.yieldAfterChunk) {
+      const onParsed = this.outputScheduler.holdYieldedTarget(session.id, 'visibility')
+      try {
+        this.writeTerminalData(session, merged, onParsed)
+      } catch (error) {
+        this.outputScheduler.removeDirty(session.id)
+        throw error
+      }
+      return
+    }
+
     this.writeTerminalData(session, merged)
 
     if (session.pendingData.length > 0) {
@@ -1389,41 +1431,28 @@ export class TerminalSessionManager {
   }
 
   private consumePendingDataChunk(session: TerminalSession, maxBytes: number): string | null {
+    session.yieldAfterChunk = false
     if (session.pendingData.length === 0) return null
 
-    const chunks: string[] = []
-    let chunkBytes = 0
-
-    while (session.pendingData.length > 0 && chunkBytes < maxBytes) {
-      const next = session.pendingData[0]
-      const remaining = maxBytes - chunkBytes
-
-      if (next.length <= remaining) {
-        chunks.push(next)
-        chunkBytes += next.length
-        session.pendingData.shift()
-        continue
-      }
-
-      if (remaining <= 0) break
-
-      const split = findSafeTerminalChunkSplitIndex(next, remaining, chunkBytes > 0)
-      if (split.index <= 0) break
-
-      if (split.reason !== 'none') {
-        this.noteChunkBoundaryGuarded(session.id, split.backoffBytes, split.reason)
-      }
-
-      chunks.push(next.slice(0, split.index))
-      session.pendingData[0] = next.slice(split.index)
-      chunkBytes += split.index
-      break
+    const result = takePendingDataChunkPreservingSyncBoundary(
+      session.pendingData,
+      maxBytes,
+      findSafeTerminalChunkSplitIndex,
+      session.syncBoundaryState
+    )
+    if (result.boundaryGuard) {
+      this.noteChunkBoundaryGuarded(
+        session.id,
+        result.boundaryGuard.backoffBytes,
+        result.boundaryGuard.reason
+      )
     }
 
-    if (chunkBytes === 0) return null
+    if (result.consumedBytes === 0 || !result.chunk) return null
 
-    session.pendingDataBytes = Math.max(0, session.pendingDataBytes - chunkBytes)
-    return chunks.length === 1 ? chunks[0] : chunks.join('')
+    session.pendingDataBytes = Math.max(0, session.pendingDataBytes - result.consumedBytes)
+    session.yieldAfterChunk = result.hitSyncFrameBoundary && session.pendingData.length > 0
+    return result.chunk
   }
 
   private applyRendererLifecycle(
@@ -2051,12 +2080,51 @@ export class TerminalSessionManager {
     return session.readyPromise
   }
 
+  /**
+   * Reset lingering terminal private modes, pending stale output, Kitty
+   * keyboard protocol stack, and 8-column hardware tab stops when reusing an
+   * existing terminal session for a newly launched coding agent. Preserves
+   * user scrollback history and avoids moving the normal-buffer cursor.
+   */
+  resetSessionModes(id: string): boolean {
+    const session = this.sessions.get(id)
+    if (!session || session.status === 'disposed') return false
+
+    const clearedPendingBytes = session.pendingDataBytes
+    session.pendingData = []
+    session.pendingDataBytes = 0
+    session.yieldAfterChunk = false
+    session.syncBoundaryState = createSyncBoundaryState()
+    this.outputScheduler.removeDirty(id)
+    session.inputAdapter.reset('session-reuse')
+
+    const isAlternateBuffer = session.terminal.buffer.active.type === 'alternate'
+    const resetScrollMargins = hasNonDefaultScrollRegionOrOriginMode(session.terminal)
+    const resetSequence = buildSessionReuseModeResetSequence({
+      isAlternateBuffer,
+      resetScrollMargins
+    })
+    session.terminal.write(resetSequence)
+
+    perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_SESSION_MODES_RESET, {
+      reason: 'session-reuse',
+      isAlternateBuffer,
+      clearedPendingBytes
+    }, id)
+    return true
+  }
+
   private restartShell(id: string): void {
     const session = this.sessions.get(id)
     if (!session || !session.lastOptions) return
 
     this.clearPendingRestoreAnimationFrame(session)
     session.pendingViewportRestore = null
+    session.pendingData = []
+    session.pendingDataBytes = 0
+    session.yieldAfterChunk = false
+    session.syncBoundaryState = createSyncBoundaryState()
+    this.outputScheduler.removeDirty(id)
     session.terminal.clear()
     session.terminal.reset()
     session.inputAdapter.reset('shell-restarted')
@@ -2072,6 +2140,8 @@ export class TerminalSessionManager {
     session.readyPromise = null
     session.pendingData = []
     session.pendingDataBytes = 0
+    session.yieldAfterChunk = false
+    session.syncBoundaryState = createSyncBoundaryState()
     this.outputScheduler.unregisterTarget(id)
     this.outputVisibilityState.delete(id)
     this.staggeredDeactivateQueue.delete(id)
@@ -2102,6 +2172,14 @@ export class TerminalSessionManager {
     window.electronAPI.terminal.dispose(id)
     session.renderer.dispose()
     session.inputAdapter.dispose()
+    for (const disposable of session.standardsDisposables) {
+      try {
+        disposable.dispose()
+      } catch {
+        // Ignore parser disposable cleanup errors during teardown
+      }
+    }
+    session.standardsDisposables = []
     session.terminal.dispose()
 
     if (this.activeInteractiveTerminalId === id) {
@@ -2110,14 +2188,14 @@ export class TerminalSessionManager {
     this.sessions.delete(id)
   }
 
-  private writeTerminalData(session: TerminalSession, data: string): void {
+  private writeTerminalData(session: TerminalSession, data: string, onParsed?: () => void): void {
     // Just hand the bytes to xterm. xterm's native isUserScrolling handles
     // auto-follow: if the user is at the bottom we stay at the bottom; if they
     // scrolled up we keep their position. No programmatic scroll on output.
     const t0 = performance.now()
     const traceStartUs = performanceTrace.nowUs()
     const flowId = performanceTrace.getActiveTerminalFlow(session.id)
-    session.terminal.write(data)
+    session.terminal.write(data, onParsed)
     const durationMs = performance.now() - t0
     perfMonitor.recordXtermWrite(durationMs)
     perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_XTERM_WRITE, {

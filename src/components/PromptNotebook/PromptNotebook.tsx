@@ -18,6 +18,7 @@ import { formatAcceleratorDisplay } from '../../utils/shortcut-display'
 import { performanceTrace } from '../../utils/performance-trace'
 import { perfTraceDiagnostic } from '../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
+import { inputPriorityLane } from '../../terminal/input-priority-lane'
 import { decideDraftPreservation } from './prompt-draft-preservation'
 import { pendingStateFlush, snapshotPromptDraft } from '../../utils/pending-state-flush'
 import type { ScheduleNotification } from '../../hooks/useScheduleEngine'
@@ -451,6 +452,11 @@ export const PromptNotebook = memo(function PromptNotebook({
       ? 'promptInput.runtime.conflict' : 'promptInput.runtime.unavailable'))
     const api = window.electronAPI?.promptInput
     if (!api) return reject('api-unavailable', t('promptInput.runtime.failed'))
+
+    // Release active prompt-typing deferral only after all draft, IME, modal,
+    // and target validations pass so resulting terminal echoes render right away
+    // for both Send button clicks and prompt shortcuts.
+    inputPriorityLane.releasePromptInput('send')
 
     inputBusyRef.current = true
     setInputBusy(true)

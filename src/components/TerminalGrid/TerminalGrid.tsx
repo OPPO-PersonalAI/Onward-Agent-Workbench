@@ -3446,6 +3446,10 @@ export const TerminalGrid = memo(function TerminalGrid({
       console.error('Failed to launch coding agent:', result.error || 'unknown error')
       return
     }
+    // Reset lingering terminal private modes, Kitty keyboard stack, pending
+    // stale output, and 8-column tab stops only after validation succeeds and
+    // main has replaced the old PTY without flushing dead trailing bytes.
+    terminalSessionManager.resetSessionModes(codingAgentTerminalId)
     terminalSessionManager.focus(codingAgentTerminalId)
     setCodingAgentModalOpen(false)
     setCodingAgentTerminalId(null)

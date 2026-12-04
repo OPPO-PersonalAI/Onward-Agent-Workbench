@@ -19,6 +19,11 @@
  *   TP-07  DEC Mode 2026 multi-chunk redraw — N=5 trials, zero blank/torn onRender frames
  *   TP-08  Unsynced short-erase coalescing under interactiveBoost — N=5 trials, zero blank frames
  *   TP-09  DEC Mode 2026 single-frame commit-to-render latency (< 50 ms, N=3 trials, >=1 within budget)
+ *   TP-10  Tab stops (8-col) & DECST8C (CSI ? 5 W) AGY replay after TBC (CSI 3 g) — N=5 trials
+ *   TP-11  Unicode 11 emoji width (🚀✅⚡🔥🧪) & vertical CUU wrap-drift protection — N=5 trials
+ *   TP-12  DEC Mode 2026 cross-chunk boundary (?2026l + unclosed ?2026h) event-order & yield — N=5 trials
+ *   TP-13  ED 3 (CSI 3 J) scroll unlock & session-reuse mode reset cursor preservation — N=5 trials
+ *   TP-14  Prompt Panel Send button releases prompt deferral while preserving editor focus — N=5 trials
  */
 import type { AutotestContext, TestResult } from './types'
 
@@ -29,22 +34,57 @@ type PerfMonitorLike = {
   recordInputLatency: (latencyMs: number) => void
 }
 
+type XTermBufferCellLike = {
+  getChars: () => string
+  getWidth: () => number
+}
+
 type XTermBufferLineLike = {
   translateToString: (trimRight?: boolean) => string
+  getCell?: (x: number) => XTermBufferCellLike | undefined
 }
 
 type XTermLike = {
   input: (data: string, wasUserInput?: boolean) => void
   write: (data: string, callback?: () => void) => void
+  scrollLines?: (amount: number) => void
+  scrollToBottom?: () => void
   onData: (listener: (data: string) => void) => { dispose: () => void }
   onRender: (listener: (range: { start: number; end: number }) => void) => { dispose: () => void }
   rows: number
   cols: number
+  options?: {
+    tabStopWidth?: number
+  }
+  modes?: {
+    applicationCursorKeysMode?: boolean
+    bracketedPasteMode?: boolean
+    sendFocusMode?: boolean
+    synchronizedOutputMode?: boolean
+    wraparoundMode?: boolean
+  }
+  unicode?: {
+    activeVersion?: string
+    versions?: string[]
+  }
   buffer: {
     active: {
+      type?: 'normal' | 'alternate'
       baseY: number
       viewportY: number
+      cursorX: number
+      cursorY: number
       getLine: (y: number) => XTermBufferLineLike | undefined
+    }
+  }
+  _core?: {
+    _bufferService?: {
+      isUserScrolling?: boolean
+    }
+    _viewport?: {
+      _scrollableElement?: {
+        getScrollPosition?: () => { scrollTop: number }
+      }
     }
   }
 }
@@ -52,11 +92,33 @@ type XTermLike = {
 type ManagedSessionLike = {
   terminal: XTermLike
   interactiveBoostUntil?: number
+  pendingData?: string[]
+  pendingDataBytes?: number
+  inputAdapter?: {
+    protocol?: {
+      flags: number
+      depth: number
+    }
+  } | null
 }
 
 type TerminalSessionManagerLike = {
   focusIfNeeded: (id: string) => boolean
   getSession: (id: string) => ManagedSessionLike | undefined
+  resetSessionModes?: (id: string) => boolean
+  outputScheduler?: {
+    markDirty: (id: string, interactive?: boolean) => void
+    getSyncBoundaryYieldCount?: (id?: string) => number
+  }
+}
+
+type InputPriorityLaneLike = {
+  notePromptInput: (windowMs?: number) => void
+  releasePromptInput: () => void
+  onPromptInputReleased: (listener: () => void) => () => void
+  hasRecentPromptInput: () => boolean
+  shouldYieldToPromptInput: () => boolean
+  promptFocused?: boolean
 }
 
 function getPerfMonitor(): PerfMonitorLike | null {
@@ -65,6 +127,10 @@ function getPerfMonitor(): PerfMonitorLike | null {
 
 function getSessionManager(): TerminalSessionManagerLike | null {
   return ((window as unknown as { __terminalSessionManager?: TerminalSessionManagerLike }).__terminalSessionManager) ?? null
+}
+
+function getInputPriorityLane(): InputPriorityLaneLike | null {
+  return ((window as unknown as { __onwardInputPriorityLane?: InputPriorityLaneLike }).__onwardInputPriorityLane) ?? null
 }
 
 async function measureEchoLatencies(
@@ -1000,6 +1066,923 @@ export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult
         terminalId
       })
     }
+  }
+
+  // TP-10: Standard 8-col tab stops & DECST8C (CSI ? 5 W) AGY replay after TBC (CSI 3 g) — N=5 trials
+  if (!cancelled()) {
+    log('TP-10:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const TRIALS = 5
+      const tabStopWidth = attached.terminal.options?.tabStopWidth
+      const trialDetails: Array<Record<string, unknown>> = []
+      let allTrialsOk = tabStopWidth === 8
+
+      const verifyTabTrial = (t: number) => {
+        const row4 = readViewportRow(attached.terminal, 4)
+        const row6 = readViewportRow(attached.terminal, 6)
+        const row7 = readViewportRow(attached.terminal, 7)
+        const row8 = readViewportRow(attached.terminal, 8)
+        const row9 = readViewportRow(attached.terminal, 9)
+        const active = attached.terminal.buffer.active
+        const expectedRow4 = `> please_T${t}`
+        const expectedRow7 = '  spacing in agy cli prEDIT ompt box 123456'
+        const expectedRow9 = `${' '.repeat(24)}↓ ${50 + t} lines`
+        const row4Ok = row4 === expectedRow4
+        const row6Ok = row6.trim() === 'G'
+        const row7Ok = row7 === expectedRow7
+        const row8Ok = row8.indexOf('Show available') === 27 && !row8.includes('Z')
+        const row9Ok = row9 === expectedRow9 && !row9.includes('44')
+        const cursorOk = active.cursorX === expectedRow4.length && active.cursorY === 3
+        const ok = row4Ok && row6Ok && row7Ok && row8Ok && row9Ok && cursorOk
+        return {
+          trial: t,
+          ok,
+          row4Ok,
+          row6Ok,
+          row7Ok,
+          row8Ok,
+          row9Ok,
+          cursorOk,
+          cursor: { x: active.cursorX, y: active.cursorY },
+          row4,
+          row7,
+          row8,
+          row9
+        }
+      }
+
+      if (platform !== 'win32') {
+        try {
+          await window.electronAPI.terminal.write(
+            terminalId,
+            `node "${probeScriptPath}" --mode tab-stops-agy --trials ${TRIALS} --handshake${lineEnding}`
+          )
+          const readyObserved = await waitFor(
+            'tp10-tab-stops-ready',
+            () => readViewportRow(attached.terminal, 12).includes('__AGY_TAB_STOPS_READY__'),
+            7000,
+            40
+          )
+          if (!readyObserved) {
+            allTrialsOk = false
+            trialDetails.push({ reason: 'probe ready marker not observed', row12: readViewportRow(attached.terminal, 12) })
+          } else {
+            await window.electronAPI.terminal.write(terminalId, 'G')
+            await sleep(40)
+            for (let t = 1; t <= TRIALS; t++) {
+              await window.electronAPI.terminal.write(terminalId, 'T')
+              const trialMarkerSeen = await waitFor(
+                `tp10-trial-${t}`,
+                () => readViewportRow(attached.terminal, 12).includes(`__AGY_TAB_STOPS_TRIAL_${t}__`),
+                4000,
+                25
+              )
+              await sleep(30)
+              const check = verifyTabTrial(t)
+              trialDetails.push({ ...check, trialMarkerSeen })
+              if (!trialMarkerSeen || !check.ok) allTrialsOk = false
+            }
+          }
+        } finally {
+          await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+          await sleep(220)
+        }
+      } else {
+        // On Windows Inbox ConPTY (which can strip/rewrite CSI ? 5 W or HT), exercise xterm 6.0 directly.
+        for (let t = 1; t <= TRIALS; t++) {
+          let payload = '\x1b[2J\x1b[H\x1b[3g\x1b[?5W'
+          payload += '\x1b[7;1H  spacing in agy cli prEompt box 123456\x1b[2ZDIT ompt box 123456'
+          payload += '\x1b[8;1H> /help\t\t\t   ZZZZZShow available\x1b[8;28H\x1b[5P'
+          payload += `\x1b[9;1H${' '.repeat(24)}↓ 44 lines\x1b[9;2H\t\t\t↓ ${50 + t}`
+          payload += '\x1b[4;1H> \x1b[6;1H? for shortcuts\x1b[4;3H'
+          payload += '\x1b[?2026hp\n\n\t\t\t\t\x1b[1K \x1b[2mG\x1b[m\x1b[2A\x1b[31D\x1b[?2026l'
+          payload += `\x1b[?2026hlease_T${t}\x1b[?2026l`
+          await new Promise<void>((resolve) => attached.terminal.write(payload, () => resolve()))
+          await sleep(25)
+          const check = verifyTabTrial(t)
+          trialDetails.push(check)
+          if (!check.ok) allTrialsOk = false
+        }
+      }
+
+      _assert('TP-10-tab-stop-decst8c-agy-replay', allTrialsOk && trialDetails.length === TRIALS, {
+        tabStopWidth,
+        trials: TRIALS,
+        platform,
+        passedTrials: trialDetails.filter((d) => d.ok === true).length,
+        trialDetails
+      })
+    } else {
+      _assert('TP-10-tab-stop-decst8c-agy-replay', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
+    await sleep(200)
+  }
+
+  // TP-11: Unicode 11 emoji width (🚀✅⚡🔥🧪) & vertical CUU wrap-drift protection — N=5 trials
+  if (!cancelled()) {
+    log('TP-11:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const TRIALS = 5
+      const activeUnicodeVersion = attached.terminal.unicode?.activeVersion ?? null
+      const termCols = attached.terminal.cols
+      const trialDetails: Array<Record<string, unknown>> = []
+      let allTrialsOk = activeUnicodeVersion === '11'
+
+      const getViewportLine = (oneBasedRow: number) => {
+        const active = attached.terminal.buffer.active
+        return active.getLine(active.baseY + (oneBasedRow - 1))
+      }
+
+      const verifyUnicodeTrial = (t: number) => {
+        const historyIntact = [1, 2, 3, 4, 5].every((r) =>
+          readViewportRow(attached.terminal, r) === `HISTORY_LINE_${r}_T${t}`
+        )
+        const promptMatches: Array<{ row: number; text: string }> = []
+        for (let r = 1; r <= 12; r++) {
+          const text = readViewportRow(attached.terminal, r)
+          if (text.includes('> prompt box (tick')) {
+            promptMatches.push({ row: r, text })
+          }
+        }
+        const singleFinalPromptOk =
+          promptMatches.length === 1 &&
+          promptMatches[0].row === 9 &&
+          promptMatches[0].text === `> prompt box (tick 5_T${t})`
+
+        const row10Line = getViewportLine(10)
+        const row11Line = getViewportLine(11)
+        const row12Line = getViewportLine(12)
+        const bmpEmojiWidth = row10Line?.getCell?.(2)?.getWidth() ?? null
+        const astralEmojiWidth = row11Line?.getCell?.(2)?.getWidth() ?? null
+        const pipeCols = [
+          row10Line?.getCell?.(12)?.getChars() ?? '',
+          row11Line?.getCell?.(12)?.getChars() ?? '',
+          row12Line?.getCell?.(12)?.getChars() ?? ''
+        ]
+        const tableAligned =
+          bmpEmojiWidth === 2 &&
+          astralEmojiWidth === 2 &&
+          pipeCols.every((ch) => ch === '|')
+
+        const row13 = readViewportRow(attached.terminal, 13)
+        const active = attached.terminal.buffer.active
+        // '> '(2) + '🚀'(2) + '🔥'(2) + '🧪'(2) + 'abc'(3) = 11 cells under Unicode 11 (vs 8 under Unicode 6).
+        // `\b \b` overwrites 'def' with explicit ASCII spaces, which xterm's translateToString(true) preserves.
+        const emojiInputOk =
+          row13.trimEnd() === '> 🚀🔥🧪abc' &&
+          active.cursorX === 11 &&
+          active.cursorY === 12
+
+        const ok = historyIntact && singleFinalPromptOk && tableAligned && emojiInputOk
+        return {
+          trial: t,
+          ok,
+          historyIntact,
+          singleFinalPromptOk,
+          promptMatches,
+          tableAligned,
+          bmpEmojiWidth,
+          astralEmojiWidth,
+          pipeCols,
+          emojiInputOk,
+          row13,
+          cursor: { x: active.cursorX, y: active.cursorY }
+        }
+      }
+
+      if (platform !== 'win32') {
+        try {
+          await window.electronAPI.terminal.write(
+            terminalId,
+            `node "${probeScriptPath}" --mode unicode11-emoji --trials ${TRIALS} --cols ${termCols} --handshake${lineEnding}`
+          )
+          const readyObserved = await waitFor(
+            'tp11-unicode11-ready',
+            () => readViewportRow(attached.terminal, 14).includes('__AGY_UNICODE11_READY__'),
+            7000,
+            40
+          )
+          if (!readyObserved) {
+            allTrialsOk = false
+            trialDetails.push({ reason: 'probe ready marker not observed', row14: readViewportRow(attached.terminal, 14) })
+          } else {
+            await window.electronAPI.terminal.write(terminalId, 'G')
+            await sleep(40)
+            for (let t = 1; t <= TRIALS; t++) {
+              await window.electronAPI.terminal.write(terminalId, 'T')
+              const trialMarkerSeen = await waitFor(
+                `tp11-trial-${t}`,
+                () => readViewportRow(attached.terminal, 14).includes(`__AGY_UNICODE11_TRIAL_${t}__`),
+                4000,
+                25
+              )
+              await sleep(30)
+              const check = verifyUnicodeTrial(t)
+              trialDetails.push({ ...check, trialMarkerSeen })
+              if (!trialMarkerSeen || !check.ok) allTrialsOk = false
+            }
+          }
+        } finally {
+          await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+          await sleep(220)
+        }
+      } else {
+        const padLen = Math.max(4, termCols - 6)
+        const emojiWrapLine = `${'A'.repeat(padLen)}🚀✅⚡🔥`
+        for (let t = 1; t <= TRIALS; t++) {
+          let payload = '\x1b[2J\x1b[H'
+          for (let r = 1; r <= 5; r++) {
+            payload += `\x1b[${r};1HHISTORY_LINE_${r}_T${t}`
+          }
+          for (let tick = 1; tick <= 5; tick++) {
+            if (tick === 1) {
+              payload += `\x1b[?2026h\x1b[7;1H${emojiWrapLine}\r\n> prompt box (tick ${tick}_T${t})\x1b[?2026l`
+            } else {
+              payload += `\x1b[?2026h\x1b[2A\r\x1b[J${emojiWrapLine}\r\n> prompt box (tick ${tick}_T${t})\x1b[?2026l`
+            }
+          }
+          payload += '\x1b[10;1H| ✅ | PASS |'
+          payload += '\x1b[11;1H| 🚀 | PASS |'
+          payload += '\x1b[12;1H| AA | PASS |'
+          payload += '\x1b[13;1H> 🚀🔥🧪abcdef\b \b\b \b\b \b'
+          await new Promise<void>((resolve) => attached.terminal.write(payload, () => resolve()))
+          await sleep(25)
+          const check = verifyUnicodeTrial(t)
+          trialDetails.push(check)
+          if (!check.ok) allTrialsOk = false
+        }
+      }
+
+      _assert('TP-11-unicode11-emoji-width-and-wrap-drift', allTrialsOk && trialDetails.length === TRIALS, {
+        activeUnicodeVersion,
+        termCols,
+        trials: TRIALS,
+        platform,
+        passedTrials: trialDetails.filter((d) => d.ok === true).length,
+        trialDetails
+      })
+    } else {
+      _assert('TP-11-unicode11-emoji-width-and-wrap-drift', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
+    await sleep(200)
+  }
+
+  // TP-12: DEC Mode 2026 cross-chunk boundary rendering — completed ?2026l followed by
+  // an unclosed ?2026h chunk in pendingData must trigger the sync-boundary yield and paint
+  // Frame 1 strictly BEFORE Frame 2 closes across N=5 trials (pure event-order boolean gate,
+  // zero wall-clock SLA budget, fail-closed if renderer boundary hooks are unavailable).
+  const writeTerminalAsync = (term: XTermLike, data: string) =>
+    new Promise<void>((resolve) => term.write(data, () => resolve()))
+  const waitAnimationFrames = async (count = 2) => {
+    for (let i = 0; i < count; i++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    }
+  }
+  const readTailFromTerminal = (term: XTermLike, lines = 28): string => {
+    const active = term.buffer.active
+    const total = active.baseY + term.rows
+    const start = Math.max(0, total - lines)
+    const out: string[] = []
+    for (let y = start; y < total; y++) {
+      out.push(active.getLine(y)?.translateToString(true) ?? '')
+    }
+    return out.join('\n')
+  }
+  const readScrollTop = (term: XTermLike): number | null => {
+    const pos = term._core?._viewport?._scrollableElement?.getScrollPosition?.()
+    return typeof pos?.scrollTop === 'number' ? pos.scrollTop : null
+  }
+
+  if (!cancelled()) {
+    log('TP-12:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+    const outputScheduler = sessionManager?.outputScheduler
+
+    const hasBoundaryHooks =
+      Boolean(terminalId && attached) &&
+      Array.isArray(attached?.pendingData) &&
+      typeof outputScheduler?.markDirty === 'function' &&
+      typeof outputScheduler?.getSyncBoundaryYieldCount === 'function'
+
+    if (terminalId && attached && hasBoundaryHooks && outputScheduler) {
+      sessionManager?.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const TRIALS = 5
+      // Strictly below xterm 6.0's 1000 ms internal Mode 2026 safety timeout so a merged/stalled
+      // Frame 1 cannot pass by waiting out xterm's timeout before Frame 2 is released.
+      const F1_PRE_CLOSE_WAIT_MS = 700
+      const deterministicDetails: Array<Record<string, unknown>> = []
+      const ptyDetails: Array<Record<string, unknown>> = []
+      let deterministicOk = true
+      let ptyOk = true
+      let ptyYieldTotal = 0
+
+      // Part A (all platforms, N=5): Deterministic renderer coalescence gate.
+      // Enqueue completed Frame 1 + unclosed Frame 2 together in pendingData and assert:
+      //   1. getSyncBoundaryYieldCount increments (coalescence + boundary split actually ran)
+      //   2. Frame 1 renders strictly BEFORE frame2Close is even enqueued
+      //   3. Frame 2 renders cleanly after frame2Close is enqueued.
+      const detFiller = `\x1b[6;1HBOUNDARY_FILLER_${'='.repeat(48)}`
+      for (let t = 1; t <= TRIALS; t++) {
+        const f1Marker = `AGY_DET_F1_GEN_${t}`
+        const f2DoneMarker = `AGY_DET_F2_DONE_${t}`
+        const frame1 = `\x1b[?2026h\x1b[4;1H\x1b[2K${f1Marker}\x1b[?2026l`
+        let frame2Open = `\x1b[?2026h\x1b[5;1H\x1b[2KAGY_DET_F2_OPEN_${t}`
+        while (frame2Open.length < 4 * 1024) frame2Open += detFiller
+        const frame2Close = `\x1b[5;1H\x1b[2K${f2DoneMarker}\x1b[?2026l`
+
+        let f1Rendered = false
+        let f2DoneRendered = false
+        const sub = attached.terminal.onRender(() => {
+          if (!f1Rendered && readViewportRow(attached.terminal, 4).includes(f1Marker)) {
+            f1Rendered = true
+          }
+          if (!f2DoneRendered && readViewportRow(attached.terminal, 5).includes(f2DoneMarker)) {
+            f2DoneRendered = true
+          }
+        })
+        try {
+          const yieldBefore = outputScheduler.getSyncBoundaryYieldCount!(terminalId)
+          attached.pendingData!.push(frame1, frame2Open)
+          attached.pendingDataBytes = (attached.pendingDataBytes ?? 0) + frame1.length + frame2Open.length
+          outputScheduler.markDirty(terminalId, true)
+
+          const f1BeforeClose = await waitFor(
+            `tp12-det-trial-${t}-f1`,
+            () => f1Rendered || readViewportRow(attached.terminal, 4).includes(f1Marker),
+            F1_PRE_CLOSE_WAIT_MS,
+            15
+          )
+          const yieldAfterF1 = outputScheduler.getSyncBoundaryYieldCount!(terminalId)
+          const yieldDelta = yieldAfterF1 - yieldBefore
+          const f2NotYetClosed = !readViewportRow(attached.terminal, 5).includes(f2DoneMarker)
+
+          attached.pendingData!.push(frame2Close)
+          attached.pendingDataBytes = (attached.pendingDataBytes ?? 0) + frame2Close.length
+          outputScheduler.markDirty(terminalId, true)
+
+          const f2DoneObserved = await waitFor(
+            `tp12-det-trial-${t}-f2`,
+            () => f2DoneRendered || readViewportRow(attached.terminal, 5).includes(f2DoneMarker),
+            1500,
+            20
+          )
+          const ok = f1BeforeClose && f2NotYetClosed && yieldDelta >= 1 && f2DoneObserved
+          deterministicDetails.push({
+            trial: t,
+            ok,
+            f1BeforeClose,
+            f2NotYetClosed,
+            yieldDelta,
+            f2DoneObserved
+          })
+          if (!ok) deterministicOk = false
+        } finally {
+          sub.dispose()
+        }
+        await sleep(30)
+      }
+
+      // Part B (POSIX, N=5): Real PTY -> TerminalDataBuffer -> IPC -> renderer roundtrip.
+      // Holds Frame 2 open in agy-sync-probe.mjs until we send 'R' AFTER Frame 1 paints.
+      if (platform !== 'win32') {
+        try {
+          await window.electronAPI.terminal.write(
+            terminalId,
+            `node "${probeScriptPath}" --mode sync-boundary-remerge --trials ${TRIALS} --hold-open-ms 1500 --handshake${lineEnding}`
+          )
+          const readyObserved = await waitFor(
+            'tp12-boundary-ready',
+            () => readViewportRow(attached.terminal, 12).includes('__AGY_BOUNDARY_READY__'),
+            7000,
+            40
+          )
+          if (!readyObserved) {
+            ptyOk = false
+            ptyDetails.push({ reason: 'probe ready marker not observed', row12: readViewportRow(attached.terminal, 12) })
+          } else {
+            await window.electronAPI.terminal.write(terminalId, 'G')
+            for (let t = 1; t <= TRIALS; t++) {
+              const f1Marker = `AGY_BOUNDARY_F1_GEN_${t}`
+              const f2DoneMarker = `AGY_BOUNDARY_F2_DONE_${t}`
+              let f1Rendered = false
+              let f2DoneRendered = false
+
+              const sub = attached.terminal.onRender(() => {
+                if (!f1Rendered && readViewportRow(attached.terminal, 4).includes(f1Marker)) {
+                  f1Rendered = true
+                }
+                if (!f2DoneRendered && readViewportRow(attached.terminal, 5).includes(f2DoneMarker)) {
+                  f2DoneRendered = true
+                }
+              })
+              try {
+                // Start right after a vsync boundary so main's sync-end + 64 KB force-bytes
+                // IPC chunks land inside the same renderer frame window.
+                await waitAnimationFrames(1)
+                const yieldBefore = outputScheduler.getSyncBoundaryYieldCount!(terminalId)
+                await window.electronAPI.terminal.write(terminalId, 'T')
+
+                const f1BeforeRelease = await waitFor(
+                  `tp12-pty-trial-${t}-f1`,
+                  () => f1Rendered || readViewportRow(attached.terminal, 4).includes(f1Marker),
+                  F1_PRE_CLOSE_WAIT_MS,
+                  15
+                )
+                const yieldAfterF1 = outputScheduler.getSyncBoundaryYieldCount!(terminalId)
+                const yieldDelta = yieldAfterF1 - yieldBefore
+                ptyYieldTotal += yieldDelta
+                const f2NotYetClosed = !readViewportRow(attached.terminal, 5).includes(f2DoneMarker)
+
+                // Release Frame 2's closing ?2026l only after verifying Frame 1 painted.
+                await window.electronAPI.terminal.write(terminalId, 'R')
+                const f2DoneObserved = await waitFor(
+                  `tp12-pty-trial-${t}-f2`,
+                  () => f2DoneRendered || readViewportRow(attached.terminal, 5).includes(f2DoneMarker),
+                  2000,
+                  20
+                )
+                const ok = f1BeforeRelease && f2NotYetClosed && f2DoneObserved
+                ptyDetails.push({
+                  trial: t,
+                  ok,
+                  f1BeforeRelease,
+                  f2NotYetClosed,
+                  yieldDelta,
+                  f2DoneObserved
+                })
+                if (!ok) ptyOk = false
+              } finally {
+                sub.dispose()
+              }
+              await sleep(30)
+            }
+          }
+        } finally {
+          await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+          await sleep(220)
+        }
+        if (ptyYieldTotal < 1) {
+          ptyOk = false
+        }
+      }
+
+      const overallOk =
+        deterministicOk &&
+        deterministicDetails.length === TRIALS &&
+        (platform === 'win32' || (ptyOk && ptyDetails.length === TRIALS && ptyYieldTotal >= 1))
+
+      _assert('TP-12-mode-2026-cross-chunk-boundary-no-stall', overallOk, {
+        trials: TRIALS,
+        platform,
+        deterministicOk,
+        deterministicPassed: deterministicDetails.filter((d) => d.ok === true).length,
+        deterministicDetails,
+        ptyOk: platform === 'win32' ? 'skipped-win32' : ptyOk,
+        ptyYieldTotal,
+        ptyDetails
+      })
+    } else {
+      _assert('TP-12-mode-2026-cross-chunk-boundary-no-stall', false, {
+        reason: 'required renderer boundary hooks unavailable (fail closed)',
+        terminalId,
+        hasAttached: Boolean(attached),
+        hasPendingData: Array.isArray(attached?.pendingData),
+        hasMarkDirty: typeof outputScheduler?.markDirty === 'function',
+        hasYieldCount: typeof outputScheduler?.getSyncBoundaryYieldCount === 'function'
+      })
+    }
+    await sleep(150)
+  }
+
+  // TP-13: ED 3 (CSI 3 J) scroll-sticking unlock + session-reuse mode reset cursor preservation — N=5 trials
+  if (!cancelled()) {
+    log('TP-13:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (
+      terminalId &&
+      attached &&
+      typeof attached.terminal.scrollLines === 'function' &&
+      typeof sessionManager?.resetSessionModes === 'function'
+    ) {
+      sessionManager.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(150)
+
+      const TRIALS = 5
+      const ed3Details: Array<Record<string, unknown>> = []
+      const resetDetails: Array<Record<string, unknown>> = []
+      let ed3AllOk = true
+      let resetAllOk = true
+
+      // Part A: Scrolled-up terminal receiving CSI 3 J must clear isUserScrolling, sync
+      // scrollTop back to 0 on rAF, and auto-follow subsequent scrollback growth.
+      const seedCount = Math.max(45, attached.terminal.rows + 35)
+      const followCount = Math.max(35, attached.terminal.rows + 25)
+      for (let t = 1; t <= TRIALS; t++) {
+        let seedPayload = '\x1b[2J\x1b[3J\x1b[H'
+        for (let i = 1; i <= seedCount; i++) {
+          seedPayload += `ED3_SEED_T${t}_LINE_${i}\r\n`
+        }
+        await writeTerminalAsync(attached.terminal, seedPayload)
+        await waitAnimationFrames(2)
+
+        attached.terminal.scrollLines!(-20)
+        await waitAnimationFrames(2)
+
+        const preBaseY = attached.terminal.buffer.active.baseY
+        const preViewportY = attached.terminal.buffer.active.viewportY
+        const preIsUserScrolling = Boolean(attached.terminal._core?._bufferService?.isUserScrolling)
+        const preScrollTop = readScrollTop(attached.terminal)
+        const preOk =
+          preBaseY >= 20 &&
+          preViewportY < preBaseY &&
+          preIsUserScrolling &&
+          typeof preScrollTop === 'number' &&
+          preScrollTop > 0
+
+        await writeTerminalAsync(attached.terminal, '\x1b[2J\x1b[3J\x1b[H')
+        await waitAnimationFrames(2)
+
+        const postBaseY = attached.terminal.buffer.active.baseY
+        const postViewportY = attached.terminal.buffer.active.viewportY
+        const postIsUserScrolling = Boolean(attached.terminal._core?._bufferService?.isUserScrolling)
+        const postScrollTop = readScrollTop(attached.terminal)
+        const postOk =
+          postBaseY === 0 &&
+          postViewportY === 0 &&
+          !postIsUserScrolling &&
+          postScrollTop === 0
+
+        let followPayload = ''
+        for (let i = 1; i <= followCount; i++) {
+          followPayload += `ED3_FOLLOW_T${t}_LINE_${i}\r\n`
+        }
+        await writeTerminalAsync(attached.terminal, followPayload)
+        await waitAnimationFrames(2)
+
+        const followBaseY = attached.terminal.buffer.active.baseY
+        const followViewportY = attached.terminal.buffer.active.viewportY
+        const followIsUserScrolling = Boolean(attached.terminal._core?._bufferService?.isUserScrolling)
+        const followOk =
+          followBaseY >= 20 &&
+          followViewportY === followBaseY &&
+          !followIsUserScrolling
+
+        const ok = preOk && postOk && followOk
+        ed3Details.push({
+          trial: t,
+          ok,
+          pre: { preBaseY, preViewportY, preIsUserScrolling, preScrollTop },
+          post: { postBaseY, postViewportY, postIsUserScrolling, postScrollTop },
+          follow: { followBaseY, followViewportY, followIsUserScrolling }
+        })
+        if (!ok) ed3AllOk = false
+      }
+
+      // Part B: resetSessionModes on normal buffer preserves cursor (x > 0, y > 0), clears
+      // pendingData / stale private modes / Kitty stack, restores 8-col tab stops after TBC,
+      // and exits alternate screen when invoked on an alternate buffer.
+      for (let t = 1; t <= TRIALS; t++) {
+        await writeTerminalAsync(
+          attached.terminal,
+          '\x1b[2J\x1b[3J\x1b[H\x1b[6;15H\x1b[3g\x1b[?2004h\x1b[?1h\x1b[?1004h\x1b[?2026h\x1b[>5u'
+        )
+        const preCursorX = attached.terminal.buffer.active.cursorX
+        const preCursorY = attached.terminal.buffer.active.cursorY
+        const preModes = {
+          bracketedPaste: Boolean(attached.terminal.modes?.bracketedPasteMode),
+          appCursor: Boolean(attached.terminal.modes?.applicationCursorKeysMode),
+          sendFocus: Boolean(attached.terminal.modes?.sendFocusMode),
+          syncOutput: Boolean(attached.terminal.modes?.synchronizedOutputMode)
+        }
+        const preKittyFlags = attached.inputAdapter?.protocol?.flags ?? null
+        const preOk =
+          preCursorX === 14 &&
+          preCursorY === 5 &&
+          preModes.bracketedPaste &&
+          preModes.appCursor &&
+          preModes.sendFocus &&
+          preModes.syncOutput &&
+          (preKittyFlags === null || preKittyFlags === 5)
+
+        const staleToken = `STALE_SESSION_REUSE_T${t}`
+        if (Array.isArray(attached.pendingData)) {
+          attached.pendingData.push(staleToken)
+          attached.pendingDataBytes = (attached.pendingDataBytes ?? 0) + staleToken.length
+        }
+
+        const resetResult = sessionManager.resetSessionModes(terminalId)
+        await writeTerminalAsync(attached.terminal, '')
+        await waitAnimationFrames(2)
+
+        const postCursorX = attached.terminal.buffer.active.cursorX
+        const postCursorY = attached.terminal.buffer.active.cursorY
+        const cursorPreserved = postCursorX === 14 && postCursorY === 5
+        const pendingCleared =
+          (!Array.isArray(attached.pendingData) || attached.pendingData.length === 0) &&
+          !readTailFromTerminal(attached.terminal, 24).includes(staleToken)
+        const postModes = {
+          bracketedPaste: Boolean(attached.terminal.modes?.bracketedPasteMode),
+          appCursor: Boolean(attached.terminal.modes?.applicationCursorKeysMode),
+          sendFocus: Boolean(attached.terminal.modes?.sendFocusMode),
+          syncOutput: Boolean(attached.terminal.modes?.synchronizedOutputMode),
+          wraparound: Boolean(attached.terminal.modes?.wraparoundMode)
+        }
+        const modesCleared =
+          !postModes.bracketedPaste &&
+          !postModes.appCursor &&
+          !postModes.sendFocus &&
+          !postModes.syncOutput &&
+          postModes.wraparound
+        const postKittyFlags = attached.inputAdapter?.protocol?.flags ?? null
+        const kittyCleared = postKittyFlags === null || postKittyFlags === 0
+
+        // Verify in-band DECST8C restored 8-column tab stops after CSI 3 g.
+        await writeTerminalAsync(attached.terminal, '\x1b[8;1H\tX')
+        const row8 = readViewportRow(attached.terminal, 8)
+        const tabStopCol = row8.indexOf('X')
+        const tabStopsRestored = tabStopCol === 8
+
+        // Verify alternate screen buffer exits back to normal buffer on resetSessionModes.
+        await writeTerminalAsync(attached.terminal, '\x1b[?1049h')
+        const enteredAlt = attached.terminal.buffer.active.type === 'alternate'
+        sessionManager.resetSessionModes(terminalId)
+        await writeTerminalAsync(attached.terminal, '')
+        const exitedAlt = attached.terminal.buffer.active.type === 'normal'
+
+        const ok =
+          preOk &&
+          resetResult &&
+          cursorPreserved &&
+          pendingCleared &&
+          modesCleared &&
+          kittyCleared &&
+          tabStopsRestored &&
+          enteredAlt &&
+          exitedAlt
+
+        resetDetails.push({
+          trial: t,
+          ok,
+          preOk,
+          resetResult,
+          cursor: { pre: { x: preCursorX, y: preCursorY }, post: { x: postCursorX, y: postCursorY } },
+          cursorPreserved,
+          pendingCleared,
+          modesCleared,
+          preKittyFlags,
+          postKittyFlags,
+          tabStopCol,
+          enteredAlt,
+          exitedAlt
+        })
+        if (!ok) resetAllOk = false
+      }
+
+      _assert(
+        'TP-13-ed3-scroll-unlock-and-session-reuse-reset',
+        ed3AllOk && resetAllOk && ed3Details.length === TRIALS && resetDetails.length === TRIALS,
+        {
+          trials: TRIALS,
+          ed3AllOk,
+          resetAllOk,
+          ed3Passed: ed3Details.filter((d) => d.ok === true).length,
+          resetPassed: resetDetails.filter((d) => d.ok === true).length,
+          ed3Details,
+          resetDetails
+        }
+      )
+    } else {
+      _assert('TP-13-ed3-scroll-unlock-and-session-reuse-reset', false, {
+        reason: 'terminal session or resetSessionModes hook unavailable',
+        terminalId,
+        hasAttached: Boolean(attached),
+        hasResetSessionModes: typeof sessionManager?.resetSessionModes === 'function'
+      })
+    }
+    await sleep(150)
+  }
+
+  // TP-14: Clicking Prompt Panel Send button (with preventDefault keeping editor focus)
+  // immediately releases promptInputUntil WITHOUT clearing promptFocused, so the sent
+  // command renders immediately while the next keystroke retains focus protection — N=5 trials.
+  if (!cancelled()) {
+    log('TP-14:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+    const priorityLane = getInputPriorityLane()
+
+    const findPromptEditor = () =>
+      document.querySelector<HTMLElement>('.prompt-notebook:not(.prompt-notebook-hidden) .prompt-editor-content')
+    const findSendExecuteButton = () =>
+      document.querySelector<HTMLButtonElement>(
+        '.prompt-notebook:not(.prompt-notebook-hidden) .prompt-sender-btn-send-execute'
+      ) ??
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          '.prompt-notebook:not(.prompt-notebook-hidden) .prompt-sender-btn'
+        )
+      ).find((btn) => btn.dataset.actionId === 'sendAndExecute') ??
+      null
+
+    await window.electronAPI.debug.focusWindow().catch(() => false)
+    if (!findPromptEditor()) {
+      const promptButton = document.querySelector<HTMLButtonElement>('button[title="Prompt notebook"]')
+      if (promptButton) {
+        promptButton.click()
+      } else {
+        window.__onwardAppDebug?.triggerShortcutAction({ type: 'activateAndFocusPrompt' })
+      }
+    }
+
+    const panelReady = await waitFor(
+      'tp14-prompt-panel-ready',
+      () =>
+        Boolean(
+          findPromptEditor() &&
+            findSendExecuteButton() &&
+            window.__onwardPromptNotebookDebug &&
+            window.__onwardPromptSenderDebug
+        ),
+      8000,
+      80
+    )
+
+    const editorEl = findPromptEditor()
+    const sendBtn = findSendExecuteButton()
+    const notebookDebug = window.__onwardPromptNotebookDebug
+    const senderDebug = window.__onwardPromptSenderDebug
+
+    if (terminalId && attached && priorityLane && panelReady && editorEl && sendBtn && notebookDebug && senderDebug) {
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(150)
+      senderDebug.deselectAllTerminals()
+      const selectedTarget = senderDebug.selectTerminal(terminalId)
+
+      const TRIALS = 5
+      const trialDetails: Array<Record<string, unknown>> = []
+      let allTrialsOk = selectedTarget
+
+      try {
+        for (let t = 1; t <= TRIALS; t++) {
+          const marker = `__TP14_SEND_TRIAL_${t}__`
+          const cmd = `echo ${marker}`
+          notebookDebug.setEditorContent(cmd)
+          const draftSynced = await waitFor(
+            `tp14-draft-${t}`,
+            () =>
+              notebookDebug.getEditorContent() === cmd &&
+              !senderDebug.isSubmitting() &&
+              !sendBtn.disabled,
+            3000,
+            30
+          )
+
+          editorEl.focus({ preventScroll: true })
+          await waitAnimationFrames(1)
+          // Simulate typing in the prompt editor and arm a 600 ms deferral window so natural
+          // timeout expiry cannot mask a missing immediate release on button click.
+          editorEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }))
+          priorityLane.notePromptInput(600)
+
+          const preHasRecent = priorityLane.hasRecentPromptInput()
+          const preShouldYield = priorityLane.shouldYieldToPromptInput()
+          const prePromptFocused = Boolean(priorityLane.promptFocused)
+          const preEditorFocused = editorEl.contains(document.activeElement)
+
+          let releaseCount = 0
+          const unsubscribe = priorityLane.onPromptInputReleased(() => {
+            releaseCount += 1
+          })
+
+          let mouseDownPrevented = false
+          let releasedImmediately = false
+          let postHasRecent = true
+          let postShouldYield = true
+          let postPromptFocused = false
+          let postEditorFocused = false
+          let echoedInTerminal = false
+          let nextKeystrokeProtected = false
+
+          try {
+            const mouseDownEvt = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+            sendBtn.dispatchEvent(mouseDownEvt)
+            mouseDownPrevented = mouseDownEvt.defaultPrevented
+            sendBtn.click()
+
+            releasedImmediately = await waitFor(
+              `tp14-release-${t}`,
+              () => releaseCount >= 1 && !priorityLane.hasRecentPromptInput(),
+              150,
+              10
+            )
+            postHasRecent = priorityLane.hasRecentPromptInput()
+            postShouldYield = priorityLane.shouldYieldToPromptInput()
+            postPromptFocused = Boolean(priorityLane.promptFocused)
+            postEditorFocused = editorEl.contains(document.activeElement)
+
+            echoedInTerminal = await waitFor(
+              `tp14-echo-${t}`,
+              () => readTailFromTerminal(attached.terminal, 30).includes(marker),
+              4000,
+              30
+            )
+
+            // Wait for submit cycle to settle, then verify next keystroke in still-focused editor
+            // immediately re-arms prompt priority without needing a manual re-focus.
+            await waitFor(`tp14-idle-${t}`, () => !senderDebug.isSubmitting(), 3000, 30)
+            editorEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true, cancelable: true }))
+            nextKeystrokeProtected =
+              priorityLane.hasRecentPromptInput() &&
+              priorityLane.shouldYieldToPromptInput() &&
+              Boolean(priorityLane.promptFocused)
+          } finally {
+            unsubscribe()
+          }
+
+          const ok =
+            draftSynced &&
+            preHasRecent &&
+            preShouldYield &&
+            prePromptFocused &&
+            preEditorFocused &&
+            mouseDownPrevented &&
+            releasedImmediately &&
+            !postHasRecent &&
+            !postShouldYield &&
+            postPromptFocused &&
+            postEditorFocused &&
+            echoedInTerminal &&
+            nextKeystrokeProtected
+
+          trialDetails.push({
+            trial: t,
+            ok,
+            draftSynced,
+            pre: { preHasRecent, preShouldYield, prePromptFocused, preEditorFocused },
+            mouseDownPrevented,
+            releaseCount,
+            releasedImmediately,
+            post: { postHasRecent, postShouldYield, postPromptFocused, postEditorFocused },
+            echoedInTerminal,
+            nextKeystrokeProtected
+          })
+          if (!ok) allTrialsOk = false
+        }
+      } finally {
+        notebookDebug.setEditorContent('')
+        sessionManager?.focusIfNeeded(terminalId)
+      }
+
+      _assert(
+        'TP-14-prompt-send-button-releases-input-priority-keeping-focus',
+        allTrialsOk && trialDetails.length === TRIALS,
+        {
+          trials: TRIALS,
+          selectedTarget,
+          passedTrials: trialDetails.filter((d) => d.ok === true).length,
+          trialDetails
+        }
+      )
+    } else {
+      _assert('TP-14-prompt-send-button-releases-input-priority-keeping-focus', false, {
+        reason: 'prompt panel, send button, or inputPriorityLane debug hook unavailable',
+        terminalId,
+        panelReady,
+        hasPriorityLane: Boolean(priorityLane),
+        hasEditor: Boolean(editorEl),
+        hasSendButton: Boolean(sendBtn),
+        hasNotebookDebug: Boolean(notebookDebug),
+        hasSenderDebug: Boolean(senderDebug)
+      })
+    }
+    await sleep(150)
   }
 
   log('terminal-perf:done', {

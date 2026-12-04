@@ -95,6 +95,136 @@ export function isValidPromptInputContent(content: string): boolean {
   return /\S/u.test(content) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(content)
 }
 
+const MAX_INHERITED_GIT_CONFIG_COUNT = 10_000
+
+function readNonEmptyEnvValue(
+  env: NodeJS.ProcessEnv,
+  targetKey: string,
+  caseInsensitive: boolean
+): string | undefined {
+  if (!caseInsensitive) {
+    if (!Object.prototype.hasOwnProperty.call(env, targetKey)) return undefined
+    const value = env[targetKey]
+    return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+  }
+  const lower = targetKey.toLowerCase()
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) {
+      const value = env[key]
+      if (typeof value === 'string' && value.trim().length > 0) return value
+    }
+  }
+  return undefined
+}
+
+function setEnvValue(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  value: string,
+  caseInsensitive: boolean
+): void {
+  if (caseInsensitive) {
+    const lower = key.toLowerCase()
+    for (const existingKey of Object.keys(env)) {
+      if (existingKey.toLowerCase() === lower && existingKey !== key) {
+        delete env[existingKey]
+      }
+    }
+  }
+  env[key] = value
+}
+
+function deleteEmptyEnvKey(
+  env: NodeJS.ProcessEnv,
+  targetKey: string,
+  caseInsensitive: boolean
+): void {
+  if (!caseInsensitive) {
+    if (Object.prototype.hasOwnProperty.call(env, targetKey) && (env[targetKey] ?? '').trim().length === 0) {
+      delete env[targetKey]
+    }
+    return
+  }
+  const lower = targetKey.toLowerCase()
+  for (const existingKey of Object.keys(env)) {
+    if (existingKey.toLowerCase() === lower && (env[existingKey] ?? '').trim().length === 0) {
+      delete env[existingKey]
+    }
+  }
+}
+
+/**
+ * Build the final PTY spawn environment without clobbering user locale or
+ * inherited `GIT_CONFIG_*` entries:
+ * - Uses case-sensitive env matching on POSIX and case-insensitive matching on
+ *   Windows (`win32`).
+ * - Strips empty `LC_ALL=''` and only sets `LANG=en_US.UTF-8` when none of
+ *   `LANG`, `LC_ALL`, or `LC_CTYPE` has a non-empty value.
+ * - Validates inherited `GIT_CONFIG_COUNT` against a safe bound, scans
+ *   `GIT_CONFIG_KEY_0..N-1` for an existing `core.quotepath` entry (avoiding
+ *   duplicate entries on nested launches and preserving explicit user config),
+ *   and appends `core.quotepath=false` at index `existingCount` only when absent.
+ */
+export function buildPtySpawnEnv(
+  augmentedEnv: NodeJS.ProcessEnv,
+  shellIntegrationEnv: Record<string, string> = {},
+  bridgeEnv: Record<string, string> = {},
+  targetPlatform: NodeJS.Platform = platform()
+): { [key: string]: string } {
+  const isWindows = targetPlatform === 'win32'
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(augmentedEnv)) {
+    if (value !== undefined) {
+      env[key] = value
+    }
+  }
+
+  deleteEmptyEnvKey(env, 'LC_ALL', isWindows)
+
+  const hasLocale =
+    readNonEmptyEnvValue(env, 'LANG', isWindows) !== undefined ||
+    readNonEmptyEnvValue(env, 'LC_ALL', isWindows) !== undefined ||
+    readNonEmptyEnvValue(env, 'LC_CTYPE', isWindows) !== undefined
+  if (!hasLocale) {
+    setEnvValue(env, 'LANG', 'en_US.UTF-8', isWindows)
+  }
+
+  const rawCount = readNonEmptyEnvValue(env, 'GIT_CONFIG_COUNT', isWindows)
+  const parsedCount = rawCount !== undefined && /^\d+$/.test(rawCount.trim())
+    ? Number.parseInt(rawCount.trim(), 10)
+    : 0
+  const existingCount =
+    Number.isSafeInteger(parsedCount) &&
+    parsedCount >= 0 &&
+    parsedCount < MAX_INHERITED_GIT_CONFIG_COUNT
+      ? parsedCount
+      : 0
+
+  let hasQuotepathConfig = false
+  for (let i = 0; i < existingCount; i++) {
+    const existingConfigKey = readNonEmptyEnvValue(env, `GIT_CONFIG_KEY_${i}`, isWindows)
+    if (existingConfigKey && existingConfigKey.trim().toLowerCase() === 'core.quotepath') {
+      hasQuotepathConfig = true
+      break
+    }
+  }
+
+  if (!hasQuotepathConfig) {
+    setEnvValue(env, 'GIT_CONFIG_COUNT', String(existingCount + 1), isWindows)
+    setEnvValue(env, `GIT_CONFIG_KEY_${existingCount}`, 'core.quotepath', isWindows)
+    setEnvValue(env, `GIT_CONFIG_VALUE_${existingCount}`, 'false', isWindows)
+  }
+
+  for (const [key, value] of Object.entries(shellIntegrationEnv)) {
+    setEnvValue(env, key, value, isWindows)
+  }
+  for (const [key, value] of Object.entries(bridgeEnv)) {
+    setEnvValue(env, key, value, isWindows)
+  }
+
+  return env as { [key: string]: string }
+}
+
 const BRACKETED_PASTE_MODE_RE = /\x1b\[\?([0-9;]+)([hl])|\x1bc|\x1b\[!p/g
 
 /** Preserve stream order and a bounded incomplete tail across PTY output chunks. */
@@ -265,22 +395,11 @@ export class PtyManager {
         rows,
         cwd: initialCwd,
         ...(WINDOWS_USE_CONPTY_DLL ? { useConptyDll: true } : {}),
-        env: {
-          ...this.getAugmentedEnv(inheritedEnv),
-          // Ensure correct UTF-8 locale (if not set on the system)
-          LANG: process.env.LANG || 'en_US.UTF-8',
-          LC_ALL: process.env.LC_ALL || '',
-          LC_CTYPE: process.env.LC_CTYPE || 'en_US.UTF-8',
-          // Git 2.32+ supports overriding configuration through environment variables
-          // Disable quotepath to correctly display non-ASCII characters such as Chinese
-          GIT_CONFIG_COUNT: '1',
-          GIT_CONFIG_KEY_0: 'core.quotepath',
-          GIT_CONFIG_VALUE_0: 'false',
-          // Shell integration for CWD tracking (cmd.exe)
-          ...shellIntegrationEnv,
-          // Onward Bridge API environment variables
-          ...bridgeEnv
-        } as { [key: string]: string }
+        env: buildPtySpawnEnv(
+          this.getAugmentedEnv(inheritedEnv),
+          shellIntegrationEnv,
+          bridgeEnv
+        )
       })
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_SPAWN, {
         terminalId: id,
@@ -511,7 +630,8 @@ export class PtyManager {
   async sendPromptInput(
     id: string,
     payload: PromptInputPayload,
-    bracketedPasteEnabled: () => boolean
+    bracketedPasteEnabled: () => boolean,
+    onBeforeWritePhase?: (phase: 'content' | 'key') => void
   ): Promise<PromptInputResult> {
     const startUs = performanceTrace.nowUs()
     const record = this.instances.get(id)
@@ -548,6 +668,7 @@ export class PtyManager {
           const content = multiline
             ? `\x1b[200~${payload.content.replace(/\r\n|\n/g, '\r')}\x1b[201~`
             : payload.content
+          onBeforeWritePhase?.('content')
           await this.writeLargeData(record, content)
           contentDelivered = true
         }
@@ -555,6 +676,7 @@ export class PtyManager {
         if (suffix) {
           if (contentDelivered) await this.waitForInput(record, PROMPT_INPUT_SETTLE_MS)
           this.assertWritable(record)
+          onBeforeWritePhase?.('key')
           record.pty.write(suffix)
         }
         return { ok: true, phase: 'complete', contentDelivered }

@@ -58,8 +58,8 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TP-09-mode-2026-sync-frame-latency" "$LOG_FILE"; then
-  echo "Missing TP-09 result; the test may not have executed correctly" >&2
+if ! grep -q "TP-14-prompt-send-button-releases-input-priority-keeping-focus" "$LOG_FILE"; then
+  echo "Missing TP-14 result; the test may not have executed correctly" >&2
   tail -n 40 "$LOG_FILE" >&2
   exit 1
 fi

@@ -6,50 +6,11 @@
 import { inputPriorityLane } from './input-priority-lane'
 import { perfTrace, perfTraceTask } from '../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
-
-export type TerminalProtocolReplyKind =
-  | 'decrpm'
-  | 'da'
-  | 'cpr-dsr'
-  | 'xtwinops'
-  | 'kitty-kb'
-  | 'focus'
-  | 'mouse'
-  | 'dcs-osc'
-
-const DECRPM_REPLY_RE = /^\x1b\[\??[0-9;]+\$y$/
-const DA_REPLY_RE = /^\x1b\[[?>=][0-9;]*c$/
-const DSR_REPLY_RE = /^\x1b\[\??[0-9;]+n$/
-const CPR_REPLY_RE = /^\x1b\[\??[0-9]+;[0-9]+R$/
-const XTWINOPS_REPLY_RE = /^\x1b\[[468];[0-9]+;[0-9]+t$/
-const KITTY_KB_QUERY_REPLY_RE = /^\x1b\[\?[0-9;]*u$/
-const SGR_MOUSE_REPORT_RE = /^\x1b\[<[0-9;]+[Mm]$/
-const DCS_REPLY_RE = /^\x1bP[\s\S]*(?:\x07|\x1b\\)$/
-const OSC_QUERY_REPLY_RE = /^\x1b\][0-9]+;[\s\S]*(?:\x07|\x1b\\)$/
-
-/**
- * Classify automatic terminal protocol responses and non-keyboard event reports
- * emitted by xterm.js through `terminal.onData(...)` so they are forwarded to
- * the child PTY without falsely activating `interactiveBoost` or polluting
- * keystroke-to-echo latency measurements.
- */
-export function classifyAutomatedTerminalProtocolReply(data: string): TerminalProtocolReplyKind | null {
-  if (!data || data.charCodeAt(0) !== 0x1b) return null
-  if (data === '\x1b[I' || data === '\x1b[O') return 'focus'
-  if (DECRPM_REPLY_RE.test(data)) return 'decrpm'
-  if (DA_REPLY_RE.test(data)) return 'da'
-  if (DSR_REPLY_RE.test(data)) return 'cpr-dsr'
-  if (CPR_REPLY_RE.test(data)) return 'cpr-dsr'
-  if (XTWINOPS_REPLY_RE.test(data)) return 'xtwinops'
-  if (KITTY_KB_QUERY_REPLY_RE.test(data)) return 'kitty-kb'
-  if (SGR_MOUSE_REPORT_RE.test(data)) return 'mouse'
-  if (DCS_REPLY_RE.test(data) || OSC_QUERY_REPLY_RE.test(data)) return 'dcs-osc'
-  return null
-}
-
-export function isAutomatedTerminalProtocolReply(data: string): boolean {
-  return classifyAutomatedTerminalProtocolReply(data) !== null
-}
+export {
+  classifyAutomatedTerminalProtocolReply,
+  isAutomatedTerminalProtocolReply,
+  type TerminalProtocolReplyKind
+} from '../../electron/shared/terminal-protocol-reply.ts'
 
 export function containsTerminalEscapeSequence(data: string): boolean {
   return data.includes('\x1b') || data.includes('\x9b')
@@ -145,7 +106,22 @@ export interface TerminalOutputTarget {
   isOutputActive: () => boolean
   isInteractive: () => boolean
   consumeChunk: (maxBytes: number) => string | null
-  writeData: (data: string) => void
+  writeData: (data: string, onParsed?: () => void) => void
+  /**
+   * Optional synchronized-output frame boundary hint: when the last
+   * `consumeChunk` call stopped at a `?2026l` (ESU) boundary with more data
+   * still pending, the scheduler withholds same-rAF requeue and waits for
+   * xterm's `write` callback plus a single rAF so RenderDebouncer paints the
+   * completed frame before the next synchronized block starts.
+   */
+  shouldYieldAfterChunk?: () => boolean
+}
+
+interface ActiveYieldHold {
+  generation: number
+  rafId: number | null
+  fallbackTimerId: number | null
+  source: 'flush' | 'visibility'
 }
 
 type TerminalOutputQueueName = 'focused-task' | 'visible-task' | 'background'
@@ -195,7 +171,13 @@ export class TerminalOutputScheduler {
     background: []
   }
   private readonly queuedLaneById = new Map<string, TerminalOutputQueueName>()
+  private readonly yieldedTargets = new Map<string, ActiveYieldHold>()
+  private readonly syncBoundaryYieldCounts = new Map<string, number>()
+  private readonly unsubscribePromptRelease: (() => void) | null
+  private nextYieldGeneration = 0
+  private totalSyncBoundaryYields = 0
   private scheduled = false
+  private flushing = false
   private waitingOnDelayTimer = false
   private timeoutId: number | null = null
   private animationFrameId: number | null = null
@@ -212,6 +194,23 @@ export class TerminalOutputScheduler {
       focusedChunkBytes: options.focusedChunkBytes ?? options.interactiveChunkBytes ?? DEFAULT_OPTIONS.focusedChunkBytes,
       promptInputMaxYieldMs: options.promptInputMaxYieldMs ?? options.inputPressureMaxYieldMs ?? DEFAULT_OPTIONS.promptInputMaxYieldMs
     }
+    inputPriorityLane.start?.()
+    this.unsubscribePromptRelease = inputPriorityLane.onPromptInputReleased?.(() => {
+      this.onPromptInputReleased()
+    }) ?? null
+  }
+
+  dispose(): void {
+    this.unsubscribePromptRelease?.()
+    this.scheduled = false
+    this.clearScheduledHandles()
+    this.clearAllYieldHolds()
+    this.syncBoundaryYieldCounts.clear()
+    this.targets.clear()
+    this.queuedLaneById.clear()
+    for (const lane of QUEUE_ORDER) {
+      this.queues[lane].length = 0
+    }
   }
 
   registerTarget(target: TerminalOutputTarget): void {
@@ -220,14 +219,91 @@ export class TerminalOutputScheduler {
 
   unregisterTarget(id: string): void {
     this.targets.delete(id)
+    this.syncBoundaryYieldCounts.delete(id)
     this.removeDirty(id)
   }
 
   removeDirty(id: string): void {
+    this.cancelYieldHold(id)
     const lane = this.queuedLaneById.get(id)
     if (!lane) return
     this.queuedLaneById.delete(id)
     this.removeFromQueue(lane, id)
+  }
+
+  getSyncBoundaryYieldCount(id?: string): number {
+    if (id === undefined) return this.totalSyncBoundaryYields
+    return this.syncBoundaryYieldCounts.get(id) ?? 0
+  }
+
+  /**
+   * Hold `id` out of immediate scheduling after a synchronized-output (`?2026l`)
+   * boundary chunk write (from `flush()` or visibility-restore `flushPendingData`),
+   * returning a generation-guarded `onParsed` callback to pass to `terminal.write`.
+   * Call `removeDirty(id)` if the write throws before handing off `onParsed`.
+   */
+  holdYieldedTarget(id: string, source: 'flush' | 'visibility' = 'visibility'): () => void {
+    this.cancelYieldHold(id)
+    const generation = ++this.nextYieldGeneration
+    const hold: ActiveYieldHold = {
+      generation,
+      rafId: null,
+      fallbackTimerId: null,
+      source
+    }
+    this.yieldedTargets.set(id, hold)
+    this.totalSyncBoundaryYields += 1
+    this.syncBoundaryYieldCounts.set(id, (this.syncBoundaryYieldCounts.get(id) ?? 0) + 1)
+
+    perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_SYNC_BOUNDARY_YIELD, {
+      phase: 'yielded',
+      generation,
+      source
+    }, id)
+
+    const completeRelease = (phase: 'released-raf' | 'released-fallback') => {
+      const active = this.yieldedTargets.get(id)
+      if (!active || active.generation !== generation) return
+      this.cancelYieldHold(id)
+
+      perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_SYNC_BOUNDARY_YIELD, {
+        phase,
+        generation,
+        source
+      }, id)
+
+      const target = this.targets.get(id)
+      if (!target || !target.hasPendingData() || !target.isOutputActive()) return
+      const lane = this.classifyTarget(target, target.isInteractive())
+      this.enqueue(id, lane, lane === 'focused-task')
+      this.flushImmediateAfterYield()
+    }
+
+    // Background-window / fallback timer guarantees progress even if rAF is
+    // throttled or a target implementation does not invoke `onParsed`.
+    hold.fallbackTimerId = window.setTimeout(() => {
+      const active = this.yieldedTargets.get(id)
+      if (!active || active.generation !== generation) return
+      active.fallbackTimerId = null
+      completeRelease('released-fallback')
+    }, Math.max(32, this.options.batchIntervalMs * 2))
+
+    let parsedCalled = false
+    return () => {
+      if (parsedCalled) return
+      parsedCalled = true
+      const active = this.yieldedTargets.get(id)
+      if (!active || active.generation !== generation) return
+      // xterm WriteBuffer invokes this callback right after parsing `?2026l`,
+      // so RenderDebouncer.refresh() has already queued its render rAF ahead
+      // of us. One rAF runs strictly after Frame 1 paints.
+      active.rafId = requestAnimationFrame(() => {
+        const current = this.yieldedTargets.get(id)
+        if (!current || current.generation !== generation) return
+        current.rafId = null
+        completeRelease('released-raf')
+      })
+    }
   }
 
   markDirty(id: string, interactive = false): void {
@@ -242,6 +318,10 @@ export class TerminalOutputScheduler {
       return
     }
 
+    if (this.yieldedTargets.has(id)) {
+      return
+    }
+
     const lane = this.classifyTarget(target, interactive)
     this.enqueue(id, lane, lane === 'focused-task')
     this.schedule(lane === 'focused-task')
@@ -249,6 +329,13 @@ export class TerminalOutputScheduler {
 
   flushSoon(): void {
     this.schedule(true)
+  }
+
+  private onPromptInputReleased(): void {
+    this.promptInputPressureStartedAt = null
+    if (this.hasQueuedWork()) {
+      this.schedule(true)
+    }
   }
 
   private classifyTarget(target: TerminalOutputTarget, interactive: boolean): TerminalOutputQueueName {
@@ -337,6 +424,38 @@ export class TerminalOutputScheduler {
     }
   }
 
+  private cancelYieldHold(id: string): void {
+    const hold = this.yieldedTargets.get(id)
+    if (!hold) return
+    this.yieldedTargets.delete(id)
+    if (hold.rafId !== null) {
+      cancelAnimationFrame(hold.rafId)
+      hold.rafId = null
+    }
+    if (hold.fallbackTimerId !== null) {
+      window.clearTimeout(hold.fallbackTimerId)
+      hold.fallbackTimerId = null
+    }
+  }
+
+  private clearAllYieldHolds(): void {
+    for (const id of Array.from(this.yieldedTargets.keys())) {
+      this.cancelYieldHold(id)
+    }
+  }
+
+  private flushImmediateAfterYield(): void {
+    if (this.flushing) {
+      if (this.hasQueuedWork()) {
+        this.schedule(this.queues['focused-task'].length > 0)
+      }
+      return
+    }
+    this.scheduled = false
+    this.clearScheduledHandles()
+    this.runFlushPass()
+  }
+
   private hasQueuedWork(): boolean {
     return QUEUE_ORDER.some((lane) => this.queues[lane].length > 0)
   }
@@ -405,7 +524,10 @@ export class TerminalOutputScheduler {
     if (!this.scheduled) return
     this.scheduled = false
     this.clearScheduledHandles()
+    this.runFlushPass()
+  }
 
+  private runFlushPass(): void {
     if (!this.hasQueuedWork()) return
 
     if (this.shouldDeferForPromptInput()) {
@@ -418,48 +540,84 @@ export class TerminalOutputScheduler {
     let processed = 0
     const processedByTarget = new Map<string, number>()
 
-    for (const lane of QUEUE_ORDER) {
-      while (performance.now() - startedAt < frameBudgetMs) {
-        const target = this.nextTarget(lane)
-        if (!target) break
+    this.flushing = true
+    try {
+      for (const lane of QUEUE_ORDER) {
+        while (performance.now() - startedAt < frameBudgetMs) {
+          const target = this.nextTarget(lane)
+          if (!target) break
 
-        const chunk = target.consumeChunk(this.getChunkBytes(lane))
-        if (chunk) {
-          target.writeData(chunk)
-          processed++
-          processedByTarget.set(target.id, (processedByTarget.get(target.id) ?? 0) + chunk.length)
+          const chunk = target.consumeChunk(this.getChunkBytes(lane))
+          const yielded = Boolean(
+            chunk &&
+            (target.shouldYieldAfterChunk
+              ? target.shouldYieldAfterChunk()
+              : (chunk.endsWith('\x1b[?2026l') && target.hasPendingData()))
+          )
+
+          let onParsed: (() => void) | undefined
+          if (yielded && target.hasPendingData() && target.isOutputActive()) {
+            onParsed = this.holdYieldedTarget(target.id, 'flush')
+          }
+
+          try {
+            if (chunk) {
+              target.writeData(chunk, onParsed)
+              processed++
+              processedByTarget.set(target.id, (processedByTarget.get(target.id) ?? 0) + chunk.length)
+            }
+          } catch (error) {
+            if (onParsed) {
+              const active = this.yieldedTargets.get(target.id)
+              perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_SYNC_BOUNDARY_YIELD, {
+                phase: 'write-error',
+                generation: active?.generation ?? 0,
+                source: 'flush'
+              }, target.id)
+              this.cancelYieldHold(target.id)
+            }
+            console.error('[TerminalOutputScheduler] target.writeData threw:', target.id, error)
+            continue
+          }
+
+          if (onParsed) {
+            if (!target.hasPendingData() || !target.isOutputActive()) {
+              this.cancelYieldHold(target.id)
+            }
+          } else {
+            this.requeueIfNeeded(target, lane)
+          }
         }
 
-        this.requeueIfNeeded(target, lane)
+        if (performance.now() - startedAt >= frameBudgetMs) {
+          break
+        }
+      }
+    } finally {
+      this.flushing = false
+      const elapsedMs = performance.now() - startedAt
+      // Global scheduler heartbeat — aggregate across tasks, lands on the
+      // renderer's main WebContents track so the scheduler's own cost is
+      // visible independent of any one Task's lane.
+      perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_SCHEDULER_FLUSH, {
+        processed,
+        durationMs: +elapsedMs.toFixed(2),
+        frameBudgetMs: +frameBudgetMs.toFixed(2),
+        targets: processedByTarget.size,
+        budgetHit: elapsedMs >= frameBudgetMs
+      })
+      // Per-Task slice so each Task's row also shows when the scheduler
+      // serviced it — makes end-to-end latency readable without a JOIN.
+      for (const [termId, bytes] of processedByTarget) {
+        perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_SCHEDULER_FLUSH, {
+          bytes,
+          durationMs: +elapsedMs.toFixed(2)
+        }, termId)
       }
 
-      if (performance.now() - startedAt >= frameBudgetMs) {
-        break
+      if (this.hasQueuedWork()) {
+        this.schedule(processed > 0 && this.queues['focused-task'].length > 0)
       }
-    }
-
-    const elapsedMs = performance.now() - startedAt
-    // Global scheduler heartbeat — aggregate across tasks, lands on the
-    // renderer's main WebContents track so the scheduler's own cost is
-    // visible independent of any one Task's lane.
-    perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_SCHEDULER_FLUSH, {
-      processed,
-      durationMs: +elapsedMs.toFixed(2),
-      frameBudgetMs: +frameBudgetMs.toFixed(2),
-      targets: processedByTarget.size,
-      budgetHit: elapsedMs >= frameBudgetMs
-    })
-    // Per-Task slice so each Task's row also shows when the scheduler
-    // serviced it — makes end-to-end latency readable without a JOIN.
-    for (const [termId, bytes] of processedByTarget) {
-      perfTraceTask(PERF_TRACE_EVENT.RENDERER_TERMINAL_DATA_SCHEDULER_FLUSH, {
-        bytes,
-        durationMs: +elapsedMs.toFixed(2)
-      }, termId)
-    }
-
-    if (this.hasQueuedWork()) {
-      this.schedule(processed > 0 && this.queues['focused-task'].length > 0)
     }
   }
 }

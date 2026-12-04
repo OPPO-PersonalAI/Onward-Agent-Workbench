@@ -52,6 +52,9 @@ export class TerminalKeyboardProtocol {
 }
 
 const CSI = '\x1b['
+const SS3 = '\x1bO'
+const APPLICATION_CURSOR_SUFFIXES = new Set(['A', 'B', 'C', 'D', 'H', 'F'])
+const SS3_FUNCTION_SUFFIXES = new Set(['P', 'Q', 'S'])
 const FUNCTIONAL: Record<string, [number, string]> = {
   Escape: [27, 'u'], Enter: [13, 'u'], Tab: [9, 'u'], Backspace: [127, 'u'],
   Insert: [2, '~'], Delete: [3, '~'], PageUp: [5, '~'], PageDown: [6, '~'],
@@ -80,7 +83,14 @@ function baseKey(code: string): string | undefined {
 }
 
 /** Null leaves DOM text/IME and legacy encoding with xterm; empty suppresses release. */
-export function encodeTerminalKey(event: TerminalKey, flags: number, platform: string, macOptionIsMeta = false, wasEncoded = false): string | null {
+export function encodeTerminalKey(
+  event: TerminalKey,
+  flags: number,
+  platform: string,
+  macOptionIsMeta = false,
+  wasEncoded = false,
+  applicationCursorKeys = false
+): string | null {
   if (!(flags & 3) || !['keydown', 'keyup'].includes(event.type)) return null
   if (event.isComposing || event.keyCode === 229 || ['Dead', 'Process', 'Unidentified', 'AltGraph'].includes(event.key)) return null
   if (event.getModifierState?.('AltGraph')) return null
@@ -126,9 +136,18 @@ export function encodeTerminalKey(event: TerminalKey, flags: number, platform: s
     }
   }
   if (release && !(flags & 2)) return ''
-  const locks = (event.getModifierState?.('CapsLock') ? 64 : 0) | (event.getModifierState?.('NumLock') ? 128 : 0)
-  const modifier = mods + locks + 1
+  // Under KEYBOARD_SUPPORTED_FLAGS (7: disambiguate | event-types | alternate),
+  // omit CapsLock (64) and NumLock (128) lock-state bits consistently across
+  // press, repeat, and release so Windows/Linux default NumLock-ON and active
+  // CapsLock never create press/release modifier asymmetry or break strict
+  // modifier matchers on navigation, Escape, Delete, F1-F12, Shift+Enter, or Ctrl+C.
+  const modifier = mods + 1
   const type = flags & 2 && eventType !== 1 ? `:${eventType}` : ''
-  if (suffix !== 'u' && modifier === 1 && !type) return `${CSI}${suffix === '~' ? number : ''}${suffix}`
+  if (suffix !== 'u' && modifier === 1 && !type) {
+    if (SS3_FUNCTION_SUFFIXES.has(suffix) || (applicationCursorKeys && APPLICATION_CURSOR_SUFFIXES.has(suffix))) {
+      return `${SS3}${suffix}`
+    }
+    return `${CSI}${suffix === '~' ? number : ''}${suffix}`
+  }
   return `${CSI}${number}${alternate}${modifier === 1 && !type ? '' : `;${modifier}${type}`}${suffix}`
 }

@@ -1546,7 +1546,28 @@ export const PERF_TRACE_EVENT = {
   // splitting a trailing UTF-16 high surrogate or incomplete ESC/CSI sequence
   // across xterm.write calls (ph=i, aggregated per >=1 s per terminal).
   // Payload: { terminalId, adjustedCount, backoffBytes, lastReason }.
-  RENDERER_TERMINAL_CHUNK_BOUNDARY_GUARDED: 'renderer:terminal-data.chunk-boundary-guarded'
+  RENDERER_TERMINAL_CHUNK_BOUNDARY_GUARDED: 'renderer:terminal-data.chunk-boundary-guarded',
+  // Renderer: TerminalOutputScheduler yielded a target at a DEC Mode 2026
+  // (?2026l) frame boundary so RenderDebouncer paints Frame 1 before Frame 2
+  // writes (ph=i, per-Task). Payload: { phase: 'yielded' | 'released-raf' |
+  // 'released-fallback' | 'write-error', generation, source }.
+  RENDERER_TERMINAL_SYNC_BOUNDARY_YIELD: 'renderer:terminal-data.sync-boundary-yield',
+  // Renderer: InputPriorityLane explicitly released an active prompt-typing
+  // protection window (e.g. validated prompt send or editor blur) so resulting
+  // TUI echoes flush immediately (ph=i). Payload: { reason, remainingMs }.
+  RENDERER_PROMPT_INPUT_RELEASED: 'renderer:prompt-input.priority-released',
+  // Renderer: TerminalSessionManager reset stale private modes, Kitty keyboard
+  // stack, and 8-col tab stops on a reused terminal session (ph=i, per-Task).
+  // Payload: { reason, isAlternateBuffer, clearedPendingBytes }.
+  RENDERER_TERMINAL_SESSION_MODES_RESET: 'renderer:terminal.session-modes-reset',
+  // Renderer: Unicode11Addon failed to load or activate on a terminal instance
+  // and fell back to xterm's default Unicode 6 width table (ph=i).
+  // Payload: { reason }.
+  RENDERER_TERMINAL_UNICODE11_FALLBACK: 'renderer:terminal.unicode11-fallback',
+  // Main: interactive-boost notification skipped on terminal:write /
+  // terminal:send-input-sequence because the payload matched an automated
+  // terminal protocol reply (ph=i). Payload: { terminalId, channel, kind }.
+  MAIN_TERMINAL_PROTOCOL_REPLY_SKIPPED: 'main:terminal.protocol-reply-skipped'
 } as const
 
 export type PerfTraceEventName = typeof PERF_TRACE_EVENT[keyof typeof PERF_TRACE_EVENT]

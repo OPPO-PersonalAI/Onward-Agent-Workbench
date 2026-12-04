@@ -8,8 +8,6 @@
  * `run-terminal-perf`.
  */
 
-import fs from 'node:fs'
-
 const args = process.argv.slice(2)
 function readArg(flag, fallback) {
   const idx = args.indexOf(flag)
@@ -19,6 +17,8 @@ function readArg(flag, fallback) {
 const mode = readArg('--mode', 'decrqm')
 const trials = Math.max(1, Number.parseInt(readArg('--trials', '5'), 10) || 5)
 const chunkDelayMs = Math.max(0, Number.parseInt(readArg('--chunk-delay-ms', '3'), 10) || 0)
+const probeCols = Math.max(20, Number.parseInt(readArg('--cols', '80'), 10) || 80)
+const holdOpenMs = Math.max(50, Number.parseInt(readArg('--hold-open-ms', '350'), 10) || 350)
 const useHandshake = args.includes('--handshake')
 
 function sleep(ms) {
@@ -27,9 +27,67 @@ function sleep(ms) {
 
 function writeRaw(str) {
   const buf = Buffer.from(str, 'utf8')
-  let offset = 0
-  while (offset < buf.length) {
-    offset += fs.writeSync(1, buf, offset, buf.length - offset)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let writeDone = false
+    let needDrain = false
+    const finish = (err) => {
+      if (settled) return
+      settled = true
+      process.stdout.removeListener('error', onError)
+      process.stdout.removeListener('drain', onDrain)
+      if (err) reject(err)
+      else resolve()
+    }
+    const onError = (err) => finish(err)
+    const onDrain = () => {
+      needDrain = false
+      if (writeDone) finish(null)
+    }
+    process.stdout.once('error', onError)
+    try {
+      const ok = process.stdout.write(buf, (err) => {
+        if (err) {
+          finish(err)
+          return
+        }
+        writeDone = true
+        if (!needDrain) finish(null)
+      })
+      if (!ok) {
+        needDrain = true
+        process.stdout.once('drain', onDrain)
+      }
+    } catch (err) {
+      finish(err)
+    }
+  })
+}
+
+let stdinPending = ''
+let stdinWaiter = null
+
+function consumePendingByte(targetChar) {
+  const ctrlCIdx = stdinPending.indexOf('\x03')
+  const targetIdx = stdinPending.indexOf(targetChar)
+  if (ctrlCIdx >= 0 && (targetIdx < 0 || ctrlCIdx < targetIdx)) {
+    stdinPending = stdinPending.slice(ctrlCIdx + 1)
+    return true
+  }
+  if (targetIdx >= 0) {
+    stdinPending = stdinPending.slice(targetIdx + 1)
+    return true
+  }
+  return false
+}
+
+function onStdinData(chunk) {
+  stdinPending += chunk.toString('utf8')
+  if (stdinWaiter) {
+    const { targetChar, finish } = stdinWaiter
+    if (consumePendingByte(targetChar)) {
+      finish(true)
+    }
   }
 }
 
@@ -37,26 +95,19 @@ function waitForByte(targetChar, timeoutMs = 6000) {
   if (!useHandshake || !process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
     return sleep(80).then(() => false)
   }
+  if (consumePendingByte(targetChar)) {
+    return Promise.resolve(true)
+  }
   return new Promise(resolve => {
-    const timer = setTimeout(() => {
-      cleanup()
-      resolve(false)
-    }, timeoutMs)
-
-    function onData(chunk) {
-      const text = chunk.toString('utf8')
-      if (text.includes(targetChar) || text.includes('\x03')) {
-        cleanup()
-        resolve(true)
-      }
-    }
-
-    function cleanup() {
+    const finish = (matched) => {
       clearTimeout(timer)
-      process.stdin.removeListener('data', onData)
+      if (stdinWaiter && stdinWaiter.finish === finish) {
+        stdinWaiter = null
+      }
+      resolve(matched)
     }
-
-    process.stdin.on('data', onData)
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    stdinWaiter = { targetChar, finish }
   })
 }
 
@@ -89,7 +140,7 @@ function buildFrameChunks(gen, withSync) {
 
 async function emitChunks(chunks, delayMs) {
   for (let i = 0; i < chunks.length; i++) {
-    writeRaw(chunks[i])
+    await writeRaw(chunks[i])
     if (i + 1 < chunks.length && delayMs > 0) {
       await sleep(delayMs)
     }
@@ -98,58 +149,65 @@ async function emitChunks(chunks, delayMs) {
 
 async function runDecrqmProbe() {
   if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
-    writeRaw('__AGY_DECRQM_REPLY__:NO_TTY:\n')
+    await writeRaw('__AGY_DECRQM_REPLY__:NO_TTY:\n')
     return
   }
 
   process.stdin.setRawMode(true)
   process.stdin.resume()
 
-  const reply = await new Promise(resolve => {
-    let collected = ''
-    const timer = setTimeout(() => {
-      cleanup()
-      resolve(collected)
-    }, 1500)
-
-    function onData(chunk) {
-      collected += chunk.toString('utf8')
-      if (collected.includes('$y')) {
-        cleanup()
-        resolve(collected)
-      }
-    }
-
-    function cleanup() {
-      clearTimeout(timer)
-      process.stdin.removeListener('data', onData)
-      try {
-        process.stdin.setRawMode(false)
-      } catch {
-        // ignore
-      }
-      process.stdin.pause()
-    }
-
-    process.stdin.on('data', onData)
-    writeRaw('\x1b[?2026$p')
+  let resolveReply
+  const replyPromise = new Promise(resolve => {
+    resolveReply = resolve
   })
+  let collected = ''
+  const cleanup = () => {
+    clearTimeout(timer)
+    process.stdin.removeListener('data', onData)
+    try {
+      process.stdin.setRawMode(false)
+    } catch {
+      // ignore
+    }
+    process.stdin.pause()
+  }
+  const timer = setTimeout(() => {
+    cleanup()
+    resolveReply(collected)
+  }, 1500)
+  function onData(chunk) {
+    collected += chunk.toString('utf8')
+    if (collected.includes('$y')) {
+      cleanup()
+      resolveReply(collected)
+    }
+  }
+
+  process.stdin.on('data', onData)
+  await writeRaw('\x1b[?2026$p')
+  const reply = await replyPromise
 
   const hex = Buffer.from(reply, 'utf8').toString('hex')
   const printable = reply.replace(/\x1b/g, '<ESC>')
-  writeRaw(`\r\n__AGY_DECRQM_REPLY__:${hex}:${printable}\r\n`)
+  await writeRaw(`\r\n__AGY_DECRQM_REPLY__:${hex}:${printable}\r\n`)
 }
 
 async function withRawStdin(fn) {
   const canRaw = useHandshake && process.stdin.isTTY && typeof process.stdin.setRawMode === 'function'
+  stdinPending = ''
+  stdinWaiter = null
   if (canRaw) {
     process.stdin.setRawMode(true)
     process.stdin.resume()
+    process.stdin.on('data', onStdinData)
   }
   try {
     await fn()
   } finally {
     if (canRaw) {
+      process.stdin.removeListener('data', onStdinData)
+      stdinWaiter = null
+      stdinPending = ''
       try {
         process.stdin.setRawMode(false)
       } catch {
@@ -164,10 +222,10 @@ async function runRedrawProbe(withSync) {
   const tag = withSync ? 'SYNC' : 'UNSYNC'
   await withRawStdin(async () => {
     // Clear viewport and seed baseline generation 0 synchronously before arming
-    writeRaw('\x1b[2J\x1b[H')
+    await writeRaw('\x1b[2J\x1b[H')
     const seedChunks = buildFrameChunks(0, true)
-    writeRaw(seedChunks.join(''))
-    writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_READY_${tag}__`)
+    await writeRaw(seedChunks.join(''))
+    await writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_READY_${tag}__`)
 
     await waitForByte('G', 6000)
 
@@ -177,37 +235,37 @@ async function runRedrawProbe(withSync) {
       await sleep(45)
     }
 
-    writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_DONE_${tag}_${trials}__`)
+    await writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_DONE_${tag}_${trials}__`)
     await waitForByte('Q', 4000)
-    writeRaw('\x1b[13;1H\r\n')
+    await writeRaw('\x1b[13;1H\r\n')
   })
 }
 
 async function runLatencyProbe() {
   await withRawStdin(async () => {
-    writeRaw('\x1b[2J\x1b[H')
+    await writeRaw('\x1b[2J\x1b[H')
     const seedChunks = buildFrameChunks(0, true)
-    writeRaw(seedChunks.join(''))
-    writeRaw('\x1b[12;1H\x1b[2K__AGY_LATENCY_READY__')
+    await writeRaw(seedChunks.join(''))
+    await writeRaw('\x1b[12;1H\x1b[2K__AGY_LATENCY_READY__')
 
     for (let t = 1; t <= trials; t++) {
       await waitForByte('T', 6000)
       const chunks = buildFrameChunks(100 + t, true)
       await emitChunks(chunks, chunkDelayMs)
-      writeRaw(`\x1b[12;1H\x1b[2K__AGY_LATENCY_FRAME_${t}__`)
+      await writeRaw(`\x1b[12;1H\x1b[2K__AGY_LATENCY_FRAME_${t}__`)
     }
 
     await waitForByte('Q', 4000)
-    writeRaw('\x1b[13;1H\r\n')
+    await writeRaw('\x1b[13;1H\r\n')
   })
 }
 
 async function runOversizedBackToBackProbe() {
   await withRawStdin(async () => {
-    writeRaw('\x1b[2J\x1b[H')
+    await writeRaw('\x1b[2J\x1b[H')
     const seedChunks = buildFrameChunks(0, true)
-    writeRaw(seedChunks.join(''))
-    writeRaw('\x1b[12;1H\x1b[2K__AGY_PROBE_READY_OVERSIZED__')
+    await writeRaw(seedChunks.join(''))
+    await writeRaw('\x1b[12;1H\x1b[2K__AGY_PROBE_READY_OVERSIZED__')
 
     await waitForByte('G', 6000)
 
@@ -226,7 +284,7 @@ async function runOversizedBackToBackProbe() {
       while (part1.length < 69 * 1024) {
         part1 += fillerChunk
       }
-      writeRaw(part1)
+      await writeRaw(part1)
       await sleep(Math.max(3, chunkDelayMs))
 
       // Second half (~18 KB): writes rows 8..10, closes `?2026l`, and if another
@@ -247,13 +305,113 @@ async function runOversizedBackToBackProbe() {
         part2 += '\x1b[?2026h\x1b[4;1H\x1b[J'
         pendingPrefix = ''
       }
-      writeRaw(part2)
+      await writeRaw(part2)
       await sleep(30)
     }
 
-    writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_DONE_OVERSIZED_${trials}__`)
+    await writeRaw(`\x1b[12;1H\x1b[2K__AGY_PROBE_DONE_OVERSIZED_${trials}__`)
     await waitForByte('Q', 4000)
-    writeRaw('\x1b[13;1H\r\n')
+    await writeRaw('\x1b[13;1H\r\n')
+  })
+}
+
+async function runTabStopsAgyProbe() {
+  await withRawStdin(async () => {
+    await writeRaw('\x1b[2J\x1b[H\x1b[12;1H\x1b[2K__AGY_TAB_STOPS_READY__')
+    await waitForByte('G', 6000)
+
+    for (let t = 1; t <= trials; t++) {
+      await waitForByte('T', 6000)
+      // 1. Clear all tab stops via TBC (CSI 3 g) then restore 8-col stops via DECST8C (CSI ? 5 W).
+      let payload = '\x1b[2J\x1b[H\x1b[3g\x1b[?5W'
+      // 2. Row 7: Mid-line edit using CBT (CSI 2 Z) from col 39 -> col 24 (under 8-col stops).
+      payload += '\x1b[7;1H  spacing in agy cli prEompt box 123456\x1b[2ZDIT ompt box 123456'
+      // 3. Row 8: Slash-menu alignment via \t\t\t + DCH (CSI 5 P) at 1-based col 28 (0-based 27).
+      payload += '\x1b[8;1H> /help\t\t\t   ZZZZZShow available\x1b[8;28H\x1b[5P'
+      // 4. Row 9: Alt-screen scroll counter overwrite via \t\t\t (col 1 -> 8 -> 16 -> 24).
+      payload += `\x1b[9;1H${' '.repeat(24)}↓ 44 lines\x1b[9;2H\t\t\t↓ ${50 + t}`
+      // 5. Row 4 & Row 6: Captured AGY keystroke-1 diff frame (\t\t\t\t + EL 1 + CUU 2 + CUB 31).
+      payload += '\x1b[4;1H> \x1b[6;1H? for shortcuts\x1b[4;3H'
+      payload += '\x1b[?2026hp\n\n\t\t\t\t\x1b[1K \x1b[2mG\x1b[m\x1b[2A\x1b[31D\x1b[?2026l'
+      payload += `\x1b[?2026hlease_T${t}\x1b[?2026l`
+      // Save exact final cursor on row 4, stamp trial marker on row 12, then restore cursor.
+      payload += `\x1b7\x1b[12;1H\x1b[2K__AGY_TAB_STOPS_TRIAL_${t}__\x1b8`
+      await writeRaw(payload)
+    }
+
+    await waitForByte('Q', 4000)
+    await writeRaw('\x1b[13;1H\r\n')
+  })
+}
+
+async function runUnicode11EmojiProbe() {
+  await withRawStdin(async () => {
+    await writeRaw('\x1b[2J\x1b[H\x1b[14;1H\x1b[2K__AGY_UNICODE11_READY__')
+    await waitForByte('G', 6000)
+
+    const padLen = Math.max(4, probeCols - 6)
+    for (let t = 1; t <= trials; t++) {
+      await waitForByte('T', 6000)
+      let payload = '\x1b[2J\x1b[H'
+      // Rows 1..5: pinned scrollback/history lines that must NEVER be overwritten by CUU drift.
+      for (let r = 1; r <= 5; r++) {
+        payload += `\x1b[${r};1HHISTORY_LINE_${r}_T${t}`
+      }
+      // Row 7: 5 consecutive streaming redraw ticks of an emoji line whose Unicode 11 width is
+      // (cols - 6) + 4*2 = cols + 2 (wraps to 2 rows), whereas Unicode 6 width is cols - 2 (1 row).
+      const emojiWrapLine = `${'A'.repeat(padLen)}🚀✅⚡🔥`
+      for (let tick = 1; tick <= 5; tick++) {
+        if (tick === 1) {
+          payload += `\x1b[?2026h\x1b[7;1H${emojiWrapLine}\r\n> prompt box (tick ${tick}_T${t})\x1b[?2026l`
+        } else {
+          payload += `\x1b[?2026h\x1b[2A\r\x1b[J${emojiWrapLine}\r\n> prompt box (tick ${tick}_T${t})\x1b[?2026l`
+        }
+      }
+      // Rows 10..12: Markdown table border alignment with BMP (✅) and astral (🚀) double-width emojis vs ASCII.
+      payload += '\x1b[10;1H| ✅ | PASS |'
+      payload += '\x1b[11;1H| 🚀 | PASS |'
+      payload += '\x1b[12;1H| AA | PASS |'
+      // Row 13: Emoji input + 3 backspaces -> cursor must rest at col 11 (U11), not col 8 (U6).
+      payload += '\x1b[13;1H> 🚀🔥🧪abcdef\b \b\b \b\b \b'
+      payload += `\x1b7\x1b[14;1H\x1b[2K__AGY_UNICODE11_TRIAL_${t}__\x1b8`
+      await writeRaw(payload)
+    }
+
+    await waitForByte('Q', 4000)
+    await writeRaw('\x1b[15;1H\r\n')
+  })
+}
+
+async function runSyncBoundaryRemergeProbe() {
+  await withRawStdin(async () => {
+    await writeRaw('\x1b[2J\x1b[H\x1b[12;1H\x1b[2K__AGY_BOUNDARY_READY__')
+    await waitForByte('G', 6000)
+
+    const filler = `\x1b[6;1HBOUNDARY_FILLER_${'='.repeat(48)}`
+    for (let t = 1; t <= trials; t++) {
+      await waitForByte('T', 6000)
+      // Frame 1 closes with ?2026l, immediately followed in the same write by an unclosed
+      // Frame 2 exceeding TerminalDataBuffer's 64 KB FORCE_FLUSH_BYTES so main flushes
+      // Frame 1 (sync-end) and Frame 2 part 1 (force-bytes) back-to-back into renderer pendingData.
+      const frame1 = `\x1b[?2026h\x1b[4;1H\x1b[2KAGY_BOUNDARY_F1_GEN_${t}\x1b[?2026l`
+      let frame2Open = `\x1b[?2026h\x1b[5;1H\x1b[2KAGY_BOUNDARY_F2_OPEN_${t}`
+      while (frame2Open.length < 66 * 1024) {
+        frame2Open += filler
+      }
+      await writeRaw(frame1 + frame2Open)
+
+      // Hold Frame 2 open until the harness explicitly releases it ('R') after Frame 1 paints
+      // (falling back to a timed hold only in non-handshake mode).
+      if (useHandshake) {
+        await waitForByte('R', Math.max(holdOpenMs, 1500))
+      } else {
+        await sleep(holdOpenMs)
+      }
+      await writeRaw(`\x1b[5;1H\x1b[2KAGY_BOUNDARY_F2_DONE_${t}\x1b[?2026l`)
+    }
+
+    await waitForByte('Q', 4000)
+    await writeRaw('\x1b[13;1H\r\n')
   })
 }
 
@@ -276,6 +434,18 @@ async function main() {
   }
   if (mode === 'latency') {
     await runLatencyProbe()
+    return
+  }
+  if (mode === 'tab-stops-agy') {
+    await runTabStopsAgyProbe()
+    return
+  }
+  if (mode === 'unicode11-emoji') {
+    await runUnicode11EmojiProbe()
+    return
+  }
+  if (mode === 'sync-boundary-remerge') {
+    await runSyncBoundaryRemergeProbe()
     return
   }
   throw new Error(`Unknown mode: ${mode}`)

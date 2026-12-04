@@ -11,6 +11,7 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as pierre from '@pierre/diffs'
 import xterm from '@xterm/xterm'
+import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { themeIcons } from 'seti-icons'
 
 // Exercise the real adapters in Node, replacing only browser/renderer dependencies.
@@ -49,6 +50,9 @@ const windowStub = {
   }
 }
 class NoopAddon { activate() {} dispose() {} }
+const terminalStandards = loadRendererModule('../../src/terminal/terminal-standards.ts', {
+  '@xterm/addon-unicode11': { Unicode11Addon }
+})
 const terminals = loadRendererModule('../../src/terminal/terminal-session-manager.ts', {
   '@xterm/xterm': xterm, '@xterm/addon-fit': { FitAddon: NoopAddon },
   '@xterm/addon-web-links': { WebLinksAddon: NoopAddon }, '@xterm/addon-search': { SearchAddon: NoopAddon },
@@ -58,7 +62,8 @@ const terminals = loadRendererModule('../../src/terminal/terminal-session-manage
   './terminal-renderer-lifecycle': { createTerminalRendererPolicy: () => ({}), TerminalRendererLifecycle: class {} },
   './terminal-input-adapter': { TerminalInputAdapter: class {} },
   './terminal-renderer-surface-policy': {},
-  './terminal-resize-scheduler': resizeScheduler, ...traceDependencies
+  './terminal-resize-scheduler': resizeScheduler,
+  './terminal-standards': terminalStandards, ...traceDependencies
 }, { window: windowStub, navigator: { userAgent: 'Node unit test' } })
 const definitions = []
 const editorAdapter = loadRendererModule('../../src/themes/editor-theme.ts', {
@@ -176,6 +181,7 @@ test('new xterm sessions receive the selected contrast before opening, including
     const session = manager.createSession(`contrast-${ratio}`, { ...options({ background: '#ffffff' }), minimumContrastRatio: ratio })
     t.after(() => session.terminal.dispose())
     assert.equal(session.terminal.options.minimumContrastRatio, ratio ?? 1)
+    assert.equal(session.terminal.unicode.activeVersion, '11')
     assert.equal(traces.at(-1).data.phase, 'create')
     assert.equal(traces.at(-1).data.minimumContrastRatio, ratio ?? 1)
   }

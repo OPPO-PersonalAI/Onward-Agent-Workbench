@@ -422,10 +422,10 @@ export class TerminalDataBuffer {
     })
   }
 
-  dispose(): void {
+  dispose(options?: { discardPending?: boolean }): void {
     this.disposed = true
     this.cancelTimer()
-    if (this.visible) {
+    if (this.visible && !options?.discardPending) {
       this.flush('dispose', this.inSyncOutput)
     } else {
       this.chunks = []
