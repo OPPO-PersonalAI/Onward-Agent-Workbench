@@ -1,0 +1,1223 @@
+<!-- onward-rich-release-note -->
+<div class="rn-showcase" data-release-note-showcase="true">
+  <style>
+    .rn-showcase {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    /* Interactive CSS-only radio tabs inside a stage */
+    .rn-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .rn-tab-radio {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .rn-tab-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: 'IBM Plex Mono', monospace;
+      color: var(--text-2);
+      background-color: var(--bg-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.16s ease;
+    }
+    .rn-tab-label:hover {
+      color: var(--text-1);
+      border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+    }
+
+    /* ─── Scene 1: Custom Layout Portrait / Landscape orientation ─── */
+    #rn-orient-landscape:checked ~ .rn-tabs label[for="rn-orient-landscape"],
+    #rn-orient-portrait:checked ~ .rn-tabs label[for="rn-orient-portrait"] {
+      color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+    }
+
+    .rn-orient-stage-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 14px;
+      align-items: center;
+    }
+    .rn-orient-canvas-wrap {
+      min-height: 224px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: linear-gradient(180deg, var(--bg-2), var(--bg-1));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 14px;
+    }
+    .rn-orient-grid {
+      display: grid;
+      gap: 6px;
+      padding: 7px;
+      border-radius: 8px;
+      border: 1.5px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+      background-color: var(--bg-1);
+      transition: all 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: rnPulseGlow 3.2s ease-in-out infinite;
+    }
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-grid {
+      width: 288px;
+      height: 148px;
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: repeat(2, 1fr);
+    }
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-grid {
+      width: 132px;
+      height: 196px;
+      grid-template-columns: repeat(2, 1fr);
+      grid-template-rows: repeat(4, 1fr);
+    }
+    .rn-orient-cell {
+      border-radius: 5px;
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+      color: var(--text-1);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.25s ease;
+    }
+    .rn-orient-cell.is-t2 {
+      border-color: color-mix(in srgb, #22c55e 52%, var(--border));
+      background-color: color-mix(in srgb, #22c55e 12%, var(--bg-2));
+    }
+    .rn-orient-cell.is-t3 {
+      border-color: color-mix(in srgb, #f59e0b 52%, var(--border));
+      background-color: color-mix(in srgb, #f59e0b 12%, var(--bg-2));
+    }
+    .rn-orient-cell.is-t4 {
+      border-color: color-mix(in srgb, #a855f7 52%, var(--border));
+      background-color: color-mix(in srgb, #a855f7 12%, var(--bg-2));
+    }
+
+    /* Lossless transpose coordinates: (r, c, rs, cs) <-> (c, r, cs, rs) */
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t1 { grid-column: 1 / 3; grid-row: 1 / 3; }
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t2 { grid-column: 3 / 5; grid-row: 1 / 2; }
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t3 { grid-column: 3 / 4; grid-row: 2 / 3; }
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t4 { grid-column: 4 / 5; grid-row: 2 / 3; }
+
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t1 { grid-column: 1 / 3; grid-row: 1 / 3; }
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t2 { grid-column: 1 / 2; grid-row: 3 / 5; }
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t3 { grid-column: 2 / 3; grid-row: 3 / 4; }
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-cell.is-t4 { grid-column: 2 / 3; grid-row: 4 / 5; }
+
+    .rn-orient-caption {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-3);
+    }
+    .rn-orient-caption-land,
+    .rn-orient-caption-port {
+      display: none;
+    }
+    #rn-orient-landscape:checked ~ .rn-orient-stage-grid .rn-orient-caption-land { display: inline; }
+    #rn-orient-portrait:checked ~ .rn-orient-stage-grid .rn-orient-caption-port { display: inline; }
+
+    .rn-orient-side {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .rn-orient-thumb-box {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .rn-orient-thumb-title {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-2);
+    }
+    .rn-orient-thumb-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .rn-thumb-slot {
+      width: 56px;
+      height: 36px;
+      border-radius: 5px;
+      border: 1px dashed var(--border);
+      background-color: var(--bg-1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .rn-thumb-shape {
+      border-radius: 3px;
+      border: 1.5px solid var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    }
+    .rn-thumb-shape.is-land { width: 46px; height: 24px; }
+    .rn-thumb-shape.is-port { width: 16px; height: 28px; }
+    .rn-orient-thumb-meta {
+      font-size: 11.5px;
+      color: var(--text-3);
+      line-height: 1.45;
+    }
+
+    /* ─── Scene 2: Unlimited Tabs & Multi-Row Overflow Layouts ─── */
+    #rn-tab-scroll:checked ~ .rn-tabs label[for="rn-tab-scroll"],
+    #rn-tab-rows2:checked ~ .rn-tabs label[for="rn-tab-rows2"],
+    #rn-tab-rows3:checked ~ .rn-tabs label[for="rn-tab-rows3"] {
+      color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+    }
+
+    .rn-tabbar-demo {
+      display: grid;
+      grid-template-columns: 1.25fr 0.75fr;
+      gap: 12px;
+      align-items: start;
+    }
+    .rn-tabbar-shell {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .rn-tabbar-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10.5px;
+      color: var(--text-3);
+    }
+    .rn-tab-strip {
+      display: grid;
+      gap: 5px;
+      transition: all 0.22s ease;
+    }
+    #rn-tab-scroll:checked ~ .rn-tabbar-demo .rn-tab-strip {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow: hidden;
+      mask-image: linear-gradient(90deg, #000 84%, transparent 100%);
+      -webkit-mask-image: linear-gradient(90deg, #000 84%, transparent 100%);
+    }
+    #rn-tab-rows2:checked ~ .rn-tabbar-demo .rn-tab-strip {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+    #rn-tab-rows3:checked ~ .rn-tabbar-demo .rn-tab-strip {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .rn-tab-chip {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-1);
+      color: var(--text-2);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+    .rn-tab-chip.is-active {
+      color: var(--accent);
+      border-color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 14%, var(--bg-1));
+      font-weight: 700;
+    }
+    .rn-tab-chip.is-beyond {
+      border-style: dashed;
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    }
+    .rn-alltabs-pop {
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+      background-color: var(--bg-2);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+    }
+    .rn-alltabs-search {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-1);
+      color: var(--text-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .rn-kbd {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      color: var(--text-2);
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .rn-alltabs-item {
+      padding: 4px 8px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--text-2);
+    }
+    .rn-alltabs-item.is-hit {
+      background-color: color-mix(in srgb, var(--accent) 16%, var(--bg-1));
+      color: var(--text-1);
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+      animation: rnRowPulse 2.6s ease-in-out infinite;
+    }
+
+    /* ─── Scene 3: Bottom-Dock Prompt Panel Redesign ─── */
+    #rn-sender-narrow:checked ~ .rn-tabs label[for="rn-sender-narrow"],
+    #rn-sender-medium:checked ~ .rn-tabs label[for="rn-sender-medium"],
+    #rn-sender-wide:checked ~ .rn-tabs label[for="rn-sender-wide"] {
+      color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+    }
+
+    .rn-prompt-dock {
+      display: grid;
+      gap: 8px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: linear-gradient(180deg, var(--bg-2), var(--bg-1));
+      padding: 10px;
+      transition: grid-template-columns 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    #rn-sender-narrow:checked ~ .rn-prompt-dock { grid-template-columns: 1fr 78px 118px; }
+    #rn-sender-medium:checked ~ .rn-prompt-dock { grid-template-columns: 1fr 74px 236px; }
+    #rn-sender-wide:checked ~ .rn-prompt-dock { grid-template-columns: 1fr 68px 318px; }
+
+    .rn-prompt-editor-box {
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-1);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .rn-prompt-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-2);
+    }
+    .rn-inline-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .rn-color-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .rn-icon-btn {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      color: var(--text-2);
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .rn-prompt-body-line {
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11.5px;
+      color: var(--text-1);
+      line-height: 1.5;
+    }
+    .rn-attach-col {
+      border-radius: 7px;
+      border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border));
+      background-color: var(--bg-1);
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      align-items: center;
+      justify-content: flex-start;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10px;
+      color: var(--text-3);
+    }
+    .rn-attach-mini {
+      width: 100%;
+      padding: 4px;
+      border-radius: 5px;
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+      background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+      color: var(--accent);
+      text-align: center;
+      font-weight: 600;
+    }
+
+    .rn-sender-pair {
+      display: grid;
+      grid-template-columns: 1fr 38px;
+      gap: 2px;
+      border-radius: 7px;
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      background-color: var(--bg-1);
+      padding: 6px;
+      min-width: 0;
+    }
+    .rn-sender-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .rn-task-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      color: var(--text-2);
+      min-width: 0;
+    }
+    .rn-task-row.is-active {
+      border-color: color-mix(in srgb, #22c55e 50%, var(--border));
+      background-color: color-mix(in srgb, #22c55e 9%, var(--bg-2));
+      color: var(--text-1);
+    }
+    .rn-task-num {
+      position: relative;
+      font-weight: 700;
+      padding-bottom: 3px;
+      flex-shrink: 0;
+      min-width: 14px;
+      text-align: center;
+    }
+    .rn-task-row.is-active .rn-task-num::after {
+      content: '';
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2.5px;
+      border-radius: 999px;
+      background-color: #22c55e;
+      box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+    }
+    .rn-task-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .rn-task-branch {
+      padding: 1px 5px;
+      border-radius: 4px;
+      background-color: color-mix(in srgb, var(--accent) 14%, var(--bg-1));
+      color: var(--accent);
+      font-size: 10px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rn-task-cwd {
+      color: var(--text-3);
+      font-size: 10px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-left: auto;
+    }
+
+    /* Progressive disclosure rules driven by selected width tab */
+    #rn-sender-narrow:checked ~ .rn-prompt-dock .rn-task-name,
+    #rn-sender-narrow:checked ~ .rn-prompt-dock .rn-task-branch,
+    #rn-sender-narrow:checked ~ .rn-prompt-dock .rn-task-cwd {
+      display: none;
+    }
+    #rn-sender-medium:checked ~ .rn-prompt-dock .rn-task-cwd {
+      display: none;
+    }
+
+    .rn-cmd-rail {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 2px 0;
+    }
+    .rn-cmd-btn {
+      width: 32px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+      color: var(--accent);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .rn-cmd-btn.is-ghost {
+      background-color: var(--bg-2);
+      color: var(--text-2);
+      border-color: var(--border);
+    }
+
+    /* ─── Scene 4: Project Editor JSON Formatted View + Outline + Sync ─── */
+    #rn-json-raw:checked ~ .rn-tabs label[for="rn-json-raw"],
+    #rn-json-formatted:checked ~ .rn-tabs label[for="rn-json-formatted"] {
+      color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+    }
+
+    .rn-editor-stage {
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 12px;
+      align-items: stretch;
+    }
+    .rn-json-pane {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11.5px;
+    }
+    .rn-json-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .rn-json-badge {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    }
+    .rn-json-banner {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--border));
+      background-color: color-mix(in srgb, #f59e0b 10%, var(--bg-1));
+      color: var(--text-2);
+      font-size: 10.5px;
+      line-height: 1.45;
+    }
+    .rn-json-code {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-1);
+      color: var(--text-1);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .rn-jk { color: var(--accent); }
+    .rn-jv { color: #22c55e; }
+    .rn-jn { color: #f59e0b; }
+
+    .rn-json-raw-view,
+    .rn-json-fmt-view {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #rn-json-raw:checked ~ .rn-editor-stage .rn-json-raw-view { display: flex; }
+    #rn-json-formatted:checked ~ .rn-editor-stage .rn-json-fmt-view { display: flex; }
+
+    .rn-editor-side {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .rn-outline-box {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 11px;
+    }
+    .rn-outline-heading {
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 10.5px;
+    }
+    .rn-outline-wrap-item {
+      padding: 5px 7px 5px 18px;
+      text-indent: -11px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-1);
+      color: var(--text-1);
+      line-height: 1.45;
+    }
+    .rn-outline-detail {
+      display: block;
+      text-indent: 0;
+      font-size: 10px;
+      color: var(--text-3);
+      margin-top: 2px;
+    }
+
+    /* ─── Scene 5: Engine SVG Diagrams ─── */
+    .rn-engine-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .rn-flow-dash {
+      stroke-dasharray: 6 6;
+      animation: rnDashFlow 1.15s linear infinite;
+    }
+    .rn-sync-frame {
+      animation: rnSyncPulse 2.6s ease-in-out infinite;
+    }
+    .rn-caret {
+      display: inline-block;
+      width: 2px;
+      height: 12px;
+      vertical-align: -2px;
+      margin-left: 2px;
+      background-color: var(--accent);
+      animation: rnCaretBlink 1s steps(2, start) infinite;
+    }
+
+    @keyframes rnPulseGlow {
+      0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 10%, transparent); }
+      50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent); }
+    }
+    @keyframes rnRowPulse {
+      0%, 100% { transform: translateX(0); }
+      50% { transform: translateX(3px); }
+    }
+    @keyframes rnDashFlow {
+      from { stroke-dashoffset: 24; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes rnSyncPulse {
+      0%, 100% { stroke-opacity: 0.45; }
+      50% { stroke-opacity: 1; }
+    }
+    @keyframes rnCaretBlink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0; }
+    }
+
+    @media (max-width: 760px) {
+      .rn-orient-stage-grid,
+      .rn-tabbar-demo,
+      .rn-editor-stage {
+        grid-template-columns: 1fr;
+      }
+      #rn-sender-narrow:checked ~ .rn-prompt-dock,
+      #rn-sender-medium:checked ~ .rn-prompt-dock,
+      #rn-sender-wide:checked ~ .rn-prompt-dock {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+
+  <!-- Hero banner -->
+  <header class="rn-hero">
+    <div class="rn-hero-kicker">
+      <span>ONWARD DAILY BUILD</span>
+      <span>·</span>
+      <span>v2.1.0-daily.20261205.1</span>
+    </div>
+    <div data-lang="zh-CN">
+      <h1>Onward 2.1.0 更新：竖屏 2×4 自定义布局、无上限标签页、底部 Prompt 面板重构与终端 6.0</h1>
+      <p>本次更新汇总自 <code>v2.1.0-daily.20261117.1</code> 以来的全部改进：自定义布局支持横屏 <code>4×2</code> 与竖屏 <code>2×4</code> 无损切换；取消 6 个标签页上限，新增多行编排与全局搜索；底部停靠成为默认 Prompt 面板并重构为紧凑竖列发送区；项目编辑器新增 JSON 只读格式化展示与大纲换行；终端升级至 xterm 6.0，大幅减少 TUI 重绘闪烁与空闲 CPU 占用。</p>
+    </div>
+    <div data-lang="en">
+      <h1>Onward 2.1.0: Portrait 2×4 Layouts, Unlimited Tabs, Bottom-Dock Prompt Redesign &amp; xterm 6.0</h1>
+      <p>Everything new since <code>v2.1.0-daily.20261117.1</code>: switch custom layouts losslessly between landscape (<code>4×2</code>) and portrait (<code>2×4</code>); open unlimited tabs with multi-row overflow layouts and instant search; use the redesigned bottom-dock Prompt panel by default; inspect minified JSON in a read-only formatted view with wrapped Outline items; and run cleaner, flicker-free terminals on xterm 6.0 with far lower idle CPU.</p>
+    </div>
+    <div class="rn-hero-pills">
+      <span class="rn-pill"><span data-lang="zh-CN">5 项核心升级</span><span data-lang="en">5 major upgrades</span></span>
+      <span class="rn-pill"><span data-lang="zh-CN">xterm 6.0 与零派生 Git 状态</span><span data-lang="en">xterm 6.0 &amp; zero-spawn Git</span></span>
+      <span class="rn-pill"><span data-lang="zh-CN">自 v2.1.0-daily.20261117.1 起</span><span data-lang="en">Since v2.1.0-daily.20261117.1</span></span>
+    </div>
+  </header>
+
+  <!-- Feature 1: Custom Layout Portrait / Landscape Orientation & 2x4 Grid -->
+  <section
+    id="rn-orientation"
+    class="rn-card"
+    data-toc-id="rn-orientation"
+    data-toc-title-en="Portrait & Landscape Custom Layouts"
+    data-toc-title-zh="自定义布局横竖屏切换"
+    data-toc-badge="LAYOUT"
+  >
+    <div class="rn-card-header">
+      <div>
+        <h2 data-lang="zh-CN">自定义布局支持横屏（4×2）与竖屏（2×4）无损切换</h2>
+        <h2 data-lang="en">Custom Layouts Support Landscape (4×2) &amp; Portrait (2×4) Orientation</h2>
+      </div>
+      <span class="rn-badge">LAYOUT</span>
+    </div>
+
+    <div data-lang="zh-CN">
+      <p>自定义布局编辑器顶部新增 <strong>横屏 / 竖屏</strong> 切换控件。新建布局时会自动匹配当前窗口的宽高比；切换方向时，已绘制的区域与 Task 编号会按坐标无损转置，不会丢失编辑内容。布局选择弹窗中的缩略图会按实际横竖比例展示，终端网格与 Prompt 发送区的 Task 选择器也会同步镜像 <code>2×4</code> 竖屏布局。</p>
+    </div>
+    <div data-lang="en">
+      <p>The Custom Layout Editor now includes a header <strong>Landscape / Portrait</strong> toggle. New layouts default to match the current window aspect ratio, and flipping orientation transposes drawn regions and Task numbers losslessly. The layout picker shows proportional thumbnails with viewport edge clamping, and both Terminal Grid and Prompt Sender dynamically mirror <code>2×4</code> portrait layouts.</p>
+    </div>
+
+    <div class="rn-cues">
+      <span class="rn-cue"><span data-lang="zh-CN">横屏 4×2 / 竖屏 2×4</span><span data-lang="en">Landscape 4×2 / Portrait 2×4</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">翻转时坐标无损转置</span><span data-lang="en">Lossless coordinate transpose</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">比例缩略图与发送区同步</span><span data-lang="en">Proportional thumbnails &amp; Prompt sync</span></span>
+    </div>
+
+    <div class="rn-stage" data-stage="custom-layout-orientation">
+      <input class="rn-tab-radio" type="radio" name="rn-orient-mode" id="rn-orient-landscape" />
+      <input class="rn-tab-radio" type="radio" name="rn-orient-mode" id="rn-orient-portrait" checked />
+
+      <div class="rn-tabs">
+        <label class="rn-tab-label" for="rn-orient-landscape">
+          <span data-lang="zh-CN">横屏（4×2）</span>
+          <span data-lang="en">Landscape (4×2)</span>
+        </label>
+        <label class="rn-tab-label" for="rn-orient-portrait">
+          <span data-lang="zh-CN">竖屏（2×4）</span>
+          <span data-lang="en">Portrait (2×4)</span>
+        </label>
+      </div>
+
+      <div class="rn-orient-stage-grid">
+        <div class="rn-orient-canvas-wrap">
+          <div class="rn-orient-grid" aria-label="Interactive landscape and portrait custom layout grid">
+            <div class="rn-orient-cell is-t1">Task 1</div>
+            <div class="rn-orient-cell is-t2">Task 2</div>
+            <div class="rn-orient-cell is-t3">Task 3</div>
+            <div class="rn-orient-cell is-t4">Task 4</div>
+          </div>
+          <div class="rn-orient-caption">
+            <span class="rn-orient-caption-land">
+              <span data-lang="zh-CN">4 列 × 2 行 · 宽屏显示器</span>
+              <span data-lang="en">4 cols × 2 rows · Widescreen</span>
+            </span>
+            <span class="rn-orient-caption-port">
+              <span data-lang="zh-CN">2 列 × 4 行 · 竖屏显示器</span>
+              <span data-lang="en">2 cols × 4 rows · Vertical monitor</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="rn-orient-side">
+          <div class="rn-orient-thumb-box">
+            <div class="rn-orient-thumb-title">
+              <span data-lang="zh-CN">等比缩略图（56×36 槽位）</span>
+              <span data-lang="en">Proportional Thumbnails (56×36 slot)</span>
+            </div>
+            <div class="rn-orient-thumb-row">
+              <div class="rn-thumb-slot"><div class="rn-thumb-shape is-land"></div></div>
+              <div class="rn-orient-thumb-meta">
+                <span data-lang="zh-CN">横屏预设保留宽矩形比例</span>
+                <span data-lang="en">Landscape presets keep wide aspect</span>
+              </div>
+            </div>
+            <div class="rn-orient-thumb-row">
+              <div class="rn-thumb-slot"><div class="rn-thumb-shape is-port"></div></div>
+              <div class="rn-orient-thumb-meta">
+                <span data-lang="zh-CN">竖屏预设一眼区分细长轮廓</span>
+                <span data-lang="en">Portrait presets show tall silhouette</span>
+              </div>
+            </div>
+          </div>
+
+          <svg class="rn-engine-svg" viewBox="0 0 300 62" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Layout orientation sync diagram">
+            <rect x="2" y="8" width="118" height="44" rx="7" fill="var(--bg-2)" stroke="var(--border)" stroke-width="1.3" />
+            <text x="16" y="27" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="700">TerminalGrid</text>
+            <text x="16" y="42" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">2×4 / 4×2 tracks</text>
+            <path class="rn-flow-dash" d="M 122 30 L 176 30" stroke="var(--accent)" stroke-width="2" />
+            <rect x="178" y="8" width="120" height="44" rx="7" fill="var(--bg-2)" stroke="var(--accent)" stroke-width="1.4" />
+            <text x="192" y="27" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="700">PromptSender</text>
+            <text x="192" y="42" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Mirrored geometry</text>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Feature 2: Unlimited Tabs, Multi-Row Overflow Layouts & Unified Shortcuts -->
+  <section
+    id="rn-tabs"
+    class="rn-card"
+    data-toc-id="rn-tabs"
+    data-toc-title-en="Unlimited Tabs & Multi-Row Layouts"
+    data-toc-title-zh="无上限标签页与多行编排"
+    data-toc-badge="TABS"
+  >
+    <div class="rn-card-header">
+      <div>
+        <h2 data-lang="zh-CN">取消 6 个标签页上限，支持多行编排、全局搜索与动态快捷键</h2>
+        <h2 data-lang="en">Unlimited Tabs, Multi-Row Overflow Layouts &amp; Unified Shortcuts</h2>
+      </div>
+      <span class="rn-badge">TABS</span>
+    </div>
+
+    <div data-lang="zh-CN">
+      <p>现在可以按需打开任意数量的标签页，并通过 <strong>全部标签页</strong> 搜索弹窗按序号或名称快速定位。在标签栏菜单或 <strong>设置 → 常规 → 标签栏</strong> 中，可自由选择 <strong>左右滑动</strong>、<strong>2 / 3 / 4 行</strong> 或 <strong>自定义行数（2–20 行）</strong>。切换标签页的快捷键会随已打开标签数动态扩展，并新增上一个 / 下一个 / 最后一个及搜索 Tab 快捷键；全应用快捷键显示也已统一为空格分隔样式。</p>
+    </div>
+    <div data-lang="en">
+      <p>The 6-tab cap is gone—open as many tabs as your workflow needs and jump across them from the searchable <strong>All Tabs</strong> popover. Choose <strong>Horizontal scroll</strong>, <strong>2 / 3 / 4 rows</strong>, or <strong>Custom rows (2–20)</strong> from the Tab Bar menu or <strong>Settings → General → Tab Bar</strong>. Tab-switching shortcuts scale dynamically with your open tabs (preserving dormant bindings with cleanup controls), companion navigation shortcuts are added, and shortcut labels across the app now use a unified space-separated format.</p>
+    </div>
+
+    <div class="rn-cues">
+      <span class="rn-cue"><span data-lang="zh-CN">无上限 Tab + 全部标签页搜索</span><span data-lang="en">Unlimited tabs + All Tabs search</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">横滑 / 2–4 行 / 自定义 2–20 行</span><span data-lang="en">Scroll / 2–4 rows / Custom 2–20 rows</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">动态 Tab 1..N 与空格分隔快捷键</span><span data-lang="en">Dynamic Tab 1..N &amp; unified shortcuts</span></span>
+    </div>
+
+    <div class="rn-stage" data-stage="unlimited-tabs">
+      <input class="rn-tab-radio" type="radio" name="rn-tab-layout" id="rn-tab-scroll" />
+      <input class="rn-tab-radio" type="radio" name="rn-tab-layout" id="rn-tab-rows2" checked />
+      <input class="rn-tab-radio" type="radio" name="rn-tab-layout" id="rn-tab-rows3" />
+
+      <div class="rn-tabs">
+        <label class="rn-tab-label" for="rn-tab-scroll">
+          <span data-lang="zh-CN">左右滑动</span>
+          <span data-lang="en">Horizontal scroll</span>
+        </label>
+        <label class="rn-tab-label" for="rn-tab-rows2">
+          <span data-lang="zh-CN">2 行编排</span>
+          <span data-lang="en">2 rows</span>
+        </label>
+        <label class="rn-tab-label" for="rn-tab-rows3">
+          <span data-lang="zh-CN">3 行编排</span>
+          <span data-lang="en">3 rows</span>
+        </label>
+      </div>
+
+      <div class="rn-tabbar-demo">
+        <div class="rn-tabbar-shell">
+          <div class="rn-tabbar-top">
+            <span data-lang="zh-CN">10 个活跃标签页（突破 6 个上限）</span>
+            <span data-lang="en">10 active tabs (no 6-tab limit)</span>
+            <span>Tab 1..10</span>
+          </div>
+          <div class="rn-tab-strip">
+            <div class="rn-tab-chip">1 · API</div>
+            <div class="rn-tab-chip">2 · UI</div>
+            <div class="rn-tab-chip">3 · Worker</div>
+            <div class="rn-tab-chip">4 · Docs</div>
+            <div class="rn-tab-chip">5 · E2E</div>
+            <div class="rn-tab-chip">6 · Git</div>
+            <div class="rn-tab-chip is-active is-beyond">7 · Perf</div>
+            <div class="rn-tab-chip is-beyond">8 · Build</div>
+            <div class="rn-tab-chip is-beyond">9 · SQL</div>
+            <div class="rn-tab-chip is-beyond">10 · Logs</div>
+          </div>
+        </div>
+
+        <div class="rn-alltabs-pop">
+          <div class="rn-alltabs-search">
+            <span>perf<span class="rn-caret"></span></span>
+            <span class="rn-kbd">Cmd Shift A</span>
+          </div>
+          <div class="rn-alltabs-item is-hit">
+            <span>#7 · Perf</span>
+            <span class="rn-kbd">Cmd 7</span>
+          </div>
+          <div class="rn-alltabs-item">
+            <span>#8 · Build</span>
+            <span class="rn-kbd">Cmd 8</span>
+          </div>
+          <div class="rn-alltabs-item">
+            <span>#10 · Logs</span>
+            <span class="rn-kbd">Cmd 0</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Feature 3: Redesigned Bottom-Dock Prompt Panel (Now Default) -->
+  <section
+    id="rn-bottom-prompt"
+    class="rn-card"
+    data-toc-id="rn-bottom-prompt"
+    data-toc-title-en="Bottom-Dock Prompt Redesign"
+    data-toc-title-zh="底部 Prompt 面板重构"
+    data-toc-badge="PROMPT"
+  >
+    <div class="rn-card-header">
+      <div>
+        <h2 data-lang="zh-CN">底部停靠成为默认 Prompt 面板，发送区重构为渐进式双竖列</h2>
+        <h2 data-lang="en">Bottom-Dock Prompt Panel Becomes Default with Vertical Sender Redesign</h2>
+      </div>
+      <span class="rn-badge">PROMPT</span>
+    </div>
+
+    <div data-lang="zh-CN">
+      <p>底部停靠现已成为默认位置（旧配置在加载时自动迁移一次，且窗口缩小时仅压缩渲染而不覆盖你记住的栏宽）。颜色标签与新增 / 保存操作移至编辑器标题行右侧作为紧凑图标控件；粘贴附件独立排列在可调宽的附件列中；发送区重构为 <strong>可调宽 Task 竖列 + 固定 38px 指令启动栏</strong>，随宽度渐进展示编号、名称、Git 分支与工作目录，并以统一的绿色圆角下划线标识当前活跃终端。</p>
+    </div>
+    <div data-lang="en">
+      <p>The bottom dock is now the default Prompt panel position (older profiles migrate once on load, and narrow windows compress the rendered layout without overwriting your remembered per-tab widths). Color tags and add/save actions sit inline in the editor title row as compact icon controls, pasted attachments stack in their own resizable column, and the sender uses a seamless <strong>vertical Task list + 38px command launcher rail</strong> with progressive width disclosure and a rounded green active underline.</p>
+    </div>
+
+    <div class="rn-cues">
+      <span class="rn-cue"><span data-lang="zh-CN">默认底部停靠 · 记住每标签栏宽</span><span data-lang="en">Default bottom dock · per-tab widths</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">标题行图标操作 + 独立附件列</span><span data-lang="en">Title-row actions + attachment column</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">随宽度渐进展示名称 / 分支 / 路径</span><span data-lang="en">Progressive index / name / branch / path</span></span>
+    </div>
+
+    <div class="rn-stage" data-stage="bottom-prompt-redesign">
+      <input class="rn-tab-radio" type="radio" name="rn-sender-width" id="rn-sender-narrow" />
+      <input class="rn-tab-radio" type="radio" name="rn-sender-width" id="rn-sender-medium" />
+      <input class="rn-tab-radio" type="radio" name="rn-sender-width" id="rn-sender-wide" checked />
+
+      <div class="rn-tabs">
+        <label class="rn-tab-label" for="rn-sender-narrow">
+          <span data-lang="zh-CN">窄列 (&lt;80px)</span>
+          <span data-lang="en">Compact (&lt;80px)</span>
+        </label>
+        <label class="rn-tab-label" for="rn-sender-medium">
+          <span data-lang="zh-CN">中列 (170px+)</span>
+          <span data-lang="en">Medium (170px+)</span>
+        </label>
+        <label class="rn-tab-label" for="rn-sender-wide">
+          <span data-lang="zh-CN">宽列 (260px+)</span>
+          <span data-lang="en">Wide (260px+)</span>
+        </label>
+      </div>
+
+      <div class="rn-prompt-dock">
+        <div class="rn-prompt-editor-box">
+          <div class="rn-prompt-title-row">
+            <span data-lang="zh-CN">Prompt 编辑器</span>
+            <span data-lang="en">Prompt Editor</span>
+            <span class="rn-inline-actions">
+              <span class="rn-color-dot" style="background:#3b82f6;"></span>
+              <span class="rn-color-dot" style="background:#22c55e;"></span>
+              <span class="rn-color-dot" style="background:#f59e0b;"></span>
+              <span class="rn-icon-btn">+</span>
+              <span class="rn-icon-btn">✓</span>
+            </span>
+          </div>
+          <div class="rn-prompt-body-line">
+            <span data-lang="zh-CN">检查 <code>@1</code> 的慢查询日志并补齐单元测试<span class="rn-caret"></span></span>
+            <span data-lang="en">Inspect slow queries in <code>@1</code> and add unit tests<span class="rn-caret"></span></span>
+          </div>
+        </div>
+
+        <div class="rn-attach-col">
+          <span data-lang="zh-CN">附件列</span>
+          <span data-lang="en">Files</span>
+          <div class="rn-attach-mini">@1.png</div>
+          <div class="rn-attach-mini">@2.log</div>
+        </div>
+
+        <div class="rn-sender-pair">
+          <div class="rn-sender-list">
+            <div class="rn-task-row is-active">
+              <span class="rn-task-num">1</span>
+              <span class="rn-task-name">Backend</span>
+              <span class="rn-task-branch">⎇ main</span>
+              <span class="rn-task-cwd">~/work/api</span>
+            </div>
+            <div class="rn-task-row">
+              <span class="rn-task-num">2</span>
+              <span class="rn-task-name">Frontend</span>
+              <span class="rn-task-branch">⎇ feat/ui</span>
+              <span class="rn-task-cwd">~/work/web</span>
+            </div>
+            <div class="rn-task-row">
+              <span class="rn-task-num">3</span>
+              <span class="rn-task-name">Tests</span>
+              <span class="rn-task-branch">⎇ main</span>
+              <span class="rn-task-cwd">~/work/e2e</span>
+            </div>
+          </div>
+          <div class="rn-cmd-rail" aria-label="Command launcher rail">
+            <div class="rn-cmd-btn">↵</div>
+            <div class="rn-cmd-btn is-ghost">▶</div>
+            <div class="rn-cmd-btn is-ghost">⚡</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Feature 4: Project Editor JSON Formatted View, Outline Wrapping & Markdown Sync -->
+  <section
+    id="rn-editor-json"
+    class="rn-card"
+    data-toc-id="rn-editor-json"
+    data-toc-title-en="JSON Formatted View & Outline Wrap"
+    data-toc-title-zh="JSON 格式化展示与大纲换行"
+    data-toc-badge="EDITOR"
+  >
+    <div class="rn-card-header">
+      <div>
+        <h2 data-lang="zh-CN">项目编辑器：JSON 只读格式化展示、Outline 换行与稳健 Markdown 同步</h2>
+        <h2 data-lang="en">Project Editor: JSON Formatted View, Outline Wrapping &amp; Resilient Markdown Sync</h2>
+      </div>
+      <span class="rn-badge">EDITOR</span>
+    </div>
+
+    <div data-lang="zh-CN">
+      <p>打开 <code>.json</code>、<code>.jsonc</code> 或 <code>.jsonl</code> 文件时，可在后台线程一键切换到<strong>只读格式化展示</strong>而不改动原文件；检测到未换行的压缩 JSON 时会自动提示切换，并支持可撤销的 <strong>应用到文件</strong>。Outline 大纲现已支持悬挂缩进换行与悬停提示（大文件采用可变高度虚拟滚动）；Markdown 预览引入共享根目录监听、外部变更冲突提示条以及带确认对话框的 <strong>刷新预览</strong>。</p>
+    </div>
+    <div data-lang="en">
+      <p>Inspect <code>.json</code>, <code>.jsonc</code>, and <code>.jsonl</code> files in a non-destructive read-only <strong>Formatted View</strong> powered by an off-thread worker—complete with a minified-JSON detection banner and an optional undoable <strong>Apply to file</strong> action. The Outline now wraps long headings and symbols with hanging indents and tooltips via variable-height virtualization, while Markdown preview gains shared root watchers, an external-change conflict banner, and a confirmation modal for <strong>Refresh preview</strong>.</p>
+    </div>
+
+    <div class="rn-cues">
+      <span class="rn-cue">.json / .jsonc / .jsonl</span>
+      <span class="rn-cue"><span data-lang="zh-CN">后台线程只读格式化 + 可撤销应用</span><span data-lang="en">Off-thread format + undoable apply</span></span>
+      <span class="rn-cue"><span data-lang="zh-CN">Outline 悬挂缩进换行</span><span data-lang="en">Outline hanging-indent wrap</span></span>
+    </div>
+
+    <div class="rn-stage" data-stage="project-editor-json">
+      <input class="rn-tab-radio" type="radio" name="rn-json-mode" id="rn-json-raw" />
+      <input class="rn-tab-radio" type="radio" name="rn-json-mode" id="rn-json-formatted" checked />
+
+      <div class="rn-tabs">
+        <label class="rn-tab-label" for="rn-json-raw">
+          <span data-lang="zh-CN">原始视图（压缩 JSON）</span>
+          <span data-lang="en">Raw view (minified JSON)</span>
+        </label>
+        <label class="rn-tab-label" for="rn-json-formatted">
+          <span data-lang="zh-CN">格式化展示（只读）</span>
+          <span data-lang="en">Formatted view (read-only)</span>
+        </label>
+      </div>
+
+      <div class="rn-editor-stage">
+        <div class="rn-json-pane">
+          <div class="rn-json-raw-view">
+            <div class="rn-json-bar">
+              <span>payload.json</span>
+              <span class="rn-kbd">RAW</span>
+            </div>
+            <div class="rn-json-banner">
+              <span data-lang="zh-CN">检测到未换行的压缩 JSON，可切换到「格式化展示」以便阅读（不会修改原文件）。</span>
+              <span data-lang="en">Minified JSON detected. Switch to Formatted view for easier reading without modifying the file.</span>
+            </div>
+            <pre class="rn-json-code">{"service":"onward","layout":{"orientation":"portrait","grid":[2,4]},"tabs":{"limit":null,"rows":2},"terminal":{"engine":"xterm-6.0","unicode":"11"}}</pre>
+          </div>
+
+          <div class="rn-json-fmt-view">
+            <div class="rn-json-bar">
+              <span>payload.json</span>
+              <span class="rn-json-badge">
+                <span data-lang="zh-CN">格式化展示（只读）</span>
+                <span data-lang="en">Formatted view (read-only)</span>
+              </span>
+            </div>
+            <pre class="rn-json-code">{
+  <span class="rn-jk">"service"</span>: <span class="rn-jv">"onward"</span>,
+  <span class="rn-jk">"layout"</span>: { <span class="rn-jk">"orientation"</span>: <span class="rn-jv">"portrait"</span>, <span class="rn-jk">"grid"</span>: [<span class="rn-jn">2</span>, <span class="rn-jn">4</span>] },
+  <span class="rn-jk">"tabs"</span>: { <span class="rn-jk">"limit"</span>: <span class="rn-jn">null</span>, <span class="rn-jk">"rows"</span>: <span class="rn-jn">2</span> },
+  <span class="rn-jk">"terminal"</span>: { <span class="rn-jk">"engine"</span>: <span class="rn-jv">"xterm-6.0"</span>, <span class="rn-jk">"unicode"</span>: <span class="rn-jv">"11"</span> }
+}</pre>
+          </div>
+        </div>
+
+        <div class="rn-editor-side">
+          <div class="rn-outline-box">
+            <div class="rn-outline-heading">
+              <span data-lang="zh-CN">OUTLINE · 悬挂缩进换行</span>
+              <span data-lang="en">OUTLINE · HANGING-INDENT WRAP</span>
+            </div>
+            <div class="rn-outline-wrap-item">
+              <span data-lang="zh-CN">▸ 2.3 DEC Mode 2026 同步帧边界保护与单帧合批渲染</span>
+              <span data-lang="en">▸ 2.3 DEC Mode 2026 Sync Frame Boundary &amp; Single-rAF Flush</span>
+              <span class="rn-outline-detail">L142 · H2</span>
+            </div>
+          </div>
+
+          <div class="rn-outline-box">
+            <div class="rn-outline-heading">
+              <span data-lang="zh-CN">MARKDOWN · 冲突保护同步</span>
+              <span data-lang="en">MARKDOWN · CONFLICT-SAFE SYNC</span>
+            </div>
+            <svg class="rn-engine-svg" viewBox="0 0 280 56" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Markdown conflict-safe sync flow">
+              <rect x="2" y="8" width="78" height="38" rx="6" fill="var(--bg-1)" stroke="var(--border)" />
+              <text x="12" y="31" fill="var(--text-2)" font-family="IBM Plex Mono, monospace" font-size="9.5">RootWatch</text>
+              <line class="rn-flow-dash" x1="82" y1="27" x2="108" y2="27" stroke="var(--accent)" stroke-width="1.8" />
+              <rect x="110" y="8" width="76" height="38" rx="6" fill="var(--bg-1)" stroke="#f59e0b" />
+              <text x="121" y="31" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="9.5">Conflict?</text>
+              <line class="rn-flow-dash" x1="188" y1="27" x2="212" y2="27" stroke="var(--accent)" stroke-width="1.8" />
+              <rect x="214" y="8" width="64" height="38" rx="6" fill="var(--bg-1)" stroke="var(--accent)" />
+              <text x="223" y="31" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="9.5">Keep/Load</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Terminal xterm 6.0, Idle CPU Optimization & Bug Fixes -->
+  <section
+    id="rn-engine-fixes"
+    class="rn-card"
+    data-toc-id="rn-engine-fixes"
+    data-toc-title-en="xterm 6.0, Idle CPU & Fixes"
+    data-toc-title-zh="终端 6.0、空闲性能与修复"
+    data-toc-badge="ENGINE &amp; FIXES"
+  >
+    <div class="rn-card-header">
+      <div>
+        <h2 data-lang="zh-CN">终端升级 xterm 6.0、空闲 CPU 优化与问题修复</h2>
+        <h2 data-lang="en">Terminal xterm 6.0, Idle CPU Optimization &amp; Bug Fixes</h2>
+      </div>
+      <span class="rn-badge">ENGINE &amp; FIXES</span>
+    </div>
+
+    <div data-lang="zh-CN">
+      <p>围绕高频终端重绘与后台空闲开销做了系统性底层升级：消除 TUI 工具（尤其是 Coding Agent）全屏刷新闪烁，并把高频 Git 状态读取移入进程内，大幅降低空闲 CPU 占用。</p>
+    </div>
+    <div data-lang="en">
+      <p>Deep under-the-hood improvements target TUI redraw smoothness and background efficiency: eliminating full-screen flicker in coding agents and CLI tools while moving frequent Git status checks in-process to keep idle CPU low.</p>
+    </div>
+
+    <div class="rn-stage" data-stage="terminal-and-idle-engine">
+      <svg class="rn-engine-svg" viewBox="0 0 680 182" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Terminal xterm 6.0 Mode 2026 pipeline and zero-spawn Git fast status pipeline">
+        <!-- Row 1: Terminal xterm 6.0 + Mode 2026 -->
+        <rect x="12" y="14" width="174" height="68" rx="8" fill="var(--bg-2)" stroke="var(--border)" stroke-width="1.5" />
+        <text x="26" y="39" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">1. PTY Stream</text>
+        <text x="26" y="58" fill="var(--text-2)" font-family="IBM Plex Mono, monospace" font-size="10">CSI ? 2026 h … l</text>
+        <text x="26" y="72" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Boundary-safe buffer</text>
+
+        <line class="rn-flow-dash" x1="188" y1="48" x2="236" y2="48" stroke="var(--accent)" stroke-width="2.2" />
+
+        <rect class="rn-sync-frame" x="238" y="14" width="196" height="68" rx="8" fill="var(--bg-2)" stroke="var(--accent)" stroke-width="1.8" />
+        <text x="252" y="39" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">2. Single-rAF Flush</text>
+        <text x="252" y="58" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="10">xterm 6.0 + WebGL 0.19</text>
+        <text x="252" y="72" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Zero TUI redraw flicker</text>
+
+        <line class="rn-flow-dash" x1="436" y1="48" x2="484" y2="48" stroke="var(--accent)" stroke-width="2.2" />
+
+        <rect x="486" y="14" width="182" height="68" rx="8" fill="var(--bg-2)" stroke="#22c55e" stroke-width="1.5" />
+        <text x="500" y="39" fill="#22c55e" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">3. Standards Ready</text>
+        <text x="500" y="58" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="10">Unicode 11 · 8-col tabs</text>
+        <text x="500" y="72" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Kitty keys · CSI 3 J sync</text>
+
+        <!-- Row 2: Zero-Spawn Git Fast Status & Idle CPU -->
+        <rect x="12" y="100" width="174" height="68" rx="8" fill="var(--bg-2)" stroke="var(--border)" stroke-width="1.5" />
+        <text x="26" y="125" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">A. Pure-FS Index</text>
+        <text x="26" y="144" fill="var(--text-2)" font-family="IBM Plex Mono, monospace" font-size="10">.git/index v2/v3/v4</text>
+        <text x="26" y="158" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Direct refs &amp; stat gate</text>
+
+        <line class="rn-flow-dash" x1="188" y1="134" x2="236" y2="134" stroke="var(--accent)" stroke-width="2.2" />
+
+        <rect x="238" y="100" width="196" height="68" rx="8" fill="var(--bg-2)" stroke="var(--accent)" stroke-width="1.6" />
+        <text x="252" y="125" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">B. GitFastStatusEngine</text>
+        <text x="252" y="144" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="10">In-process + batch reader</text>
+        <text x="252" y="158" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">0 short-lived git spawns</text>
+
+        <line class="rn-flow-dash" x1="436" y1="134" x2="484" y2="134" stroke="var(--accent)" stroke-width="2.2" />
+
+        <rect x="486" y="100" width="182" height="68" rx="8" fill="var(--bg-2)" stroke="#22c55e" stroke-width="1.5" />
+        <text x="500" y="125" fill="#22c55e" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="700">C. Idle Backoff</text>
+        <text x="500" y="144" fill="var(--text-1)" font-family="IBM Plex Mono, monospace" font-size="10">Focus / Blur / Hidden</text>
+        <text x="500" y="158" fill="var(--text-3)" font-family="IBM Plex Mono, monospace" font-size="9.5">Covered WebGL paused</text>
+      </svg>
+    </div>
+
+    <div class="rn-grid-2">
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">xterm 6.0、Unicode 11 与终端协议对齐</h3>
+        <h3 data-lang="en">xterm 6.0, Unicode 11 &amp; Terminal Standards</h3>
+        <p data-lang="zh-CN">升级至 <code>@xterm/xterm</code> 6.0 并原生支持 DEC Mode 2026 同步帧输出与亚像素滚动；启用 Unicode 11 宽度表修复 Emoji 重叠与换行错位；对齐 8 列制表位（<code>DECST8C</code>）、Kitty 键盘编码、<code>CSI 3 J</code> 视口同步以及环境变量清理（保留 locale 与 <code>GIT_CONFIG_*</code>）。</p>
+        <p data-lang="en">Upgraded to <code>@xterm/xterm</code> 6.0 with native DEC Mode 2026 synchronized output and smooth scrolling; enabled Unicode 11 widths to fix emoji overlap and wrap drift; aligned 8-column tab stops (<code>DECST8C</code>), Kitty keyboard encoding, <code>CSI 3 J</code> viewport sync, and host env sanitization while keeping locale and <code>GIT_CONFIG_*</code>.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">消除 5 类空闲 CPU 泄漏与零派生 Git 状态</h3>
+        <h3 data-lang="en">Idle CPU Leaks Fixed &amp; Zero-Spawn Git Status</h3>
+        <p data-lang="zh-CN">修复冷启动重复挂载、跨标签事件串扰与被遮挡 WebGL 光标空转，按窗口前台/后台/隐藏状态动态退避刷新频率；新增进程内 <code>GitFastStatusEngine</code> 与持久化批读取器，避免频繁创建短命 <code>git</code> 子进程。</p>
+        <p data-lang="en">Fixed duplicate cold-start hooks, per-tab event leaks, and blinking cursors on covered WebGL panes, with window-aware idle backoff; introduced an in-process <code>GitFastStatusEngine</code> and persistent batch reader to eliminate frequent short-lived <code>git</code> subprocess spawns.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">Prompt 面板切换与拖拽缩放更顺滑</h3>
+        <h3 data-lang="en">Smoother Prompt Panel Toggle &amp; Resize</h3>
+        <p data-lang="zh-CN">采用 <code>requestAnimationFrame</code> 合批预览与节流 PTY 尺寸同步，在展开、收起或拖拽调整 Prompt 面板时，终端高度自适应更及时且不再出现明显卡顿。</p>
+        <p data-lang="en">Frame-coalesced local drag previews and throttled PTY dimension sync make terminal height adaptation responsive and eliminate reflow lag when toggling or dragging the Prompt panel.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">直接数字选 Task 与升级更新说明</h3>
+        <h3 data-lang="en">Direct-Digit Prompt Selector &amp; Upgrade Notes</h3>
+        <p data-lang="zh-CN">Prompt 输入目标选择器默认改为 <strong>直接数字</strong>，开箱即可直接按 <code>1</code>–<code>8</code> 选择目标 Task；同时加固升级后首次启动的更新说明状态记录，确保每个新版本只自动展示一次。</p>
+        <p data-lang="en">Prompt Input Actions now default to <strong>Digits directly</strong> for instant <code>1</code>–<code>8</code> Task targeting, and upgrade-tracking ensures Release Notes appear reliably once per upgrade without reopening on later launches or downgrades.</p>
+      </div>
+    </div>
+  </section>
+</div>
