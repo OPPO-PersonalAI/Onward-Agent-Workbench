@@ -43,6 +43,7 @@ $env:ONWARD_AUTOTEST = "1"
 $env:ONWARD_AUTOTEST_SUITE = "terminal-autofollow"
 $env:ONWARD_AUTOTEST_CWD = $RootDir
 $env:ONWARD_AUTOTEST_EXIT = "1"
+$env:ONWARD_ROOT_CAUSE_DIAG = "1"
 $env:ONWARD_USER_DATA_DIR = $UserDataDir
 $env:NO_COLOR = "1"
 $env:FORCE_COLOR = "0"
@@ -58,14 +59,19 @@ $env:CLAUDECODE = "1"
 $env:CLAUDE_CODE_ENTRYPOINT = "cli"
 
 try {
-  & $AppBin *> $LogFile
-} catch {
+  $proc = Start-Process -FilePath $AppBin -PassThru -RedirectStandardOutput $LogFile -RedirectStandardError "$LogFile.err" -NoNewWindow -Wait
+  if (Test-Path "$LogFile.err") {
+    Get-Content "$LogFile.err" | Add-Content $LogFile
+    Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
+  }
 } finally {
+  Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_DEBUG -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_EXIT -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_ROOT_CAUSE_DIAG -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_USER_DATA_DIR -ErrorAction SilentlyContinue
   Remove-Item Env:\NO_COLOR -ErrorAction SilentlyContinue
   Remove-Item Env:\FORCE_COLOR -ErrorAction SilentlyContinue
@@ -85,16 +91,28 @@ try {
   Get-ChildItem -Path $RootDir -Filter "__autotest_*" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host ""
+Write-Host "=== Test log (last 120 lines) ==="
+if (Test-Path $LogFile) {
+  Get-Content $LogFile -Tail 120
+}
+Write-Host ""
+
 $logContent = Get-Content $LogFile -Raw -ErrorAction SilentlyContinue
 
-if ($logContent -match "\[AutoTest\] FAIL") {
-  Write-Error "Terminal autofollow autotest failed. Log: $LogFile"
-  Get-Content $LogFile -Tail 120
+if (-not $logContent) {
+  Write-Error "Terminal autofollow autotest produced an empty log (0 bytes). Log: $LogFile"
   exit 1
 }
 
-if ($logContent -notmatch "TA-15-ansi-color-output-preserved") {
-  Write-Error "Terminal autofollow autotest did not complete. Log: $LogFile"
+if ($logContent -match "\[AutoTest\] FAIL") {
+  Write-Error "Terminal autofollow autotest failed. Log: $LogFile"
+  Select-String -Path $LogFile -Pattern "\[AutoTest\] FAIL" | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
+  exit 1
+}
+
+if ($logContent -notmatch "TA-15-ansi-color-output-preserved" -or $logContent -notmatch "TA-19-root-cause-diag-wheel-and-console-probe") {
+  Write-Error "Terminal autofollow autotest did not complete (missing TA-15 or TA-19). Log: $LogFile"
   Get-Content $LogFile -Tail 120
   exit 1
 }

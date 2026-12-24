@@ -12,6 +12,7 @@
 
 import { perfTrace } from './perf-trace'
 import { PERF_TRACE_EVENT } from './perf-trace-names'
+import { shouldExposeRendererDebugGlobal } from '../../electron/shared/release-debug-gates'
 import { performanceTrace } from './performance-trace'
 
 export interface PerfSnapshot {
@@ -266,8 +267,9 @@ export const perfMonitor = new PerfMonitor()
 // PerfMonitor is a measurement tool; it must not run unless the user opts
 // in to measurement. ONWARD_DEBUG remains a separate concern (verbose logs).
 if (typeof window !== 'undefined') {
+  let debugAPI: { autotest?: boolean; enabled?: boolean; perfTraceEnabled?: boolean } | undefined
   try {
-    const debugAPI = (window as any).electronAPI?.debug
+    debugAPI = (window as any).electronAPI?.debug
     if (debugAPI?.perfTraceEnabled) {
       perfMonitor.start()
     }
@@ -275,6 +277,8 @@ if (typeof window !== 'undefined') {
     // Ignore — may be called before electronAPI is available
   }
 
-  // Expose for DevTools / autotest
-  ;(window as any).__perfMonitor = perfMonitor
+  // Expose for DevTools / autotest / explicit perf-trace sessions only.
+  if (shouldExposeRendererDebugGlobal(debugAPI, { allowDebug: true, allowPerfTrace: true })) {
+    ;(window as any).__perfMonitor = perfMonitor
+  }
 }

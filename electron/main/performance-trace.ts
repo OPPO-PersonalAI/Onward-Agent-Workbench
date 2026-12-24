@@ -217,7 +217,8 @@ export const WORKER_TID = {
   SQLITE: 5004,
   APP_STATE: 5005,
   RIPGREP_SEARCH: 5006,
-  GIT_STATE_MIRROR: 5007
+  GIT_STATE_MIRROR: 5007,
+  OUTLINE: 5008
 } as const
 
 // ---------- Pure helpers ----------
@@ -714,13 +715,19 @@ class PerformanceTrace {
     })
   }
 
-  recordComplete(name: string, startUs: number, args?: TraceArgs, cat = 'main'): void {
+  recordComplete(
+    name: string,
+    startUs: number,
+    args?: TraceArgs,
+    cat = 'main',
+    options?: { allowPreFilteredPreview?: boolean }
+  ): void {
     if (!this.enabled) return
     const now = this.nowUs()
     this.writeNamedEvent({
       name, cat, ph: 'X', ts: startUs, dur: Math.max(0, now - startUs),
       pid: MAIN_PID, tid: MAIN_TID,
-      args: this.sanitizeArgs(args)
+      args: this.sanitizeArgs(args, options)
     })
   }
 
@@ -958,23 +965,31 @@ class PerformanceTrace {
 
   // ---------- Sanitization (strict-redaction lineage) ----------
 
-  private sanitizeArgs(args?: TraceArgs): Record<string, TraceArgValue> | undefined {
+  private sanitizeArgs(
+    args?: TraceArgs,
+    options?: { allowPreFilteredPreview?: boolean }
+  ): Record<string, TraceArgValue> | undefined {
     if (!args) return undefined
     const result: Record<string, TraceArgValue> = {}
     for (const [key, rawValue] of Object.entries(args)) {
       if (rawValue === undefined) continue
-      const sanitized = this.sanitizeValue(key, rawValue)
+      const sanitized = this.sanitizeValue(key, rawValue, options)
       if (sanitized !== undefined) result[key] = sanitized
     }
     return Object.keys(result).length > 0 ? result : undefined
   }
 
-  private sanitizeValue(key: string, value: TraceArgValue): TraceArgValue | undefined {
+  private sanitizeValue(
+    key: string,
+    value: TraceArgValue,
+    options?: { allowPreFilteredPreview?: boolean }
+  ): TraceArgValue | undefined {
     if (value === null || typeof value === 'number' || typeof value === 'boolean') {
       return value
     }
     if (typeof value === 'string') {
-      if (this.isSensitiveKey(key) && !this.captureContent) return undefined
+      const allowPreview = options?.allowPreFilteredPreview === true && key === 'preview'
+      if (!allowPreview && this.isSensitiveKey(key) && !this.captureContent) return undefined
       return this.truncateString(value)
     }
     if (Array.isArray(value)) {

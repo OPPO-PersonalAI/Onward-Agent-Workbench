@@ -999,6 +999,7 @@ export interface TerminalDebugApi {
     rendererLastSurfaceEvent: string | null
     pendingDataChunks: number
     pendingDataBytes: number
+    wheelToArrowsCount?: number
   } | null
   getRendererRecoveryCount: () => number
   getViewportState: (terminalId?: string) => {

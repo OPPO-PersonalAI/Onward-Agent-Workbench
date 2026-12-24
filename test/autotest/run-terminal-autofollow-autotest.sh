@@ -39,6 +39,7 @@ APP_ENV=(
   ONWARD_AUTOTEST_SUITE=terminal-autofollow
   ONWARD_AUTOTEST_CWD="$ROOT_DIR"
   ONWARD_AUTOTEST_EXIT=1
+  ONWARD_ROOT_CAUSE_DIAG=1
   ONWARD_USER_DATA_DIR="$USER_DATA_DIR"
   NO_COLOR=1
   FORCE_COLOR=0
@@ -73,8 +74,8 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TA-15-ansi-color-output-preserved" "$LOG_FILE"; then
-  echo "Terminal autofollow autotest did not complete. Log: $LOG_FILE" >&2
+if ! grep -q "TA-15-ansi-color-output-preserved" "$LOG_FILE" || ! grep -q "TA-19-root-cause-diag-wheel-and-console-probe" "$LOG_FILE"; then
+  echo "Terminal autofollow autotest did not complete (missing TA-15 or TA-19). Log: $LOG_FILE" >&2
   tail -n 120 "$LOG_FILE" >&2
   exit 1
 fi

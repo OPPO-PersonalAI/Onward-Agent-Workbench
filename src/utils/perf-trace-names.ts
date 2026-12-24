@@ -224,6 +224,19 @@ export const PERF_TRACE_EVENT = {
   // One ph='X' slice per execFile(git ...) call; tagged with the first
   // arg as `subcommand` so Perfetto SQL can group by `status`/`diff`/etc.
   MAIN_GIT_EXEC: 'main:git.exec',
+  MAIN_GIT_DUBIOUS_OWNERSHIP_FALLBACK: 'main:git.dubious-ownership-fallback',
+  MAIN_GIT_TRUST_SAFE_DIRECTORY: 'main:git.trust-safe-directory',
+  // Windows SMB `.repo/manifest.xml` `<linkfile>` read-only remap matched an
+  // input cwd whose Unix symlink metadata was stripped by Samba. Off the hot
+  // path: emitted only when a linkfile remap actually occurs during uncached
+  // repo discovery. Payload: { source, repoRoot, projectPath, remainingSubpathLen }.
+  MAIN_GIT_SMB_LINKFILE_REMAPPED: 'main:git.smb-linkfile-remapped',
+  // Adaptive remote Git status strategy engaged (large/mega remote `.git/index`
+  // switching to `--untracked-files=normal` + extended timeout, or remote
+  // `--untracked-files=all` timeout auto-retry with `--untracked-files=normal`).
+  // Off the hot path: emitted only for non-default remote status tiers/retries.
+  // Payload: { repoRoot, tier, untrackedMode, timeoutMs, indexSizeBytes, retriedAfterTimeout }.
+  MAIN_GIT_REMOTE_STATUS_STRATEGY: 'main:git.remote-status-strategy',
 
   // ───────── Main process — non-git child-process exec ─────────
   // `git-utils.ts::execFileAsync` is also used for adjacent probes
@@ -573,6 +586,12 @@ export const PERF_TRACE_EVENT = {
   RENDERER_XTERM_RENDERER_ENSURE_WEBGL: 'renderer:xterm.renderer.ensure-webgl',
   RENDERER_XTERM_RENDERER_DISPOSE_WEBGL: 'renderer:xterm.renderer.dispose-webgl',
   RENDERER_XTERM_RENDERER_FAILURE: 'renderer:xterm.renderer.failure',
+  // Shared WebGL TextureAtlas reached maxAtlasPages without 4 same-width
+  // mergeable pages (or needed an overflow page at capacity) and reset cleanly
+  // to a fresh 512x512 page with _modelEpoch++ instead of overflowing
+  // _atlasTextures (ph=i). Payload: { terminalId, trigger, resetCount, delta,
+  // modelEpoch, pageCount }.
+  RENDERER_XTERM_ATLAS_EXHAUSTION_RESET: 'renderer:xterm.atlas.exhaustion-reset',
 
   // ───────── Main process — Git Diff cache & freshness ─────────
   // Bug 1: parent-repo file list erroneously surfaces submodule entries when
@@ -893,6 +912,20 @@ export const PERF_TRACE_EVENT = {
   // `gix-sidecar`, `cli-fallback`). Payload: `{ repoRoot, engine, spawned,
   // fallbackReason, reason, durationMs }`.
   WORKER_GIT_STATE_MIRROR_STATUS_ENGINE: 'worker:git-state-mirror.status-engine',
+  // Hardened read-only retry succeeded (or was triggered) after Git rejected a
+  // mapped/shared repository with `detected dubious ownership` (exit 128).
+  // Payload: `{ repoRoot, subcommand, source, ok }`.
+  WORKER_GIT_STATE_MIRROR_DUBIOUS_OWNERSHIP_FALLBACK: 'worker:git-state-mirror.dubious-ownership-fallback',
+  // Two-phase progressive attach (G2-A): pure-FS repoRoot + branch metadata
+  // emitted ahead of slow status computation so terminal headers never sit
+  // blank while multi-second SMB/EDR status scans run. Payload: `{ cwd,
+  // repoRoot, repoName, branch, reason, durationMs }`.
+  WORKER_GIT_STATE_MIRROR_FAST_META_EMITTED: 'worker:git-state-mirror.fast-meta-emitted',
+  // Repo-root single-flight coalescing (G2-A): a concurrent recompute for a
+  // second subscribed cwd resolving to the same canonical `repoRoot` joined
+  // an in-flight status computation instead of running a duplicate scan.
+  // Payload: `{ cwd, repoRoot, reason, waitedMs }`.
+  WORKER_GIT_STATE_MIRROR_RECOMPUTE_COALESCED: 'worker:git-state-mirror.recompute-coalesced',
   // Window lifecycle state forwarded to the mirror worker ('focused' | 'unfocused' | 'hidden')
   // so reconcile heartbeats pause while hidden and throttle while unfocused.
   MAIN_GIT_STATE_MIRROR_WINDOW_STATE_CHANGED: 'main:git-state-mirror.window-state-changed',
@@ -1523,6 +1556,18 @@ export const PERF_TRACE_EVENT = {
   // 1000 ms stale-sync safety reset without a closing ?2026l (ph=i). Payload:
   // { terminalId, reason: 'hold-ceiling' | 'stale-reset', heldMs, bufferedBytes }.
   MAIN_TERMINAL_DATA_BUFFER_SYNC_TIMEOUT: 'main:terminal-data.sync-timeout',
+  // Main: hidden TerminalDataBuffer compacted at a full-screen clear or
+  // lossily head-trimmed buffered output at a safe escape/frame boundary
+  // (ph=i, rate-throttled per terminal for repeated cap trims). Payload:
+  // { terminalId, droppedBytes, compactedBytes, retainedBytes, capBytes,
+  // altScreen, compacted, lossyDropped, cutKind, reason }.
+  MAIN_TERMINAL_DATA_HIDDEN_TRIMMED: 'main:terminal-data.hidden-trimmed',
+  // Main: an alternate-screen terminal whose hidden buffer experienced a lossy
+  // head trim returned to visibility and requested a guarded full-screen
+  // repaint from the PTY (POSIX SIGWINCH or Windows ConPTY rows-1 -> 16 ms ->
+  // rows nudge) (ph=i). Payload: { terminalId, triggered, strategy, reason,
+  // cols, rows, droppedBytesWhileHidden }.
+  MAIN_TERMINAL_DATA_ALT_RESYNC_TRIGGERED: 'main:terminal-data.alt-resync-triggered',
   // Main: focused terminal changed, updating TerminalDataBuffer micro-batch
   // cadence (8 ms focused vs 16 ms unfocused visible) (ph=i). Payload:
   // { terminalId, previousTerminalId, focusedCadenceMs, unfocusedCadenceMs }.
@@ -1567,7 +1612,53 @@ export const PERF_TRACE_EVENT = {
   // Main: interactive-boost notification skipped on terminal:write /
   // terminal:send-input-sequence because the payload matched an automated
   // terminal protocol reply (ph=i). Payload: { terminalId, channel, kind }.
-  MAIN_TERMINAL_PROTOCOL_REPLY_SKIPPED: 'main:terminal.protocol-reply-skipped'
+  MAIN_TERMINAL_PROTOCOL_REPLY_SKIPPED: 'main:terminal.protocol-reply-skipped',
+  // Main: single-pane Windows ConPTY DLL teardown swept surviving descendant
+  // processes (ph=X via durationMs). Payload: { terminalId, shellPid,
+  // descendantCount, survivingCount, escalatedCount, durationMs }.
+  MAIN_PTY_WINDOWS_TREE_CLEANUP: 'main:pty.windows-tree-cleanup',
+  // Renderer: capture-phase mousemove gate suppressed unfocused DECSET ?1003h
+  // pure hover events on an inactive terminal pane (ph=i, aggregated per >=1 s
+  // per terminal). Payload: { terminalId, suppressedCount }.
+  RENDERER_TERMINAL_UNFOCUSED_HOVER_SUPPRESSED: 'renderer:terminal.unfocused-hover-suppressed',
+  // Main (Windows only, active in BOTH normal and RCD builds): surgical
+  // event-driven `CONIN$` self-heal attempt triggered by an unanswered SGR
+  // wheel burst on an active alt-screen + DEC mouse-tracking TUI when `CONIN$`
+  // dropped to `0x0000` (ph=X via durationMs, per-Task tid). Payload:
+  // { terminalId, healed, prevConin, nextConin, targetConin, reason, durationMs }.
+  MAIN_TERMINAL_CONSOLE_MODE_HEALED: 'main:terminal.console-mode-healed',
+
+  // ───────── Root-cause diagnostic build (2026-12, agy scroll loss) ─────────
+  // Strictly gated behind `isRootCauseDiagEnabled()` (`ONWARD_ROOT_CAUSE_DIAG_BUILD=1`
+  // or runtime `ONWARD_ROOT_CAUSE_DIAG=1`). Normal builds emit none of these.
+  MAIN_DIAG_ROOT_CAUSE_BUILD: 'main:diag.root-cause-build',
+  MAIN_POWER_EVENT: 'main:power.event',
+  MAIN_DISPLAY_EVENT: 'main:display.event',
+  MAIN_WINDOW_DIAG_EVENT: 'main:window.diag-event',
+  MAIN_TERMINAL_CONSOLE_MODE: 'main:terminal.console-mode',
+  MAIN_TERMINAL_CONSOLE_MODE_LOST: 'main:terminal.console-mode-lost',
+  MAIN_TERMINAL_INPUT_MODE_CHANGED: 'main:terminal.input-mode-changed',
+  MAIN_TERMINAL_WHEEL_UNANSWERED: 'main:terminal.wheel-unanswered',
+  MAIN_TERMINAL_WHEEL_ANSWERED_SUMMARY: 'main:terminal.wheel-answered-summary',
+  RENDERER_WINDOW_RESIZE_METRICS: 'renderer:window.resize-metrics',
+
+  // ───────── Tree-sitter main-worker Outline parsing (Option C) ─────────
+  // Main IPC: outline:parse-symbols request round-trip (ph=X via durationMs).
+  // Payload: { lang, supported, ok, symbolCount, truncated, superseded?, durationMs }.
+  MAIN_IPC_OUTLINE_PARSE: 'main:ipc.outline.parse',
+  // Worker: lazy WASM grammar load for a language (ph=X via durationMs).
+  // Payload: { lang, durationMs }.
+  WORKER_OUTLINE_GRAMMAR_LOAD: 'worker:outline.grammar-load',
+  // Worker: Tree-sitter parse + AST symbol walk duration (ph=X via durationMs).
+  // Payload: { lang, lineCount, symbolCount, totalCount, truncated, durationMs }.
+  WORKER_OUTLINE_PARSE: 'worker:outline.parse',
+  // Worker: outline worker error or unexpected exit (ph=i).
+  WORKER_OUTLINE_ERROR: 'worker:outline.error',
+  WORKER_OUTLINE_EXIT: 'worker:outline.exit',
+  // Renderer: Tree-sitter IPC unavailable or failed; fell back to regex parser (ph=i).
+  RENDERER_OUTLINE_PARSE_FALLBACK: 'renderer:outline.parse-fallback',
+  // Renderer: user changed Outline symbol category filter, sort mode, or collapse-all (ph=i).
+  RENDERER_OUTLINE_CONTROL_ACTION: 'renderer:outline.control-action'
 } as const
 
 export type PerfTraceEventName = typeof PERF_TRACE_EVENT[keyof typeof PERF_TRACE_EVENT]

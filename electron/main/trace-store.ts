@@ -33,6 +33,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, statSync, unlin
 import { join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { isMainThread } from 'worker_threads'
+import { isRootCauseDiagEnabled } from '../shared/root-cause-diag.ts'
 
 type ElectronApp = {
   getPath: (name: string) => string
@@ -57,6 +58,11 @@ export const TRACE_STORE_ENABLED = process.env.ONWARD_PERF_TRACE !== '0'
 
 export const CHUNK_BYTE_LIMIT = 8 * 1024 * 1024
 export const TOTAL_BYTE_LIMIT = 64 * 1024 * 1024
+export const RCD_TOTAL_BYTE_LIMIT = 512 * 1024 * 1024
+
+export function resolveTraceTotalByteLimit(rcdEnabled: boolean): number {
+  return rcdEnabled ? RCD_TOTAL_BYTE_LIMIT : TOTAL_BYTE_LIMIT
+}
 const RATE_LIMIT_PER_SECOND = 100
 const RATE_LIMIT_NAME_CAP = 256
 const DROPPED_SUMMARY_INTERVAL_MS = 5000
@@ -132,6 +138,7 @@ class TraceStore {
   private currentFd: number | null = null
   private currentChunkPath: string | null = null
   private currentChunkBytes = 0
+  private totalByteLimit = TOTAL_BYTE_LIMIT
   private initialized = false
   private rateLimits = new Map<string, RateState>()
   // Process-lifetime count of events the per-name 100/sec rate limiter dropped.
@@ -156,6 +163,7 @@ class TraceStore {
   initialize(dir?: string): void {
     if (!TRACE_STORE_ENABLED || !isMainThread || this.initialized) return
     this.initialized = true
+    this.totalByteLimit = resolveTraceTotalByteLimit(isRootCauseDiagEnabled())
 
     if (dir) {
       this.dir = dir
@@ -198,7 +206,7 @@ class TraceStore {
     this.droppedSummaryTimer.unref?.()
 
     console.log(
-      `[TraceStore] enabled chunk-bytes=${CHUNK_BYTE_LIMIT} total-bytes=${TOTAL_BYTE_LIMIT} ` +
+      `[TraceStore] enabled chunk-bytes=${CHUNK_BYTE_LIMIT} total-bytes=${this.totalByteLimit} ` +
       `dir=${this.dir} (${this.rootKind}) seq=${this.chunkSeq}`
     )
   }
@@ -352,7 +360,7 @@ class TraceStore {
   private enforceBudget(): void {
     if (!this.dir) return
     const reserveBytes = CHUNK_BYTE_LIMIT
-    const evictionTarget = TOTAL_BYTE_LIMIT - reserveBytes
+    const evictionTarget = this.totalByteLimit - reserveBytes
 
     const entries: Array<{ path: string; size: number; seq: number }> = []
     let dirContents: string[]

@@ -425,6 +425,268 @@ export async function testTerminalAutofollow(ctx: AutotestContext): Promise<Test
     race2
   })
 
+  // ───── TA-19: Root-Cause Diagnostic (RCD) wheel-unanswered detector + Windows
+  // console-mode probe + D5 (`wheel-to-arrows` must NOT fire during SGR mouse) ─────
+  // Runs N=5 trials on an on-disk silent SGR mouse fixture (must increment
+  // `wheel-unanswered` 5/5 times) and N=5 trials on an on-disk echoing SGR
+  // mouse fixture (0/5 `wheel-unanswered`, 5/5 `wheel-answered`), while asserting
+  // `wheelToArrowsCount` never increments during `?1049h?1000h?1006h` wheel
+  // bursts (D5 live E2E coverage). On win32, also verifies the read-only
+  // console-mode probe recorded numeric `conin` and an `attached` list
+  // containing `node`.
+  if (!cancelled()) {
+    const TRIALS = 5
+    const silentFixturePath = `${fixtureRootPath}${separator}test${separator}autotest${separator}fixtures${separator}terminal-autofollow${separator}rcd-wheel-silent.mjs`
+    const echoFixturePath = `${fixtureRootPath}${separator}test${separator}autotest${separator}fixtures${separator}terminal-autofollow${separator}rcd-wheel-echo.mjs`
+
+    const rcdFlagState = window.electronAPI.debug.rootCauseDiag ?? null
+    const initialSnap = await window.electronAPI.debug.getRootCauseDiagSnapshot()
+    const rcdEnabled = Boolean(rcdFlagState?.enabled && initialSnap?.enabled)
+
+    const sessionMgr = (window as unknown as {
+      __terminalSessionManager?: {
+        getSession?: (id: string) => {
+          terminal?: {
+            element?: HTMLElement | null
+            buffer: { active: { type: string } }
+            modes: { mouseTrackingMode: string }
+          }
+        } | undefined
+      }
+    }).__terminalSessionManager
+    const session = sessionMgr?.getSession?.(terminalId)
+
+    const pollAsync = async (
+      check: () => Promise<boolean>,
+      timeoutMs: number,
+      intervalMs: number
+    ): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline && !cancelled()) {
+        if (await check()) return true
+        await sleep(intervalMs)
+      }
+      return false
+    }
+
+    const dispatchWheelBurst = async (count: number): Promise<boolean> => {
+      const screenEl =
+        session?.terminal?.element?.querySelector<HTMLElement>('.xterm-screen') ??
+        session?.terminal?.element ??
+        null
+      if (!screenEl) return false
+      const rect = screenEl.getBoundingClientRect()
+      const clientX = Math.round(rect.left + Math.max(10, rect.width / 2))
+      const clientY = Math.round(rect.top + Math.max(10, rect.height / 2))
+      for (let i = 0; i < count; i++) {
+        screenEl.dispatchEvent(new WheelEvent('wheel', {
+          bubbles: true,
+          cancelable: true,
+          clientX,
+          clientY,
+          deltaY: -120,
+          deltaMode: WheelEvent.DOM_DELTA_PIXEL
+        }))
+        if (i + 1 < count) await sleep(40)
+      }
+      return true
+    }
+
+    let silentOutput = ''
+    let silentPassedTrials = 0
+    const silentTrialDetails: Array<{ trial: number; before: number; after: number; ok: boolean }> = []
+    let silentBufferType: string | null = null
+    let silentWheelToArrowsBefore = 0
+    let silentWheelToArrowsAfter = 0
+    let consoleProbeOk = false
+    let consoleProbeSkipped: string | null = null
+    let consoleProbeSample: unknown = null
+
+    const unsubSilent = window.electronAPI.terminal.onData((tid, data) => {
+      if (tid === terminalId) silentOutput += data
+    })
+    try {
+      await execCommand(`node "${silentFixturePath}"`, 'start-rcd-silent-fixture', 250)
+      const silentReady = await waitFor(
+        'TA-19-silent-fixture-ready',
+        () =>
+          silentOutput.includes('RCD_SILENT_READY') &&
+          session?.terminal?.modes.mouseTrackingMode === 'vt200',
+        10000,
+        100
+      )
+      // Let any trailing startup ConPTY repaint settle before starting silent trials.
+      await sleep(250)
+
+      if (silentReady && rcdEnabled) {
+        silentBufferType = session?.terminal?.buffer.active.type ?? null
+        silentWheelToArrowsBefore = api.getSessionState(terminalId)?.wheelToArrowsCount ?? 0
+        for (let trial = 1; trial <= TRIALS; trial++) {
+          const beforeSnap = await window.electronAPI.debug.getRootCauseDiagSnapshot({ resetTerminalId: terminalId })
+          const beforeCount = beforeSnap?.wheelUnansweredCountByTerminal[terminalId] ?? 0
+          const dispatched = await dispatchWheelBurst(4)
+          let afterCount = beforeCount
+          const incremented = dispatched && await pollAsync(
+            async () => {
+              const s = await window.electronAPI.debug.getRootCauseDiagSnapshot()
+              afterCount = s?.wheelUnansweredCountByTerminal[terminalId] ?? 0
+              return afterCount >= beforeCount + 1
+            },
+            5000,
+            120
+          )
+          if (incremented) silentPassedTrials += 1
+          silentTrialDetails.push({ trial, before: beforeCount, after: afterCount, ok: incremented })
+        }
+        silentWheelToArrowsAfter = api.getSessionState(terminalId)?.wheelToArrowsCount ?? 0
+
+        // Check Windows console-mode probe while `node` is still attached to this PTY.
+        const platform = initialSnap?.platform ?? 'unknown'
+        if (platform === 'win32') {
+          const gotProbe = await pollAsync(
+            async () => {
+              const s = await window.electronAPI.debug.getRootCauseDiagSnapshot()
+              const probe = s?.lastProbeByTerminal[terminalId]
+              if (!probe) return false
+              consoleProbeSample = probe
+              return (
+                typeof probe.conin === 'number' &&
+                Array.isArray(probe.attached) &&
+                probe.attached.some((p) => typeof p.name === 'string' && p.name.toLowerCase().includes('node'))
+              )
+            },
+            6500,
+            200
+          )
+          consoleProbeOk = gotProbe
+        } else {
+          consoleProbeOk = true
+          consoleProbeSkipped = `non-win32:${platform}`
+        }
+      }
+    } finally {
+      await window.electronAPI.terminal.write(terminalId, 'q').catch(() => {})
+      await waitFor(
+        'TA-19-silent-fixture-exit',
+        () => silentOutput.includes('RCD_SILENT_EXIT'),
+        3000,
+        80
+      ).catch(() => false)
+      unsubSilent()
+    }
+
+    let echoOutput = ''
+    let echoNoFalseUnansweredTrials = 0
+    let echoAnsweredTrials = 0
+    let echoBufferType: string | null = null
+    let echoWheelToArrowsBefore = 0
+    let echoWheelToArrowsAfter = 0
+    const echoTrialDetails: Array<{
+      trial: number
+      unansweredBefore: number
+      unansweredAfter: number
+      answeredBefore: number
+      answeredAfter: number
+      echoObserved: boolean
+    }> = []
+
+    const unsubEcho = window.electronAPI.terminal.onData((tid, data) => {
+      if (tid === terminalId) echoOutput += data
+    })
+    try {
+      await execCommand(`node "${echoFixturePath}"`, 'start-rcd-echo-fixture', 250)
+      const echoReady = await waitFor(
+        'TA-19-echo-fixture-ready',
+        () =>
+          echoOutput.includes('RCD_ECHO_READY') &&
+          session?.terminal?.modes.mouseTrackingMode === 'vt200',
+        10000,
+        100
+      )
+      await sleep(200)
+
+      if (echoReady && rcdEnabled) {
+        echoBufferType = session?.terminal?.buffer.active.type ?? null
+        echoWheelToArrowsBefore = api.getSessionState(terminalId)?.wheelToArrowsCount ?? 0
+        for (let trial = 1; trial <= TRIALS; trial++) {
+          const beforeSnap = await window.electronAPI.debug.getRootCauseDiagSnapshot({ resetTerminalId: terminalId })
+          const unansweredBefore = beforeSnap?.wheelUnansweredCountByTerminal[terminalId] ?? 0
+          const answeredBefore = beforeSnap?.wheelAnsweredCountByTerminal[terminalId] ?? 0
+          const echoMatchesBefore = (stripAnsi(echoOutput).match(/RCD_ECHO_RX:\d+/g) ?? []).length
+
+          const dispatched = await dispatchWheelBurst(4)
+          const echoObserved = dispatched && await waitFor(
+            `TA-19-echo-rx-${trial}`,
+            () => (stripAnsi(echoOutput).match(/RCD_ECHO_RX:\d+/g) ?? []).length > echoMatchesBefore,
+            4000,
+            60
+          )
+          // Wait past the 1500 ms unanswered window to prove zero false-positive fires.
+          await sleep(1750)
+          const afterSnap = await window.electronAPI.debug.getRootCauseDiagSnapshot()
+          const unansweredAfter = afterSnap?.wheelUnansweredCountByTerminal[terminalId] ?? 0
+          const answeredAfter = afterSnap?.wheelAnsweredCountByTerminal[terminalId] ?? 0
+
+          if (unansweredAfter === unansweredBefore) echoNoFalseUnansweredTrials += 1
+          if (answeredAfter > answeredBefore) echoAnsweredTrials += 1
+          echoTrialDetails.push({
+            trial,
+            unansweredBefore,
+            unansweredAfter,
+            answeredBefore,
+            answeredAfter,
+            echoObserved
+          })
+        }
+        echoWheelToArrowsAfter = api.getSessionState(terminalId)?.wheelToArrowsCount ?? 0
+      }
+    } finally {
+      await window.electronAPI.terminal.write(terminalId, 'q').catch(() => {})
+      await waitFor(
+        'TA-19-echo-fixture-exit',
+        () => echoOutput.includes('RCD_ECHO_EXIT'),
+        3000,
+        80
+      ).catch(() => false)
+      unsubEcho()
+    }
+
+    const d5WheelToArrowsSuppressed =
+      silentBufferType === 'alternate' &&
+      echoBufferType === 'alternate' &&
+      silentWheelToArrowsAfter === silentWheelToArrowsBefore &&
+      echoWheelToArrowsAfter === echoWheelToArrowsBefore
+
+    record(
+      'TA-19-root-cause-diag-wheel-and-console-probe',
+      rcdEnabled &&
+        silentPassedTrials === TRIALS &&
+        echoNoFalseUnansweredTrials === TRIALS &&
+        echoAnsweredTrials === TRIALS &&
+        consoleProbeOk &&
+        d5WheelToArrowsSuppressed,
+      {
+        rcdFlagState,
+        rcdEnabled,
+        silentPassedTrials,
+        silentTrialDetails,
+        echoNoFalseUnansweredTrials,
+        echoAnsweredTrials,
+        echoTrialDetails,
+        consoleProbeOk,
+        consoleProbeSkipped,
+        consoleProbeSample,
+        d5WheelToArrowsSuppressed,
+        silentBufferType,
+        silentWheelToArrowsBefore,
+        silentWheelToArrowsAfter,
+        echoBufferType,
+        echoWheelToArrowsBefore,
+        echoWheelToArrowsAfter
+      }
+    )
+  }
+
   log('terminal-autofollow:done', {
     total: results.length,
     passed: results.filter(result => result.ok).length,
