@@ -8,13 +8,18 @@ export type TerminalCwdOscDialect = 'osc7' | 'osc633' | 'osc1337' | 'osc9'
 const MAX_TERMINAL_CWD_LENGTH = 4096
 const CONTROL_CHARACTER_RE = /[\u0000-\u001f\u007f]/
 const WINDOWS_DRIVE_ABSOLUTE_RE = /^[A-Za-z]:[\\/]/
-const WINDOWS_UNC_RE = /^\\\\[^\\]+\\[^\\]+/
+const WINDOWS_UNC_RE = /^(?:\\\\[^\\]+\\[^\\]+|\/\/[^/]+\/[^/]+)/
+const PS_FILESYSTEM_PROVIDER_PREFIX_RE = /^(?:Microsoft\.PowerShell\.Core[\\/])?FileSystem::/i
 
 export function normalizeTerminalCwdCandidate(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null
-  const trimmed = value.trim()
+  let trimmed = value.trim()
   if (!trimmed || trimmed.length > MAX_TERMINAL_CWD_LENGTH) return null
   if (CONTROL_CHARACTER_RE.test(trimmed)) return null
+  if (PS_FILESYSTEM_PROVIDER_PREFIX_RE.test(trimmed)) {
+    trimmed = trimmed.replace(PS_FILESYSTEM_PROVIDER_PREFIX_RE, '')
+    if (!trimmed) return null
+  }
   if (
     trimmed === '~' ||
     trimmed.startsWith('~/') ||
@@ -65,8 +70,17 @@ export function canonicalizeTerminalCwdForPersist(
   if (validated === null) return null
   // 1. Separators -> '/'.
   let p = validated.replace(/\\/g, '/')
+  // 1b. Strip extended-length Windows prefixes so \\?\UNC\server\share and
+  //     \\server\share converge on one canonical string.
+  if (platform === 'win32') {
+    if (/^\/\/\?\/UNC\//i.test(p)) {
+      p = `//${p.slice('//?/UNC/'.length)}`
+    } else if (/^\/\/\?\/[A-Za-z]:(?:\/|$)/.test(p)) {
+      p = p.slice('//?/'.length)
+    }
+  }
   // 2. Collapse duplicate slashes, preserving a single leading '//' (win32 UNC).
-  const uncLead = platform === 'win32' && /^\/\//.test(p)
+  const uncLead = platform === 'win32' && /^\/\/(?!\/)/.test(p)
   p = p.replace(/\/{2,}/g, '/')
   if (uncLead) p = `/${p}`
   // 2b. Drop redundant '.' path segments ('/.' = current dir, a no-op). Removes
@@ -89,16 +103,78 @@ export function canonicalizeTerminalCwdForPersist(
   return p
 }
 
-export function parseOsc7Cwd(data: string): string | null {
+export interface ParseOsc7CwdOptions {
+  /** Platform hint for disambiguating Windows UNC `file://server/share/path`. */
+  platform?: string
+  /** Optional local hostname to treat as local rather than a remote UNC server. */
+  localHostname?: string
+}
+
+export function parseOsc7Cwd(data: string, options?: ParseOsc7CwdOptions): string | null {
   if (!data.startsWith('file://')) return null
   const rest = data.slice('file://'.length)
-  const slash = rest.indexOf('/')
-  let path = slash >= 0 ? rest.slice(slash) : rest
-  if (/^\/[A-Za-z]:/.test(path)) {
-    path = path.slice(1)
+  let path: string
+  let alreadyDecoded = false
+  if (rest.startsWith('//')) {
+    // RFC 8089 Windows UNC form: `file:////server/share/path` (or 5 slashes).
+    path = `//${rest.replace(/^\/+/, '')}`
+  } else {
+    const slash = rest.indexOf('/')
+    const host = slash >= 0 ? rest.slice(0, slash) : ''
+    const rawPath = slash >= 0 ? rest.slice(slash) : rest
+    let decodedRawPath = rawPath
+    try {
+      decodedRawPath = decodeURIComponent(rawPath)
+    } catch {
+      // Keep rawPath when percent-encoding is malformed.
+    }
+    const strippedProvider = decodedRawPath.replace(/^\/+/, '')
+    const isPsProviderPath = PS_FILESYSTEM_PROVIDER_PREFIX_RE.test(strippedProvider)
+    const isDrivePath = /^\/[A-Za-z](?::|%3[Aa])/.test(rawPath)
+    const isUncBackslashPath = /^\/\\\\[^\\]+\\[^\\]+/.test(decodedRawPath)
+    // Defensively recover malformed 3-slash UNC URIs emitted by older shells
+    // that concatenate `file://$h/$u` when `$u` already starts with `//`:
+    // `file://MYPC///server/share/dir` -> `//server/share/dir`.
+    const isMalformedHostPrefixedUnc =
+      host.length > 0 && /^\/{3,}[^/]+\/[^/]+/.test(decodedRawPath)
+    const isRemoteWin32Host =
+      options?.platform === 'win32' &&
+      host.length > 0 &&
+      host.toLowerCase() !== 'localhost' &&
+      (!options.localHostname || host.toLowerCase() !== options.localHostname.toLowerCase()) &&
+      !isPsProviderPath &&
+      !isDrivePath &&
+      !isUncBackslashPath &&
+      !isMalformedHostPrefixedUnc &&
+      !rawPath.startsWith('//') &&
+      /^\/[^/]+/.test(rawPath)
+
+    if (isPsProviderPath) {
+      path = strippedProvider.replace(PS_FILESYSTEM_PROVIDER_PREFIX_RE, '')
+      alreadyDecoded = true
+    } else if (isMalformedHostPrefixedUnc) {
+      path = `//${decodedRawPath.replace(/^\/+/, '')}`
+      alreadyDecoded = true
+    } else if (isRemoteWin32Host) {
+      path = `//${host}${rawPath}`
+    } else if (isDrivePath) {
+      path = rawPath.slice(1)
+    } else if (isUncBackslashPath) {
+      path = decodedRawPath.slice(1)
+      alreadyDecoded = true
+    } else {
+      path = rawPath
+    }
+  }
+  if (alreadyDecoded) {
+    return normalizeTerminalCwdCandidate(path)
   }
   try {
-    return normalizeTerminalCwdCandidate(decodeURIComponent(path))
+    let decoded = decodeURIComponent(path)
+    if (/^\/\\\\[^\\]+\\[^\\]+/.test(decoded)) {
+      decoded = decoded.slice(1)
+    }
+    return normalizeTerminalCwdCandidate(decoded)
   } catch {
     return normalizeTerminalCwdCandidate(path)
   }
@@ -136,10 +212,14 @@ export function parseOsc9Cwd(data: string): string | null {
   return normalizeTerminalCwdCandidate(data.slice('9;'.length))
 }
 
-export function parseTerminalCwdOsc(dialect: TerminalCwdOscDialect, data: string): string | null {
+export function parseTerminalCwdOsc(
+  dialect: TerminalCwdOscDialect,
+  data: string,
+  options?: ParseOsc7CwdOptions
+): string | null {
   switch (dialect) {
     case 'osc7':
-      return parseOsc7Cwd(data)
+      return parseOsc7Cwd(data, options)
     case 'osc633':
       return parseOsc633Cwd(data)
     case 'osc1337':

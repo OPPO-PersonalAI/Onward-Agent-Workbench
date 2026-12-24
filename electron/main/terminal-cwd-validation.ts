@@ -10,7 +10,7 @@ import { join, resolve as resolvePath } from 'path'
 const MAX_TERMINAL_CWD_LENGTH = 4096
 const CONTROL_CHARACTER_RE = /[\u0000-\u001f\u007f]/
 const WINDOWS_DRIVE_ABSOLUTE_RE = /^[A-Za-z]:[\\/]/
-const WINDOWS_UNC_RE = /^\\\\[^\\]+\\[^\\]+/
+const WINDOWS_UNC_RE = /^(?:\\\\[^\\]+\\[^\\]+|\/\/[^/]+\/[^/]+)/
 
 function normalizeTerminalCwdCandidate(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null

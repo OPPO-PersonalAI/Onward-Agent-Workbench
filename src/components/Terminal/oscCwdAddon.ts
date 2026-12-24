@@ -35,12 +35,32 @@ export interface OscCwdAddonOptions {
   terminalId: string
   pushCwd: (terminalId: string, cwd: string) => void
   /**
+   * Platform hint forwarded to OSC 7 parsing so Windows RFC 8089 UNC URIs
+   * (`file://server/share/...`) preserve the remote UNC host. Defaults to
+   * `window.electronAPI?.platform ?? window.electronAPI?.terminalPlatformProfile?.platform`.
+   */
+  platform?: string
+  /** Optional local hostname hint forwarded to OSC 7 parsing. */
+  localHostname?: string
+  /**
    * A state-mutating git command completed in this terminal (watcher-independent
    * freshness, 2026-07-05). The RAW command line is NEVER forwarded — only the
    * classified subcommand keyword + createsRepo flag — so a git command carrying
    * an inline credential never crosses IPC.
    */
   notifyGitCommand?: (terminalId: string, subcommand: string, createsRepo: boolean) => void
+}
+
+function resolveRendererPlatformHint(override?: string): string | undefined {
+  if (override) return override
+  if (typeof window === 'undefined') return undefined
+  const api = (window as unknown as {
+    electronAPI?: {
+      platform?: string
+      terminalPlatformProfile?: { platform?: string }
+    }
+  }).electronAPI
+  return api?.platform ?? api?.terminalPlatformProfile?.platform
 }
 
 /**
@@ -50,9 +70,14 @@ export interface OscCwdAddonOptions {
  */
 export function installOscCwdAddon(terminal: XTerm, opts: OscCwdAddonOptions): Disposable {
   const disposers: Disposable[] = []
+  const resolvedPlatform = resolveRendererPlatformHint(opts.platform)
+  const osc7Options =
+    resolvedPlatform || opts.localHostname
+      ? { platform: resolvedPlatform, localHostname: opts.localHostname }
+      : undefined
 
   const handle = (dialect: TerminalCwdOscDialect, data: string): boolean => {
-    const trimmed = parseTerminalCwdOsc(dialect, data)
+    const trimmed = parseTerminalCwdOsc(dialect, data, osc7Options)
     if (!trimmed) return false
     perfTrace(PERF_TRACE_EVENT.RENDERER_TERMINAL_OSC_CWD_DETECTED, {
       terminalId: opts.terminalId,

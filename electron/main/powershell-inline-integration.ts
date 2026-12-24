@@ -63,17 +63,21 @@ export function buildPowerShellInlineIntegrationCommand(): string {
     '$b = [char]7',
     '$p = $null',
     // Convert-Path (a cmdlet — CLM-safe) resolves the current provider
-    // location to a filesystem path. Fallback: $PWD.Path property read,
-    // which SOME CLM policies deny — hence its own try/catch.
-    'try { $p = Convert-Path -LiteralPath . -ErrorAction Stop } catch { try { $p = $PWD.Path } catch { $p = $null } }',
+    // location to a filesystem path. Fallback: $PWD.ProviderPath (avoids
+    // `Microsoft.PowerShell.Core\FileSystem::` on UNC cwds), then $PWD.Path —
+    // both inside try/catch because SOME CLM policies deny property reads.
+    'try { $p = Convert-Path -LiteralPath . -ErrorAction Stop } catch { try { $p = $PWD.ProviderPath; if (-not $p) { $p = $PWD.Path } } catch { try { $p = $PWD.Path } catch { $p = $null } } }',
     'if ($p) { ' + [
+      // Strip PowerShell provider-qualified prefix and extended UNC prefix via
+      // CLM-safe -replace so UNC cwds emit cleanly on both OSC 633 and OSC 7.
+      "$p = ($p -replace '^(?:Microsoft\\.PowerShell\\.Core\\\\)?FileSystem::', '') -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\'",
       `Write-Host -NoNewline ($e + '${PS_INLINE_OSC_633_CWD_PREFIX}' + $p + $b)`,
-      // OSC 7 needs the file:// URI form: '\' -> '/', space -> %20, and a
-      // '/' between host and the drive-lettered path.
+      // OSC 7 needs the file:// URI form: '\' -> '/', space -> %20. For UNC
+      // paths (`//server/share/...`), emit RFC 8089 `file://server/share/...`
+      // instead of prepending `$h/` (which produced malformed `file://HOST///server/...`).
       "$u = ($p -replace '\\\\', '/') -replace ' ', '%20'",
-      '$h = $env:COMPUTERNAME',
-      "if (-not $h) { $h = 'localhost' }",
-      `Write-Host -NoNewline ($e + '${PS_INLINE_OSC_7_PREFIX}' + $h + '/' + $u + $e + '\\')`
+      "if ($u -match '^//[^/]+/[^/]+') { $t = $u -replace '^//', '' } else { $h = $env:COMPUTERNAME; if (-not $h) { $h = 'localhost' }; if ($u.StartsWith('/')) { $t = $h + $u } else { $t = $h + '/' + $u } }",
+      `Write-Host -NoNewline ($e + '${PS_INLINE_OSC_7_PREFIX}' + $t + $e + '\\')`
     ].join('; ') + ' }',
     // Watcher-independent git-state freshness: re-emit the last command via
     // OSC 633;E ONLY when it is a git invocation (privacy: non-git command

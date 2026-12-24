@@ -57,3 +57,92 @@ test('terminal cwd OSC parsers keep supported cwd dialects intact', () => {
   assert.equal(parseOsc1337Cwd('CurrentDir=/Users/example/repo'), '/Users/example/repo')
   assert.equal(parseTerminalCwdOsc('osc9', '9;/Users/example/repo'), '/Users/example/repo')
 })
+
+test('terminal cwd candidates and OSC 7 parser preserve Windows UNC paths without breaking POSIX file URIs', () => {
+  assert.equal(normalizeTerminalCwdCandidate('\\\\fileserver\\share\\repo'), '\\\\fileserver\\share\\repo')
+  assert.equal(normalizeTerminalCwdCandidate('//fileserver/share/repo'), '//fileserver/share/repo')
+
+  // RFC 8089 4-slash UNC form and escaped-backslash UNC form work on every platform.
+  assert.equal(parseOsc7Cwd('file:////fileserver/share/my%20repo'), '//fileserver/share/my repo')
+  assert.equal(parseOsc7Cwd('file:///\\\\fileserver\\share\\repo'), '\\\\fileserver\\share\\repo')
+
+  // Windows PowerShell `[Uri]'\\fileserver\share\repo'` produces `file://fileserver/share/repo`.
+  assert.equal(
+    parseOsc7Cwd('file://fileserver/share/repo', { platform: 'win32' }),
+    '//fileserver/share/repo'
+  )
+  // Local hostname / drive paths on win32 stay local.
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION/C:/Users/example/repo', { platform: 'win32', localHostname: 'WORKSTATION' }),
+    'C:/Users/example/repo'
+  )
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION/Users/example/repo', { platform: 'win32', localHostname: 'WORKSTATION' }),
+    '/Users/example/repo'
+  )
+})
+
+test('OSC 7 and PowerShell provider prefixes handle UNC, WSL, malformed 3-slash, and mapped drives', () => {
+  // WSL UNC share on win32 preserves `//wsl.localhost/...`.
+  assert.equal(
+    parseOsc7Cwd('file://wsl.localhost/Ubuntu/home/dev', { platform: 'win32', localHostname: 'WORKSTATION' }),
+    '//wsl.localhost/Ubuntu/home/dev'
+  )
+  assert.equal(
+    parseTerminalCwdOsc('osc7', 'file://fileserver/share/my%20dir', { platform: 'win32' }),
+    '//fileserver/share/my dir'
+  )
+  assert.equal(
+    parseTerminalCwdOsc('osc7', 'file://wsl.localhost/Ubuntu/home/dev', { platform: 'win32' }),
+    '//wsl.localhost/Ubuntu/home/dev'
+  )
+
+  // Mapped drive letters remain drive-rooted on win32 even without localHostname (renderer path).
+  assert.equal(
+    parseTerminalCwdOsc('osc7', 'file://WORKSTATION/Z:/code/my%20repo', { platform: 'win32' }),
+    'Z:/code/my repo'
+  )
+  assert.equal(
+    parseTerminalCwdOsc('osc7', 'file://WORKSTATION/Z%3A/code/repo', { platform: 'win32' }),
+    'Z:/code/repo'
+  )
+
+  // PowerShell provider-qualified paths strip `Microsoft.PowerShell.Core\FileSystem::`.
+  assert.equal(
+    normalizeTerminalCwdCandidate('Microsoft.PowerShell.Core\\FileSystem::\\\\fileserver\\share\\dir'),
+    '\\\\fileserver\\share\\dir'
+  )
+  assert.equal(
+    normalizeTerminalCwdCandidate('Microsoft.PowerShell.Core/FileSystem:://fileserver/share/dir'),
+    '//fileserver/share/dir'
+  )
+  assert.equal(
+    parseOsc633Cwd('P;Cwd=Microsoft.PowerShell.Core\\FileSystem::\\\\fileserver\\share\\dir'),
+    '\\\\fileserver\\share\\dir'
+  )
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION/Microsoft.PowerShell.Core/FileSystem:://fileserver/share/my%20dir', { platform: 'win32' }),
+    '//fileserver/share/my dir'
+  )
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION/Microsoft.PowerShell.Core%5CFileSystem%3A%3A%5C%5Cfileserver%5Cshare%5Cdir', { platform: 'win32' }),
+    '\\\\fileserver\\share\\dir'
+  )
+  // Non-filesystem PowerShell providers remain rejected.
+  assert.equal(normalizeTerminalCwdCandidate('Registry::HKEY_LOCAL_MACHINE\\Software'), null)
+
+  // Malformed 3-slash UNC URI from older shell scripts recovers cleanly to `//server/share/dir`.
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION///fileserver/share/my%20dir', { platform: 'win32', localHostname: 'WORKSTATION' }),
+    '//fileserver/share/my dir'
+  )
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION///fileserver/share/dir', { platform: 'win32' }),
+    '//fileserver/share/dir'
+  )
+  // Literal percent-encoded `%` is decoded exactly once.
+  assert.equal(
+    parseOsc7Cwd('file://WORKSTATION///fileserver/share/100%25%20done', { platform: 'win32' }),
+    '//fileserver/share/100% done'
+  )
+})

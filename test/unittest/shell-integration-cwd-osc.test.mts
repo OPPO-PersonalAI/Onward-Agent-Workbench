@@ -22,6 +22,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -67,4 +68,32 @@ test('every committed shell-integration script emits OSC 633 and OSC 7', () => {
     assert.ok(src.includes(']633;P;Cwd='), `${script} must emit OSC 633 P;Cwd=`)
     assert.ok(src.includes(']7;file://'), `${script} must emit OSC 7 file://`)
   }
+})
+
+test('pwsh.ps1 prefers $PWD.ProviderPath, strips FileSystem::, and emits RFC 8089 UNC OSC 7', () => {
+  const src = readShellIntegration('pwsh.ps1')
+  assert.ok(src.includes('$PWD.ProviderPath'), 'pwsh.ps1 must prefer $PWD.ProviderPath')
+  assert.ok(src.includes('FileSystem::'), 'pwsh.ps1 must strip provider prefix defensively')
+  assert.ok(src.includes("'^//[^/]+/[^/]+'"), 'pwsh.ps1 must detect UNC paths before prepending $hostName/')
+  assert.equal(
+    src.includes("']7;file://' + $hostName + '/' + $cwdForUri"),
+    false,
+    'pwsh.ps1 must not unconditionally prepend $hostName/ to UNC paths'
+  )
+})
+
+test('pwsh.ps1 parses cleanly under Windows PowerShell AST parser (win32)', { skip: process.platform !== 'win32' }, () => {
+  const src = readShellIntegration('pwsh.ps1')
+  const b64 = Buffer.from(src, 'utf8').toString('base64')
+  const check = [
+    `$code = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`,
+    '$tokens = $null; $errors = $null',
+    '$null = [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errors)',
+    'if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 2 }',
+    "Write-Output 'AST_OK'"
+  ].join('; ')
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', check], {
+    encoding: 'utf8'
+  })
+  assert.equal(out.trim(), 'AST_OK')
 })

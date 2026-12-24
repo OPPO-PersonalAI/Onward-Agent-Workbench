@@ -27,6 +27,8 @@ test('Windows: forward-slash and backslash forms converge to ONE string', () => 
 test('Windows: a UNC leading "//" is preserved (not collapsed to "/")', () => {
   assert.equal(win('\\\\server\\share\\proj'), '//server/share/proj')
   assert.equal(win('//server/share/proj'), '//server/share/proj')
+  assert.equal(win('\\\\?\\UNC\\server\\share\\proj'), '//server/share/proj')
+  assert.equal(win('Microsoft.PowerShell.Core\\FileSystem::\\\\server\\share\\proj'), '//server/share/proj')
 })
 
 test('Windows: a drive root keeps its trailing slash', () => {

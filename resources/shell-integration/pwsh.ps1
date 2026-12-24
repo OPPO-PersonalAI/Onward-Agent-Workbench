@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 OPPO
+﻿# SPDX-FileCopyrightText: 2026 OPPO
 # SPDX-License-Identifier: Apache-2.0
 #
 # Onward PowerShell shell integration. Loaded via `-NoExit -Command ". ..."`
@@ -12,8 +12,14 @@ if ($env:ONWARD_SHELL_INTEGRATION -eq '0') { return }
 $Global:__OnwardOriginalPrompt = $function:Prompt
 
 function global:Prompt {
-    $cwd = $PWD.Path
-    # Build a well-formed `file://<host>/<path>` URI:
+    # Prefer $PWD.ProviderPath over $PWD.Path: on UNC locations $PWD.Path
+    # returns `Microsoft.PowerShell.Core\FileSystem::\\server\share\dir`,
+    # whereas ProviderPath returns plain `\\server\share\dir`. Strip any
+    # provider or extended UNC prefix defensively as well.
+    $cwd = $PWD.ProviderPath
+    if (-not $cwd) { $cwd = $PWD.Path }
+    $cwd = ($cwd -replace '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::', '') -replace '^\\\\\?\\UNC\\', '\\'
+    # Build a well-formed RFC 8089 `file://` URI:
     #   1. Backslashes → forward slashes (Windows paths use `\`; the URI form
     #      requires `/`). Without this the parser sees `file://HOSTC:\...`
     #      and reads back a malformed path that overwrites the OSC 633 cwd
@@ -21,8 +27,10 @@ function global:Prompt {
     #   2. Percent-encode characters that are unsafe in a URI path — at minimum
     #      space → `%20`. We deliberately keep `:` (drive letter) and `/`
     #      readable; full RFC 3986 encoding is overkill for our parser.
-    #   3. Insert a `/` between host and path so a Windows drive `C:\foo`
-    #      becomes `file://localhost/C:/foo`, not `file://localhostC:/foo`.
+    #   3. For UNC paths (`//server/share/...`), emit `file://server/share/...`
+    #      directly (do NOT prepend `$hostName/`, which would produce malformed
+    #      `file://HOST///server/share/...`). For drive paths (`C:\foo`), insert
+    #      a `/` between host and path (`file://HOST/C:/foo`).
     $cwdForUri = $cwd -replace '\\', '/'
     $cwdForUri = $cwdForUri -replace ' ', '%20'
     # MUST NOT be named `$host`: that is a read-only automatic variable in
@@ -33,10 +41,17 @@ function global:Prompt {
     # renderer's xterm OSC parser then never fires and the Task status bar
     # never reflects `cd`. Keep this as `$hostName` (or any non-reserved name).
     $hostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { 'localhost' }
+    $osc7Target = if ($cwdForUri -match '^//[^/]+/[^/]+') {
+        $cwdForUri -replace '^//', ''
+    } elseif ($cwdForUri.StartsWith('/')) {
+        $hostName + $cwdForUri
+    } else {
+        $hostName + '/' + $cwdForUri
+    }
     $esc = [char]0x1b
     $bel = [char]0x07
     Write-Host -NoNewline ($esc + ']633;P;Cwd=' + $cwd + $bel)
-    Write-Host -NoNewline ($esc + ']7;file://' + $hostName + '/' + $cwdForUri + $esc + '\')
+    Write-Host -NoNewline ($esc + ']7;file://' + $osc7Target + $esc + '\')
     # Watcher-independent git-state freshness (2026-07-05 spinner bundles):
     # re-emit the last command via OSC 633;E ONLY when it is a `git` invocation,
     # so Onward can reconcile the mirror even if the FS watcher dropped the
