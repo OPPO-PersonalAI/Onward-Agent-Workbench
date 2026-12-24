@@ -41,8 +41,10 @@ export interface MirrorState {
   repoRoot: string | null
   /** Last segment of `repoRoot`. Null when not a repo. */
   repoName: string | null
-  /** Current branch name, or null on detached HEAD / non-repo. */
+  /** Current branch name, 7-char short SHA on detached HEAD, or null on non-repo. */
   branch: string | null
+  /** True when HEAD is detached (pointing directly at a commit SHA rather than a branch ref). */
+  isDetached?: boolean
   /**
    * Full HEAD object id (`# branch.oid` from porcelain v2 `--branch`). Third
    * freshness signal, orthogonal to `changeFingerprint` (which tracks the
@@ -111,8 +113,23 @@ export interface MirrorState {
    * publish (never merged), like {@link remoteUnreachable}.
    */
   fetchInFlight?: boolean
+  /**
+   * True when Git rejected plain read commands with `detected dubious ownership`
+   * (e.g. Windows mapped SMB drive) and the mirror served read-only state via
+   * hardened read-only fallback (`-c safe.directory=<exactRoot>`). Cleared once
+   * the user trusts the repository or drive.
+   */
+  dubiousOwnershipReadOnly?: boolean
   /** Status colour bucket — drives the terminal-grid-branch--{status} className. */
   status: TerminalGitStatus | null
+  /**
+   * True on Phase-1 progressive fast-meta snapshots (`repoRoot` + `repoName` +
+   * `branch` already resolved via pure FS, while full `git status` +
+   * `changeFingerprint` are still computing asynchronously). Cleared once
+   * Phase 2 lands so UI surfaces distinguish "status still loading" from
+   * "settled clean working tree with 0 files".
+   */
+  statusLoading?: boolean
   /** File list (unstaged + staged + untracked). Empty array when clean. */
   files: GitFileStatus[]
   /** Multi-repo outline (parent + submodules) when present. */
@@ -148,7 +165,7 @@ export interface MirrorState {
    * NOT present `repoRoot === null` + 'timeout' as "not a repository".
    * Absent on snapshots from workers predating the field.
    */
-  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'error'
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
 }
 
 /**
@@ -263,6 +280,10 @@ export type MirrorToMainMessage =
   | { kind: 'mirror-update'; cwd: string; state: MirrorState; delta: MirrorDelta }
   | { kind: 'file-body-update'; replyId: number; body: MirrorFileBody | null; error?: string }
   | { kind: 'watcher-status'; status: MirrorWatcherStatus }
+  // Remote SMB `.git/HEAD` split-brain signal: asks main to evict stale diff
+  // caches and dispose remote `cat-file --batch` daemons without kicking off
+  // a prewarm storm during the 13 s SMB cache-expiry quiet window.
+  | { kind: 'remote-head-split-brain'; cwd: string; repoRoot: string; quietBackoffMs: number }
   // Hard watcher failure signal. Transient parcel-watcher faults use
   // watcher-status; this channel is emitted only when fallback refresh
   // also fails and Git state may be stale.

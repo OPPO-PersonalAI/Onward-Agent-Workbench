@@ -7,7 +7,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  areAutoFollowRepoRootsEquivalent,
   decideTaskNameAutoFollow,
+  normalizeAutoFollowBranchLabel,
+  normalizeAutoFollowRepoRoot,
   type TaskNameAutoFollowInput
 } from '../../src/components/TerminalGrid/auto-follow-name.ts'
 
@@ -134,4 +137,119 @@ test('barrier only fires on the FIRST pass: a later real branch switch is honour
   }))
   assert.equal(d.source, 'auto-branch')
   assert.equal(d.rename, true)
+})
+
+test('Bug 3: normalizeAutoFollowRepoRoot and areAutoFollowRepoRootsEquivalent bridge Windows UNC and mapped drives safely', () => {
+  // Normalization: slashes, trailing slash, case on Windows, extended-length and Git %(prefix)/
+  assert.equal(normalizeAutoFollowRepoRoot('Z:\\Code\\Project\\Apps\\'), 'z:/code/project/apps')
+  assert.equal(normalizeAutoFollowRepoRoot('\\\\?\\Z:\\Code\\Project\\Apps'), 'z:/code/project/apps')
+  assert.equal(normalizeAutoFollowRepoRoot('\\\\FileServer\\Share\\Code\\Apps\\'), '//fileserver/share/code/apps')
+  assert.equal(normalizeAutoFollowRepoRoot('\\\\?\\UNC\\FileServer\\Share\\Code\\Apps'), '//fileserver/share/code/apps')
+  assert.equal(normalizeAutoFollowRepoRoot('%(prefix)///FileServer/Share/Code/Apps/'), '//fileserver/share/code/apps')
+  assert.equal(normalizeAutoFollowRepoRoot('/Users/Dev/Repo/'), '/Users/Dev/Repo')
+  assert.equal(normalizeAutoFollowRepoRoot('/'), '/')
+  assert.equal(normalizeAutoFollowRepoRoot('   '), null)
+
+  // Same-form Windows case + slash differences match
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('Z:\\Code\\Vendor\\Apps\\', 'z:/code/vendor/apps'),
+    true
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('\\\\FileServer\\Share\\Code\\Apps', '//fileserver/share/code/apps/'),
+    true
+  )
+
+  // Persisted UNC `manualNameRepoRoot` vs mapped-drive `discoverGitRepoFs` `repoRoot` (both directions)
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('//fileserver/share/code/project/vendor/apps', 'Z:/code/project/vendor/apps'),
+    true
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('Z:\\code\\project\\vendor\\apps', '\\\\FileServer\\Share\\Code\\Project\\Vendor\\Apps'),
+    true
+  )
+  // Subfolder-mounted share (`Z:` mapped to `\\fileserver\share\workspace`) with >=2 segments
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('//fileserver/share/workspace/vendor/apps', 'Z:/vendor/apps'),
+    true
+  )
+
+  // Must NOT over-match unrelated repositories!
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('//fileserver/share/code/project/vendor/apps', 'Z:/code/project/vendor/frameworks'),
+    false
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('//fileserver/share/team/nested/apps', 'C:/apps'),
+    false
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('C:/workspace/apps', 'D:/workspace/apps'),
+    false
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('//host-a/share/apps', '//host-b/share/apps'),
+    false
+  )
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('/Users/dev/apps', 'Z:/Users/dev/apps'),
+    false
+  )
+  // POSIX paths remain case-sensitive and collapse leading `//` when platform is non-win32
+  assert.equal(
+    areAutoFollowRepoRootsEquivalent('/repos/Apps', '/repos/apps'),
+    false
+  )
+  assert.equal(normalizeAutoFollowRepoRoot('//tmp/MyRepo/', 'darwin'), '/tmp/MyRepo')
+  assert.equal(normalizeAutoFollowRepoRoot('//tmp/MyRepo/', 'linux'), '/tmp/MyRepo')
+  assert.equal(normalizeAutoFollowRepoRoot('//fileserver/Share/Repo/', 'win32'), '//fileserver/share/repo')
+
+  // End-to-end auto-follow decision preserves manual rename across UNC ↔ mapped-drive upgrade
+  const keptOnUpgrade = decideTaskNameAutoFollow(input({
+    currentCustomName: 'my-pinned-pane',
+    currentManualRepoRoot: '//fileserver/share/code/project/vendor/apps',
+    newRepoRoot: 'Z:/code/project/vendor/apps',
+    newBranch: 'feature-long-branch-name'
+  }))
+  assert.equal(keptOnUpgrade.source, 'manual')
+  assert.equal(keptOnUpgrade.rename, false)
+  assert.equal(keptOnUpgrade.clearedManualOverride, false)
+
+  // Switching to a genuinely different repo still clears the UNC manual override
+  const clearedOnRealSwitch = decideTaskNameAutoFollow(input({
+    currentCustomName: 'my-pinned-pane',
+    currentManualRepoRoot: '//fileserver/share/code/project/vendor/apps',
+    newRepoRoot: 'Z:/code/project/vendor/frameworks',
+    newBranch: 'feature-long-branch-name'
+  }))
+  assert.equal(clearedOnRealSwitch.source, 'cleared-by-repo-switch')
+  assert.equal(clearedOnRealSwitch.rename, true)
+  assert.equal(clearedOnRealSwitch.clearedManualOverride, true)
+})
+
+test('P0-8d: normalizeAutoFollowBranchLabel prevents detached@ vs bare-SHA auto-follow drift', () => {
+  assert.equal(normalizeAutoFollowBranchLabel('detached@a1b2c3d'), 'a1b2c3d')
+  assert.equal(normalizeAutoFollowBranchLabel('DETACHED@ABCDEF1234'), 'ABCDEF1234')
+  assert.equal(normalizeAutoFollowBranchLabel('a1b2c3d'), 'a1b2c3d')
+  assert.equal(normalizeAutoFollowBranchLabel('main'), 'main')
+  assert.equal(normalizeAutoFollowBranchLabel('  '), null)
+
+  // Existing tab named `detached@a1b2c3d` receiving bare `a1b2c3d` (with isDetached: true) -> no drift.
+  const noDrift = decideTaskNameAutoFollow(input({
+    currentCustomName: 'detached@a1b2c3d',
+    newBranch: 'a1b2c3d',
+    isDetached: true
+  }))
+  assert.equal(noDrift.rename, false)
+  assert.equal(noDrift.source, 'no-change')
+
+  // Fresh unnamed tab on detached HEAD adopts the canonical short SHA (never `detached@` prefix).
+  const adopted = decideTaskNameAutoFollow(input({
+    currentCustomName: null,
+    newBranch: 'detached@9f8e7d6',
+    isDetached: true
+  }))
+  assert.equal(adopted.rename, true)
+  assert.equal(adopted.branch, '9f8e7d6')
 })

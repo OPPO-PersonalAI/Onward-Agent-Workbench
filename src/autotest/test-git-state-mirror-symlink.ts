@@ -41,6 +41,7 @@ interface Manifest {
   tempRoot: string
   realRepo: string
   linkToRepo: string
+  mappedDriveRepo?: string | null
   neutralCwd: string
   branch: string
 }
@@ -49,6 +50,10 @@ interface Manifest {
 // lessons — the wait short-circuits the moment the badge renders, so a healthy
 // host pays only the real convergence latency.
 const BADGE_TIMEOUT_MS = 30_000
+const SHELL_READY_MARKER = '__GSY_SHELL_READY__'
+const SHELL_READY_TIMEOUT_MS = 15_000
+const OSC_QUIET_MS = 300
+const OSC_SETTLE_CAP_MS = 1500
 
 const dirOf = (p: string): string => p.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '')
 const baseOf = (p: string): string => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? p
@@ -122,6 +127,73 @@ async function measureInfoStorm(
   }]
 }
 
+async function waitForInitialShellPromptAndOscDrain(
+  terminalId: string,
+  waitFor: AutotestContext['waitFor'],
+  log: AutotestContext['log']
+): Promise<void> {
+  // Wait for the PTY session to reach 'ready' before sending the probe echo.
+  const sessionReady = await waitFor(
+    'GSY-shell-session-ready',
+    () => window.__onwardTerminalDebug?.getSessionState?.(terminalId)?.status === 'ready',
+    SHELL_READY_TIMEOUT_MS,
+    100
+  )
+
+  // Track OSC CWD notifications emitted by the shell's startup and post-echo
+  // prompt while the terminal stays in `manifest.neutralCwd` (keeping both
+  // `realRepo` and `linkToRepo` 100% cold for GSY-01).
+  let oscCount = 0
+  let lastOscAt = 0
+  const onOscCwd = (event: Event) => {
+    const detail = (event as CustomEvent<{ terminalId?: string; cwd?: string }>).detail
+    if (detail?.terminalId === terminalId) {
+      oscCount += 1
+      lastOscAt = Date.now()
+    }
+  }
+  window.addEventListener('onward:terminal-cwd-detected', onOscCwd)
+  try {
+    await window.electronAPI.terminal.write(terminalId, `echo ${SHELL_READY_MARKER}\r`)
+    const markerSeen = await waitFor(
+      'GSY-shell-prompt-ready',
+      () => {
+        const tail = window.__onwardTerminalDebug?.getTailText?.(terminalId, 40) ?? ''
+        // Require a standalone output line so command echo (`PS> echo __GSY_SHELL_READY__`)
+        // cannot satisfy the check before PowerShell finishes loading its profile.
+        return tail
+          .split(/\r?\n/)
+          .some((line) => line.trim() === SHELL_READY_MARKER)
+      },
+      SHELL_READY_TIMEOUT_MS,
+      100
+    )
+
+    // Drain the post-command prompt's OSC 633 / OSC 7 CWD events so a delayed
+    // initial shell prompt cannot overwrite GSY-01's `pushOscCwd(linkToRepo)`
+    // back to `neutralCwd`. Wait at least 300 ms after marker detection AND
+    // 300 ms quiet after the latest OSC event (capped at 1500 ms so shells
+    // without OSC integration never stall).
+    const settleStart = Date.now()
+    while (Date.now() - settleStart < OSC_SETTLE_CAP_MS) {
+      const now = Date.now()
+      if (oscCount > 0 && now - settleStart >= OSC_QUIET_MS && now - lastOscAt >= OSC_QUIET_MS) {
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+
+    log('gsy:shell-ready', {
+      sessionReady,
+      markerSeen,
+      oscCount,
+      settleMs: Date.now() - settleStart
+    })
+  } finally {
+    window.removeEventListener('onward:terminal-cwd-detected', onOscCwd)
+  }
+}
+
 export async function testGitStateMirrorSymlink(ctx: AutotestContext): Promise<TestResult[]> {
   const { assert, waitFor, cancelled, log, terminalId } = ctx
   const results: TestResult[] = []
@@ -140,6 +212,12 @@ export async function testGitStateMirrorSymlink(ctx: AutotestContext): Promise<T
     realRepo: manifest.realRepo,
     linkToRepo: manifest.linkToRepo
   })
+
+  // Drain the shell's initial startup prompt + OSC CWD in `neutralCwd` so a
+  // delayed PowerShell/zsh profile prompt cannot overwrite GSY-01's symlink
+  // cwd back to `neutralCwd` mid-test.
+  await waitForInitialShellPromptAndOscDrain(terminalId, waitFor, log)
+  if (cancelled()) return results
 
   // ── GSY-01: COLD entry through the symlink must render the branch badge. ──
   // The fixture repo has never been subscribed in this app session (the app's
@@ -227,6 +305,71 @@ export async function testGitStateMirrorSymlink(ctx: AutotestContext): Promise<T
     mainCwd: manifest.realRepo,
     note: 'RED = renderer OSC cwd vs main cwd desync drives the same lastCwd flip-flop loop'
   }))
+
+  if (cancelled()) return results
+
+  // ── GSY-06: Windows mapped/subst drive letter preservation + diff & badge. ──
+  // On Windows the runner mounts a temporary `subst` drive over the fixture
+  // root; `discoverGitRepoFs` and `getGitDiff` MUST preserve that drive letter
+  // (`W:/real-repo`) instead of rewriting it via native `GetFinalPathNameByHandleW`,
+  // and the mirror badge + diff must render without subscribe thrash. On POSIX
+  // (where mappedDriveRepo is null), verify symlink-cwd diff + root resolution.
+  if (manifest.mappedDriveRepo) {
+    const drivePrefix = manifest.mappedDriveRepo.slice(0, 2).toUpperCase()
+    await pushOscCwd(terminalId, manifest.mappedDriveRepo)
+    const mappedBadgeOk = await waitFor(
+      'GSY-06-badge-through-mapped-drive',
+      () => {
+        const probe = probeBadge(terminalId)
+        return probe.branch === manifest.branch && probe.colour !== null && probe.colour !== 'clean'
+      },
+      BADGE_TIMEOUT_MS,
+      200
+    )
+    const mappedSnap = await window.electronAPI.git.getMirror(manifest.mappedDriveRepo)
+    const phase2Settled = Boolean(mappedSnap && mappedSnap.statusLoading !== true && mappedSnap.status !== null)
+    const resolvedRoot = await window.electronAPI.git.resolveRepoRoot(manifest.mappedDriveRepo)
+    const diffRes = await window.electronAPI.git.getDiff(manifest.mappedDriveRepo, { force: true })
+    const rootPreservesDrive = resolvedRoot.replace(/\\/g, '/').toUpperCase().startsWith(`${drivePrefix}/`)
+    const diffPreservesDrive = (diffRes.cwd || '').replace(/\\/g, '/').toUpperCase().startsWith(`${drivePrefix}/`)
+    const hasUntracked = diffRes.files.some((f) => f.filename === 'gsy-untracked.txt')
+    const [noStorm, stormDetail] = await measureInfoStorm(terminalId, { mappedDriveRepo: manifest.mappedDriveRepo })
+    record(
+      'GSY-06-mapped-drive-or-alias-diff-and-root',
+      mappedBadgeOk && phase2Settled && rootPreservesDrive && diffRes.success && diffRes.isGitRepo && diffPreservesDrive && hasUntracked && noStorm,
+      {
+        mode: 'win32-mapped-drive',
+        mappedDriveRepo: manifest.mappedDriveRepo,
+        mappedBadgeOk,
+        phase2Settled,
+        resolvedRoot,
+        rootPreservesDrive,
+        diffSuccess: diffRes.success,
+        diffIsGitRepo: diffRes.isGitRepo,
+        diffCwd: diffRes.cwd,
+        diffPreservesDrive,
+        hasUntracked,
+        stormDetail
+      }
+    )
+    window.electronAPI.git.unsubscribeMirror(manifest.mappedDriveRepo)
+  } else {
+    const resolvedRoot = await window.electronAPI.git.resolveRepoRoot(manifest.linkToRepo)
+    const diffRes = await window.electronAPI.git.getDiff(manifest.linkToRepo, { force: true })
+    const hasUntracked = diffRes.files.some((f) => f.filename === 'gsy-untracked.txt')
+    record(
+      'GSY-06-mapped-drive-or-alias-diff-and-root',
+      Boolean(resolvedRoot) && diffRes.success && diffRes.isGitRepo && hasUntracked,
+      {
+        mode: 'posix-alias',
+        linkToRepo: manifest.linkToRepo,
+        resolvedRoot,
+        diffSuccess: diffRes.success,
+        diffIsGitRepo: diffRes.isGitRepo,
+        hasUntracked
+      }
+    )
+  }
 
   window.electronAPI.git.unsubscribeMirror(manifest.linkToRepo)
   window.electronAPI.git.unsubscribeMirror(manifest.realRepo)

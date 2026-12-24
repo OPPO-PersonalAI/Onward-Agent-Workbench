@@ -305,6 +305,10 @@ SCRIPTS: List[str] = [
     "test/autotest/run-trace-infra-self-check-autotest.sh",
     "test/autotest/run-orchestrator-watchdog-autotest.sh",
     "test/autotest/run-perf-trace-rotation-autotest.sh",
+    # SMB / Network-Mapped-Drive Chaos & Stress Gate (v4, B1-1..B7-4): 39
+    # isolated Mode A checks exercising real compiled out/main/ modules across
+    # all 7 SMB pillars (optional Mode B via ONWARD_SMB_CHAOS_LIVE_ROOT).
+    "test/autotest/run-smb-netdrive-chaos-autotest.sh",
     "test/autotest/run-unittest-suite-autotest.sh",
     "test/autotest/run-working-directory-copy-autotest.sh",
 ]
@@ -476,6 +480,9 @@ PER_SCRIPT_TIMEOUT_OVERRIDES_SEC = {
     "test/autotest/run-subpage-navigation-html-diff-autotest.sh": 280,
     "test/autotest/run-subpage-navigation-html-history-autotest.sh": 280,
     "test/autotest/run-unittest-suite-autotest.sh": 300,
+    # SMB / Network-Mapped-Drive Chaos & Stress Gate (39 isolated Mode A checks
+    # spawning real git/worker/outline-wasm probes; sub-5-min design ceiling).
+    "test/autotest/run-smb-netdrive-chaos-autotest.sh": 280,
     # Idle CPU Eval (ICE-01..06): 4 idle sampling phases x 10s (up to 3 trials
     # each) + 1,500-loose-ref temp fixture build; in-app watchdog is 260s, so
     # 280s (< 300s ceiling) lets the in-app fence trip cleanly first.

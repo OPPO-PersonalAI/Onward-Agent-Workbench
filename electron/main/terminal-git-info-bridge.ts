@@ -326,13 +326,11 @@ export class TerminalGitInfoBridge {
         this.tryEmit(entry, stateToInfo(state, entry.cwd ?? cwd))
       }
     }
-    // History re-warm on branchOid OR refsDigest change (decision ⑦). The
-    // coordinator dedups by cwd::branchOid::refsDigest, so this is a cheap no-op on
-    // the common working-tree-edit update and only does real work when a new commit
-    // moved HEAD (branchOid) or a push/fetch moved a ref (refsDigest). Gated on
-    // `matched` so updates for repos no terminal watches are ignored, and on a
-    // non-null branchOid (the History cache's primary freshness key).
-    if (matched && state.branchOid) {
+    // History re-warm on branchOid OR refsDigest change (decision ⑦). Skip
+    // Phase-1 fast-meta snapshots (`statusLoading === true`) so History does
+    // not prewarm once with `refsDigest=undefined` and immediately again on
+    // Phase-2 settlement.
+    if (matched && !state.statusLoading && state.branchOid) {
       this.prewarm?.onMirrorUpdated({
         cwd,
         repoRoot: state.repoRoot,

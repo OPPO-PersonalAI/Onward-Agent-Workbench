@@ -28,18 +28,18 @@ import { useEffect, useState, useRef, useCallback } from 'react'
 import type { GitStateMirrorSnapshot, GitStateMirrorDelta, GitStateMirrorSubscribeResult } from '../types/electron'
 import { perfTrace } from '../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../utils/perf-trace-names'
+import { normalizeTerminalGitPath } from '../components/TerminalGrid/gitStatusIdentity'
 type PerfTraceEventName = typeof PERF_TRACE_EVENT[keyof typeof PERF_TRACE_EVENT]
 
 function normalizeMirrorCwd(cwd: string): string {
-  let normalized = cwd.replace(/\\/g, '/')
-  if (normalized.startsWith('/private/')) normalized = normalized.slice('/private'.length)
-  if (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1)
-  return normalized
+  return normalizeTerminalGitPath(cwd) ?? cwd
 }
 
 export interface UseGitStateMirrorResult {
-  /** Latest snapshot, or null until the first delta lands. */
+  /** Latest snapshot belonging to the current `cwd`, or null until it lands. */
   snapshot: GitStateMirrorSnapshot | null
+  /** Requested `cwd` that `snapshot` belongs to (null when `snapshot` is null). */
+  snapshotCwd: string | null
   /**
    * Imperative refetch — fires `focus-resync` on the worker. Useful for
    * debug actions / manual refresh buttons. The mirror normally stays
@@ -53,6 +53,11 @@ export interface UseGitStateMirrorResult {
    * the worker cache.
    */
   requestFileBody: (fileKey: string, force?: boolean) => Promise<unknown | null>
+}
+
+interface ScopedMirrorState {
+  requestedCwd: string
+  snapshot: GitStateMirrorSnapshot
 }
 
 function mergeDelta(prev: GitStateMirrorSnapshot | null, cwd: string, delta: GitStateMirrorDelta): GitStateMirrorSnapshot {
@@ -76,7 +81,7 @@ function mergeDelta(prev: GitStateMirrorSnapshot | null, cwd: string, delta: Git
 }
 
 export function useGitStateMirror(cwd: string | null): UseGitStateMirrorResult {
-  const [snapshot, setSnapshot] = useState<GitStateMirrorSnapshot | null>(null)
+  const [scopedState, setScopedState] = useState<ScopedMirrorState | null>(null)
   const cwdRef = useRef<string | null>(null)
   // Canonical (realpath) key the router resolved for `cwd`. Deltas are
   // broadcast under this key; when the consumer's cwd goes through a
@@ -84,13 +89,30 @@ export function useGitStateMirror(cwd: string | null): UseGitStateMirrorResult {
   // must ALSO be matched against the canonical key (2026-07-16 fix).
   const canonicalCwdRef = useRef<string | null>(null)
 
+  // Synchronously gate the returned snapshot to the CURRENT `cwd` so switching
+  // repositories in Git Diff / Git History never exposes the previous repo's
+  // snapshot (e.g. stale skeleton fileCount) even for a single render frame.
+  const normalizedCurrentCwd = cwd ? normalizeMirrorCwd(cwd) : null
+  const snapshotMatchesCurrentCwd = Boolean(
+    scopedState &&
+    normalizedCurrentCwd !== null &&
+    normalizeMirrorCwd(scopedState.requestedCwd) === normalizedCurrentCwd
+  )
+  const snapshot = snapshotMatchesCurrentCwd ? scopedState!.snapshot : null
+  const snapshotCwd = snapshotMatchesCurrentCwd ? scopedState!.requestedCwd : null
+
   useEffect(() => {
     cwdRef.current = cwd
     canonicalCwdRef.current = null
     if (!cwd) {
-      setSnapshot(null)
+      setScopedState(null)
       return
     }
+
+    const expectedKey = normalizeMirrorCwd(cwd)
+    setScopedState((prev) =>
+      prev && normalizeMirrorCwd(prev.requestedCwd) === expectedKey ? prev : null
+    )
 
     let cancelled = false
     let dispose: (() => void) | null = null
@@ -114,17 +136,33 @@ export function useGitStateMirror(cwd: string | null): UseGitStateMirrorResult {
       const currentCwd = cwdRef.current
       if (!currentCwd) return
       const normalizedUpdate = normalizeMirrorCwd(updateCwd)
-      const matchesRaw = normalizedUpdate === normalizeMirrorCwd(currentCwd)
+      const normalizedCur = normalizeMirrorCwd(currentCwd)
+      const matchesRaw = normalizedUpdate === normalizedCur
       const canonical = canonicalCwdRef.current
       const matchesCanonical = Boolean(canonical && normalizedUpdate === normalizeMirrorCwd(canonical))
       if (!matchesRaw && !matchesCanonical) return
-      setSnapshot((prev) => mergeDelta(prev, updateCwd, delta))
+      setScopedState((prev) => {
+        const prevSnapshot =
+          prev && normalizeMirrorCwd(prev.requestedCwd) === normalizedCur
+            ? prev.snapshot
+            : null
+        return {
+          requestedCwd: currentCwd,
+          snapshot: mergeDelta(prevSnapshot, updateCwd, delta)
+        }
+      })
     })
 
     void api.subscribeMirror(cwd).then((initial) => {
       if (cancelled || !initial) return
       canonicalCwdRef.current = initial.canonicalCwd || null
-      if (initial.snapshot) setSnapshot(initial.snapshot)
+      if (initial.snapshot) {
+        setScopedState({ requestedCwd: cwd, snapshot: initial.snapshot })
+      } else {
+        setScopedState((prev) =>
+          prev && normalizeMirrorCwd(prev.requestedCwd) === expectedKey ? prev : null
+        )
+      }
     }).catch(() => { /* tolerate transient subscribe failure; deltas will catch up */ })
 
     dispose = () => {
@@ -167,5 +205,5 @@ export function useGitStateMirror(cwd: string | null): UseGitStateMirrorResult {
     }
   }, [cwd])
 
-  return { snapshot, refresh, requestFileBody }
+  return { snapshot, snapshotCwd, refresh, requestFileBody }
 }

@@ -43,6 +43,8 @@ interface Manifest {
 
 interface MirrorSnapshot {
   repoRoot?: string | null
+  status?: string | null
+  statusLoading?: boolean
   files?: unknown[]
 }
 
@@ -140,7 +142,7 @@ export async function testGitStateMirrorGitCommandFreshness(ctx: AutotestContext
 
   // ── GCF-03: revalidate surfaces a working-tree change on an established repo. ──
   await window.electronAPI.git.subscribeMirror(manifest.repo)
-  const repoBase = await pollSnapshot(sleep, manifest.repo, (s) => s != null)
+  const repoBase = await pollSnapshot(sleep, manifest.repo, (s) => s != null && s.statusLoading !== true && s.status != null)
   const repoBaseFiles = fileCount(repoBase.last)
   await window.electronAPI.debug.writeExternalFile({
     root: manifest.repo,

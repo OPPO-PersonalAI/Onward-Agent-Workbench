@@ -18,7 +18,12 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { buildMirrorRefsDigest } from '../../electron/main/git-state-mirror-refs-digest.ts'
+import {
+  buildMirrorRefsDigest,
+  isRefsRelatedPath,
+  normalizeRefsDigestDir,
+  resolveRepoProjectGitDir
+} from '../../electron/main/git-state-mirror-refs-digest.ts'
 
 const OID_A = '1111111111111111111111111111111111111111'
 const OID_B = '2222222222222222222222222222222222222222'
@@ -157,5 +162,109 @@ test('empty ref set yields a stable digest (brand-new repo, no branches/remotes)
     assert.equal((await buildMirrorRefsDigest(a)).refCount, 0)
   } finally {
     await rmrf(a); await rmrf(b)
+  }
+})
+
+test('normalizeRefsDigestDir handles trailing slashes, Windows drive roots, and //?/UNC/ prefixes', () => {
+  assert.equal(normalizeRefsDigestDir('\\\\?\\UNC\\Server\\Share\\repo\\.git\\'), '//Server/Share/repo/.git')
+  assert.equal(normalizeRefsDigestDir('//?/UNC/Server/Share/repo/.git///'), '//Server/Share/repo/.git')
+  assert.equal(normalizeRefsDigestDir('\\\\?\\Z:\\workspace\\repo\\.git\\'), 'Z:/workspace/repo/.git')
+  assert.equal(normalizeRefsDigestDir('Z:\\'), 'Z:/')
+  assert.equal(normalizeRefsDigestDir('/tmp/repo/.git///'), '/tmp/repo/.git')
+})
+
+test('trailing slash on commonDir produces the exact same loose refs digest', async () => {
+  const g = await mkGitDir()
+  try {
+    await writeRef(g, 'refs/heads/main', OID_A)
+    await writeRef(g, 'refs/remotes/origin/main', OID_B)
+    const plain = (await buildMirrorRefsDigest(g)).digest
+    const withTrailing = (await buildMirrorRefsDigest(`${g}/`)).digest
+    assert.equal(plain, withTrailing)
+  } finally {
+    await rmrf(g)
+  }
+})
+
+test('walkLooseRefs follows symlinked ref directories and guards against symlink cycles', async () => {
+  const root = await mkGitDir()
+  const externalRefsDir = join(root, 'external-heads')
+  const gitDir = join(root, 'repo.git')
+  try {
+    await fs.mkdir(externalRefsDir, { recursive: true })
+    await fs.writeFile(join(externalRefsDir, 'feature'), `${OID_B}\n`)
+    await fs.mkdir(join(gitDir, 'refs'), { recursive: true })
+
+    // Use directory junction on Windows (works without Developer Mode / admin)
+    // and standard dir symlink on POSIX.
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    await fs.symlink(externalRefsDir, join(gitDir, 'refs', 'heads'), linkType)
+    // Introduce a cyclic link back into refs/heads to verify cycle termination.
+    await fs.symlink(join(gitDir, 'refs', 'heads'), join(externalRefsDir, 'loop'), linkType)
+
+    const withSymlink = await buildMirrorRefsDigest(gitDir)
+    assert.equal(withSymlink.refCount, 1)
+
+    // Compare against an ordinary non-symlinked gitDir with the same ref.
+    const baseline = await mkGitDir()
+    try {
+      await writeRef(baseline, 'refs/heads/feature', OID_B)
+      assert.equal(withSymlink.digest, (await buildMirrorRefsDigest(baseline)).digest)
+    } finally {
+      await rmrf(baseline)
+    }
+
+    // Mutating the target ref flips the digest cleanly.
+    await fs.writeFile(join(externalRefsDir, 'feature'), `${OID_C}\n`)
+    const afterUpdate = await buildMirrorRefsDigest(gitDir)
+    assert.notEqual(afterUpdate.digest, withSymlink.digest)
+  } finally {
+    await rmrf(root)
+  }
+})
+
+test('resolveRepoProjectGitDir and buildMirrorRefsDigest detect .repo/projects/<rel>.git HEAD and ref changes', async () => {
+  const ws = await mkGitDir()
+  try {
+    const projectGitDir = join(ws, '.repo', 'projects', 'kernel', 'msm.git')
+    const worktreeGitDir = join(ws, 'kernel', 'msm', '.git')
+    await fs.mkdir(join(ws, '.repo'), { recursive: true })
+    await fs.writeFile(join(ws, '.repo', 'manifest.xml'), '<manifest />\n')
+    await fs.mkdir(projectGitDir, { recursive: true })
+    await fs.mkdir(worktreeGitDir, { recursive: true })
+    await fs.writeFile(join(projectGitDir, 'HEAD'), `${OID_A}\n`)
+    await writePackedRefs(projectGitDir, [`${OID_A} refs/remotes/origin/main`])
+
+    // Local temp path is skipped by default; `forceCheck: true` exercises the lookup deterministically.
+    assert.equal(await resolveRepoProjectGitDir(worktreeGitDir), null)
+    const resolved = await resolveRepoProjectGitDir(worktreeGitDir, { forceCheck: true })
+    assert.ok(resolved !== null, 'expected .repo/projects/<rel>.git to resolve with forceCheck')
+    assert.equal(
+      normalizeRefsDigestDir(resolved).toLowerCase(),
+      normalizeRefsDigestDir(projectGitDir).toLowerCase()
+    )
+
+    assert.equal(isRefsRelatedPath('/ws/.repo/projects/kernel/msm.git/HEAD'), true)
+    assert.equal(isRefsRelatedPath('/ws/.repo/projects/kernel/msm.git/packed-refs'), true)
+    assert.equal(isRefsRelatedPath('/ws/.repo/projects/kernel/msm.git/refs/heads/main'), true)
+
+    const before = await buildMirrorRefsDigest(worktreeGitDir, { checkRepoProjectGitDir: true })
+    assert.equal(before.refCount, 1)
+    assert.ok(
+      before.trackedDirs.some((d) => normalizeRefsDigestDir(d).toLowerCase().includes('.repo/projects/kernel/msm.git'))
+    )
+
+    // Simulate Linux-side `repo sync` updating HEAD in `.repo/projects/kernel/msm.git/HEAD`.
+    await fs.writeFile(join(projectGitDir, 'HEAD'), `${OID_B}\n`)
+    const afterHead = await buildMirrorRefsDigest(worktreeGitDir, { checkRepoProjectGitDir: true })
+    assert.notEqual(afterHead.digest, before.digest)
+
+    // Simulate Linux-side ref update in `.repo/projects/kernel/msm.git/refs/heads/dev`.
+    await writeRef(projectGitDir, 'refs/heads/dev', OID_C)
+    const afterRef = await buildMirrorRefsDigest(worktreeGitDir, { checkRepoProjectGitDir: true })
+    assert.notEqual(afterRef.digest, afterHead.digest)
+    assert.equal(afterRef.refCount, 2)
+  } finally {
+    await rmrf(ws)
   }
 })

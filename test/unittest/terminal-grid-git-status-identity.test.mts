@@ -282,3 +282,23 @@ test('mergeMirrorAlias is a no-op when raw and canonical normalize to the same k
   const withAlias = mergeMirrorAlias(base, 'C:\\links\\repo', 'D:/real/repo')
   assert.equal(withAlias['c:/links/repo'], 'd:/real/repo')
 })
+
+test('normalizes Windows UNC paths while preserving leading double-slash and lowercasing host/share', () => {
+  assert.equal(
+    normalizeTerminalGitPath('\\\\FileServer\\Share\\Code\\Repo\\'),
+    '//fileserver/share/Code/Repo'
+  )
+  assert.equal(
+    normalizeTerminalGitPath('//FILESERVER/SHARE/Code/./nested/../Repo/'),
+    '//fileserver/share/Code/Repo'
+  )
+  assert.equal(
+    normalizeTerminalGitPath('\\\\FILESERVER\\SHARE\\'),
+    '//fileserver/share'
+  )
+  // `..` segments must never pop the UNC host or share prefix.
+  assert.equal(
+    normalizeTerminalGitPath('//FileServer/Share/../../repo'),
+    '//fileserver/share/repo'
+  )
+})

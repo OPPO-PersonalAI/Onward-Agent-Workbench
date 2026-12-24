@@ -472,7 +472,9 @@ test('CF-U11: worker-thread safety — module has zero electron or runtime ./git
     'node:crypto',
     'node:fs',
     'node:path',
-    './git-porcelain-parse.ts'
+    './git-porcelain-parse.ts',
+    './git-smb-compat.ts',
+    '../shared/git-change-fingerprint-policy.ts'
   ])
   for (const line of importLines) {
     const isTypeOnly = /^\s*import\s+type\b/.test(line)

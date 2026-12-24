@@ -47,6 +47,24 @@ export interface TerminalGitDisplayState {
 }
 
 function collapsePathSegments(value: string): string {
+  const uncMatch = value.match(/^(\/\/[^/]+\/[^/]+)(\/?)(.*)$/)
+  if (uncMatch) {
+    const uncPrefix = uncMatch[1].toLowerCase()
+    const body = uncMatch[3] ?? ''
+    const segments: string[] = []
+    for (const part of body.split('/')) {
+      if (!part || part === '.') continue
+      if (part === '..') {
+        if (segments.length > 0) {
+          segments.pop()
+        }
+        continue
+      }
+      segments.push(part)
+    }
+    return segments.length > 0 ? `${uncPrefix}/${segments.join('/')}` : uncPrefix
+  }
+
   const driveMatch = value.match(/^([A-Za-z]:)(\/?)(.*)$/)
   const prefix = driveMatch ? driveMatch[1].toLowerCase() : ''
   const absolute = driveMatch ? driveMatch[2] === '/' : value.startsWith('/')
@@ -73,14 +91,21 @@ function collapsePathSegments(value: string): string {
 
 export function normalizeTerminalGitPath(cwd: string | null | undefined): string | null {
   if (!cwd) return null
-  let normalized = cwd.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  let normalized = cwd.replace(/\\/g, '/')
+  const isUnc = /^\/\/[^/]+\/[^/]/.test(normalized)
+  if (isUnc) {
+    normalized = `//${normalized.slice(2).replace(/\/{2,}/g, '/')}`
+  } else {
+    normalized = normalized.replace(/\/{2,}/g, '/')
+  }
   if (normalized.startsWith('/private/')) {
     normalized = normalized.slice('/private'.length)
   }
   normalized = collapsePathSegments(normalized)
   const isPosixRoot = normalized === '/'
   const isWindowsDriveRoot = /^[a-z]:\/$/i.test(normalized)
-  if (!isPosixRoot && !isWindowsDriveRoot && normalized.length > 1 && normalized.endsWith('/')) {
+  const isUncRoot = /^\/\/[^/]+\/[^/]+$/.test(normalized)
+  if (!isPosixRoot && !isWindowsDriveRoot && !isUncRoot && normalized.length > 1 && normalized.endsWith('/')) {
     normalized = normalized.slice(0, -1)
   }
   return normalized

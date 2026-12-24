@@ -90,7 +90,13 @@ const neutralCwd = join(runtimeRoot, 'neutral')
 mkdirSync(neutralCwd, { recursive: true })
 writeFileSync(join(neutralCwd, 'placeholder.txt'), 'not a git repo\n', 'utf8')
 
-const manifest = { tempRoot: runtimeRoot, realRepo, linkToRepo, neutralCwd, branch: 'main' }
+// Optional Windows virtual/mapped drive letter (e.g. "W:") mounted by the
+// Windows runner via `subst` onto `runtimeRoot` (always unmounted in `finally`).
+const rawMappedDrive = (process.env.ONWARD_GSY_MAPPED_DRIVE || '').trim()
+const mappedDrive = /^[A-Za-z]:$/.test(rawMappedDrive) ? rawMappedDrive.toUpperCase() : null
+const mappedDriveRepo = mappedDrive ? `${mappedDrive}\\real-repo` : null
+
+const manifest = { tempRoot: runtimeRoot, realRepo, linkToRepo, mappedDriveRepo, neutralCwd, branch: 'main' }
 const manifestPath = join(runtimeRoot, 'manifest.json')
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8')
 

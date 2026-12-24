@@ -19,7 +19,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -29,6 +30,7 @@ import {
   ByteQueue,
   DEFAULT_MAX_FILE_BODY_BYTES,
   GitStateMirrorFileBodyReader,
+  REMOTE_BATCH_IDLE_TTL_MS,
   buildHeadObjectRef,
   classifyCliShowError,
   hardenBatchGitEnv,
@@ -88,6 +90,26 @@ async function waitForPidExit(pid: number, timeoutMs = 1000): Promise<boolean> {
     await new Promise((r) => setTimeout(r, 10))
   }
   return !isPidAlive(pid)
+}
+
+async function removeTempDir(dir: string): Promise<void> {
+  // On Windows, Git for Windows (`cmd\git.exe` -> `mingw64\bin\git.exe`) may hold
+  // the repo cwd handle for ~20-150ms after `stdin.end()` + wrapper kill, causing
+  // an immediate `rmSync` to fail with `EPERM`. Async retry yields while the
+  // grandchild finishes exiting on stdin EOF.
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (attempt < 24 && (code === 'EPERM' || code === 'EBUSY' || code === 'ENOTEMPTY')) {
+        await new Promise((r) => setTimeout(r, 50))
+        continue
+      }
+      throw error
+    }
+  }
 }
 
 function createFakeChildProcess(options: {
@@ -362,7 +384,7 @@ test('FBR-U05: multiple sequential and concurrent reads reuse ONE persistent bat
     assert.equal(stats.activeProcesses, 1)
   } finally {
     await reader.disposeAll()
-    rmSync(repoDir, { recursive: true, force: true })
+    await removeTempDir(repoDir)
   }
 })
 
@@ -419,8 +441,8 @@ test('FBR-U06: missing, untracked, non-blob (directory), and unborn-HEAD reads r
     assert.equal(reader.getStats().cliFallbacks, 0)
   } finally {
     await reader.disposeAll()
-    rmSync(repoDir, { recursive: true, force: true })
-    rmSync(unbornDir, { recursive: true, force: true })
+    await removeTempDir(repoDir)
+    await removeTempDir(unbornDir)
   }
 })
 
@@ -469,7 +491,7 @@ test('FBR-U07: large-file size cap aborts at header time, recycles cleanly, and 
     assert.equal(DEFAULT_MAX_FILE_BODY_BYTES, 16 * 1024 * 1024)
   } finally {
     await reader.disposeAll()
-    rmSync(repoDir, { recursive: true, force: true })
+    await removeTempDir(repoDir)
   }
 })
 
@@ -547,7 +569,7 @@ test('FBR-U08: recovers from idle process death and falls back to CLI git show o
     assert.equal(fallbackReader.getStats().cliFallbacks, 2)
   } finally {
     await fallbackReader.disposeAll()
-    rmSync(repoDir, { recursive: true, force: true })
+    await removeTempDir(repoDir)
   }
 })
 
@@ -598,8 +620,8 @@ test('FBR-U09: disposeRepo and disposeAll tear down child processes cleanly with
     await reader.disposeAll()
   } finally {
     await reader.disposeAll()
-    rmSync(repoA, { recursive: true, force: true })
-    rmSync(repoB, { recursive: true, force: true })
+    await removeTempDir(repoA)
+    await removeTempDir(repoB)
   }
 
   // In-flight AND queued reads aborted by disposeAll() must NOT spawn new batch or CLI fallback children.
@@ -717,12 +739,17 @@ test('FBR-U10: request timeout recycles hung batch process, batch-exited fires o
   })
 
   try {
-    // 1. Hung batch process triggers timeout -> killed -> CLI fallback succeeds.
+    // 1. Hung batch process triggers timeout -> EOF closed -> escalated kill -> CLI fallback succeeds.
     const timedOutRes = await reader.readHeadFileDetailed('/fake/repo', 'hung.txt')
     assert.equal(timedOutRes.status, 'ok')
     assert.equal(timedOutRes.source, 'cli-fallback')
     assert.equal(timedOutRes.fallbackUsed, true)
     assert.equal(timedOutRes.content?.toString('utf8'), 'cli-recovered\n')
+    // Wait for bounded forceKillTimer escalation on Windows EOF-first teardown.
+    const killDeadline = Date.now() + 250
+    while (!fakeKilled && Date.now() < killDeadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
     assert.equal(fakeKilled, true)
     assert.equal(batchSpawnCount, 1)
     assert.equal(events.filter((e) => e === 'batch-exited').length, 1)
@@ -756,4 +783,330 @@ test('FBR-U11: worker-thread safety — file-body reader has zero electron or gi
   assert.equal(/(?:from|require\()\s*['"]electron(?:\/|['"])/.test(source), false)
   assert.equal(/(?:from|require\()\s*['"]\.\/git-utils['"]/.test(source), false)
   assert.equal(/(?:from|require\()\s*['"]\.\/git-cat-file-batch['"]/.test(source), false)
+})
+
+test('FBR-U12: waits for close so delayed exit-128 stderr triggers dubious-ownership retry and absorbs rapid stdin EPIPE', async () => {
+  const spawnArgsSeen: string[][] = []
+  const spawnOptsSeen: Array<{ windowsHide?: boolean }> = []
+  let spawnAttempt = 0
+  let cliFallbackCalled = false
+
+  const reader = new GitStateMirrorFileBodyReader({
+    platform: 'win32',
+    spawnFn: (_cmd, args, options) => {
+      spawnAttempt += 1
+      spawnArgsSeen.push([...args])
+      spawnOptsSeen.push({ windowsHide: options.windowsHide })
+      const fake = createFakeChildProcess({
+        onStdinWrite: (chunk, proc) => {
+          if (spawnAttempt === 1) {
+            // Simulate exit-128 firing BEFORE stderr finishes draining, plus rapid stdin EPIPE.
+            proc.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+            proc.exitCode = 128
+            proc.emit('exit', 128, null)
+            setTimeout(() => {
+              proc.stderr.write("fatal: detected dubious ownership in repository at '//fileserver/share/repo'\n")
+              proc.stderr.end()
+              proc.emit('close', 128, null)
+            }, 15)
+            return
+          }
+          // Second attempt must include hardened `-c safe.directory=...` and succeed via batch.
+          const query = chunk.toString('utf8').trim()
+          if (query === 'HEAD:hello.txt') {
+            const body = Buffer.from('hello from hardened batch\n', 'utf8')
+            proc.stdout.write(`1111111111111111111111111111111111111111 blob ${body.length}\n`)
+            proc.stdout.write(body)
+            proc.stdout.write('\n')
+          }
+        }
+      })
+      return fake as unknown as ChildProcessWithoutNullStreams
+    },
+    execFileFn: async () => {
+      cliFallbackCalled = true
+      return { stdout: Buffer.from('unexpected-fallback'), stderr: Buffer.alloc(0) }
+    }
+  })
+
+  try {
+    const result = await reader.readHeadFileDetailed('//fileserver/share/repo', 'hello.txt')
+    assert.equal(result.status, 'ok')
+    assert.equal(result.source, 'batch')
+    assert.equal(result.fallbackUsed, false)
+    assert.equal(result.content?.toString('utf8'), 'hello from hardened batch\n')
+    assert.equal(cliFallbackCalled, false)
+    assert.equal(spawnAttempt, 2)
+    assert.equal(spawnOptsSeen[0]?.windowsHide, true)
+    assert.equal(spawnOptsSeen[1]?.windowsHide, true)
+    assert.ok(
+      spawnArgsSeen[1].some((arg) => arg.startsWith('safe.directory=')),
+      `second batch spawn should include safe.directory override, got: ${JSON.stringify(spawnArgsSeen[1])}`
+    )
+  } finally {
+    await reader.disposeAll()
+  }
+})
+
+test('FBR-U13: remote idle TTL auto-disposes after 90s (unrefd), local stays persistent, and remote HEAD missing recycles once', async () => {
+  assert.equal(REMOTE_BATCH_IDLE_TTL_MS, 90_000)
+
+  interface ScheduledTimer {
+    callback: () => void
+    ms: number
+    cleared: boolean
+    unrefCalled: boolean
+    handle: ReturnType<typeof setTimeout>
+  }
+  const timers: ScheduledTimer[] = []
+  const fakeSetTimeout = (callback: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const rec: ScheduledTimer = {
+      callback,
+      ms,
+      cleared: false,
+      unrefCalled: false,
+      handle: null as unknown as ReturnType<typeof setTimeout>
+    }
+    const handle = {
+      unref() {
+        rec.unrefCalled = true
+        return handle
+      }
+    } as unknown as ReturnType<typeof setTimeout>
+    rec.handle = handle
+    timers.push(rec)
+    return handle
+  }
+  const fakeClearTimeout = (handle: ReturnType<typeof setTimeout>): void => {
+    const match = timers.find((t) => t.handle === handle)
+    if (match) match.cleared = true
+  }
+
+  const events: Array<{ kind: string; reason?: string; repoRoot: string }> = []
+  const spawnedProcs: FakeChildProcess[] = []
+  let remoteSpawnCount = 0
+
+  const reader = new GitStateMirrorFileBodyReader({
+    platform: 'win32',
+    isRemotePath: (p) => /^z:/i.test(p),
+    setTimeoutFn: fakeSetTimeout,
+    clearTimeoutFn: fakeClearTimeout,
+    onEvent: (event) => {
+      events.push({
+        kind: event.kind,
+        reason: 'reason' in event ? event.reason : undefined,
+        repoRoot: event.repoRoot
+      })
+    },
+    spawnFn: (_cmd, _args, options) => {
+      const isRemote = typeof options.cwd === 'string' && /^z:/i.test(options.cwd)
+      if (isRemote) remoteSpawnCount += 1
+      const currentRemoteAttempt = remoteSpawnCount
+      const proc = createFakeChildProcess({
+        pid: 700_000 + spawnedProcs.length,
+        onStdinWrite: (chunk, p) => {
+          const query = chunk.toString('utf8').trim()
+          if (isRemote && query === 'HEAD:stale.c' && currentRemoteAttempt === 1) {
+            p.stdout.write(`${query} missing\n`)
+            return
+          }
+          const body = Buffer.from(`content:${query}\n`, 'utf8')
+          p.stdout.write(`2222222222222222222222222222222222222222 blob ${body.length}\n`)
+          p.stdout.write(body)
+          p.stdout.write('\n')
+        }
+      })
+      spawnedProcs.push(proc)
+      return proc as unknown as ChildProcessWithoutNullStreams
+    }
+  })
+
+  try {
+    // 1. Remote HEAD missing recycles batch child once and recovers without CLI fallback.
+    const recovered = await reader.readHeadFileDetailed('Z:\\ws\\repo', 'stale.c')
+    assert.equal(recovered.status, 'ok')
+    assert.equal(recovered.source, 'batch')
+    assert.equal(recovered.fallbackUsed, false)
+    assert.equal(recovered.content?.toString('utf8'), 'content:HEAD:stale.c\n')
+    assert.equal(remoteSpawnCount, 2)
+    assert.ok(events.some((e) => e.kind === 'batch-exited' && e.reason === 'head-missing-recycle'))
+
+    // 2. Idle timer armed for 90s with .unref() on remote repo.
+    const activeTimer = timers.find((t) => !t.cleared)
+    assert.ok(activeTimer, 'expected an active idle timer for remote repo')
+    assert.equal(activeTimer.ms, 90_000)
+    assert.equal(activeTimer.unrefCalled, true)
+
+    // 3. Local repo does NOT schedule an idle timer.
+    const timersBeforeLocal = timers.length
+    const localRes = await reader.readHeadFileDetailed('D:\\local\\repo', 'main.c')
+    assert.equal(localRes.status, 'ok')
+    assert.equal(timers.length, timersBeforeLocal)
+    assert.equal(reader.getStats().activeProcesses, 2)
+
+    // 4. Firing remote idle timer disposes ONLY the remote process.
+    activeTimer.callback()
+    assert.equal(reader.getActiveProcessPid('Z:\\ws\\repo'), null)
+    assert.notEqual(reader.getActiveProcessPid('D:\\local\\repo'), null)
+    assert.equal(reader.getStats().activeProcesses, 1)
+    assert.ok(events.some((e) => e.kind === 'batch-exited' && e.reason === 'idle-ttl'))
+  } finally {
+    await reader.disposeAll()
+  }
+})
+
+test('FBR-U14 (B5-5): mid-flight disposeRepo/disposeAll with 10 queued reads spawns 0 zombies and never arms idle timers', async () => {
+  const spawnedProcs: FakeChildProcess[] = []
+  let armedTimers = 0
+  const fakeSetTimeout = (_cb: () => void, _ms: number): ReturnType<typeof setTimeout> => {
+    armedTimers += 1
+    return { unref() { return this } } as unknown as ReturnType<typeof setTimeout>
+  }
+  const fakeClearTimeout = (): void => {}
+
+  const reader = new GitStateMirrorFileBodyReader({
+    platform: 'win32',
+    isRemotePath: (p) => /^z:/i.test(p),
+    remoteIdleTtlMs: 90_000,
+    setTimeoutFn: fakeSetTimeout,
+    clearTimeoutFn: fakeClearTimeout,
+    spawnFn: () => {
+      // Never replies to stdin so read #1 stays in-flight while reads #2..#10 queue.
+      const proc = createFakeChildProcess({
+        pid: 800_000 + spawnedProcs.length
+      })
+      spawnedProcs.push(proc)
+      return proc as unknown as ChildProcessWithoutNullStreams
+    }
+  })
+
+  try {
+    const reads = Array.from({ length: 10 }, (_, idx) =>
+      reader.readHeadFileDetailed('Z:\\ws\\race-body-repo', `file-${idx}.c`)
+    )
+    await new Promise((r) => setImmediate(r))
+    assert.equal(spawnedProcs.length, 1, 'expected 1 spawn before disposeRepo')
+
+    await reader.disposeRepo('Z:\\ws\\race-body-repo')
+    const results = await Promise.all(reads)
+
+    assert.equal(spawnedProcs.length, 1, 'queued reads MUST NOT spawn extra procs after disposeRepo')
+    assert.equal(reader.getStats().activeProcesses, 0)
+    assert.equal(armedTimers, 0, 'idle timer must never arm on a disposed body reader')
+    for (const r of results) {
+      assert.equal(r.status, 'unavailable')
+    }
+  } finally {
+    await reader.disposeAll()
+  }
+})
+
+test('FBR-U15: Windows cmd\\git.exe shim EOF-first teardown closes stdin first and defers proc.kill() unless hung', async () => {
+  const sha = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+
+  // 1. Clean EOF-responding Windows child: stdin closed first, exits 0 without ever calling proc.kill().
+  let cleanKillCalls = 0
+  let cleanProc: FakeChildProcess | null = null
+  const winCleanReader = new GitStateMirrorFileBodyReader({
+    platform: 'win32',
+    disposeTimeoutMs: 120,
+    spawnFn: () => {
+      const fake = createFakeChildProcess({
+        onStdinWrite: (_chunk, proc) => {
+          proc.stdout.write(`${sha} blob 2\nok\n`)
+        }
+      })
+      cleanProc = fake
+      const origKill = fake.kill.bind(fake)
+      fake.kill = (sig?: NodeJS.Signals) => {
+        cleanKillCalls += 1
+        return origKill(sig)
+      }
+      fake.stdin.once('close', () => {
+        setTimeout(() => {
+          if (fake.exitCode === null && fake.signalCode === null) {
+            fake.exitCode = 0
+            fake.emit('exit', 0, null)
+            fake.emit('close', 0, null)
+          }
+        }, 10)
+      })
+      return fake as unknown as ChildProcessWithoutNullStreams
+    }
+  })
+
+  try {
+    const res = await winCleanReader.readHeadFile('D:\\local\\win-fbr-clean', 'a.txt')
+    assert.equal(res?.toString('utf8'), 'ok')
+    const disposePromise = winCleanReader.disposeAll()
+    assert.equal(cleanProc?.stdin.destroyed, true, 'stdin must be closed immediately on dispose')
+    assert.equal(cleanKillCalls, 0, 'win32 terminateProcess must NOT call proc.kill() on the same tick')
+    await disposePromise
+    assert.equal(cleanKillCalls, 0, 'clean stdin-EOF exit must cancel forceKillTimer without calling proc.kill()')
+  } finally {
+    await winCleanReader.disposeAll()
+  }
+
+  // 2. Wedged Windows child ignoring stdin EOF: defers kill on same tick, escalates to SIGKILL via forceKillTimer.
+  const killSignals: Array<NodeJS.Signals | undefined> = []
+  let hungProc: FakeChildProcess | null = null
+  const winHungReader = new GitStateMirrorFileBodyReader({
+    platform: 'win32',
+    disposeTimeoutMs: 80,
+    spawnFn: () => {
+      const fake = createFakeChildProcess({
+        onStdinWrite: (_chunk, proc) => {
+          proc.stdout.write(`${sha} blob 2\nok\n`)
+        }
+      })
+      hungProc = fake
+      const origKill = fake.kill.bind(fake)
+      fake.kill = (sig?: NodeJS.Signals) => {
+        killSignals.push(sig)
+        return origKill(sig)
+      }
+      return fake as unknown as ChildProcessWithoutNullStreams
+    }
+  })
+
+  try {
+    const res = await winHungReader.readHeadFile('D:\\local\\win-fbr-hung', 'a.txt')
+    assert.equal(res?.toString('utf8'), 'ok')
+    const disposePromise = winHungReader.disposeAll()
+    assert.equal(hungProc?.stdin.destroyed, true, 'stdin must be closed immediately on dispose')
+    assert.equal(killSignals.length, 0, 'win32 terminateProcess must defer kill while waiting for EOF')
+    await disposePromise
+    assert.deepEqual(killSignals, ['SIGKILL'], 'hung child ignoring EOF must be escalated via forceKillTimer')
+  } finally {
+    await winHungReader.disposeAll()
+  }
+
+  // 3. POSIX (linux/darwin) still calls proc.kill() immediately.
+  let posixKillCalls = 0
+  const posixReader = new GitStateMirrorFileBodyReader({
+    platform: 'linux',
+    disposeTimeoutMs: 120,
+    spawnFn: () => {
+      const fake = createFakeChildProcess({
+        onStdinWrite: (_chunk, proc) => {
+          proc.stdout.write(`${sha} blob 2\nok\n`)
+        }
+      })
+      const origKill = fake.kill.bind(fake)
+      fake.kill = (sig?: NodeJS.Signals) => {
+        posixKillCalls += 1
+        return origKill(sig)
+      }
+      return fake as unknown as ChildProcessWithoutNullStreams
+    }
+  })
+  try {
+    const res = await posixReader.readHeadFile('/tmp/posix-fbr', 'a.txt')
+    assert.equal(res?.toString('utf8'), 'ok')
+    const p = posixReader.disposeAll()
+    assert.equal(posixKillCalls, 1, 'POSIX terminateProcess must call proc.kill() immediately')
+    await p
+  } finally {
+    await posixReader.disposeAll()
+  }
 })

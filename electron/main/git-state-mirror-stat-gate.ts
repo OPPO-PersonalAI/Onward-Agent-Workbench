@@ -175,6 +175,8 @@ export interface RepoStatSnapshot {
   indexMtimeMs: number | null
   hasSubmodulesOnDisk: boolean
   reftableDetected: boolean
+  /** True when `.git/HEAD` was unreadable, empty, or neither a valid symref nor a 40/64-hex detached OID. */
+  headInvalid?: boolean
   statCount: number
   components: RepoStatComponents
 }
@@ -214,6 +216,21 @@ export interface DecideReconcileStatGateInput {
   trigger: ReconcileStatGateTrigger
   force?: boolean
   watcherHealth: MirrorWatcherHealth
+  /**
+   * Opt-in for remote network drives (SMB/NFS/etc.) whose native watcher has
+   * faulted into `degraded-polling` / `recovering`: permits stat-gate to protect
+   * periodic `polling` and `reconcile` ticks against spawning CLI `git status`
+   * when `.git/index`, `HEAD`, active ref, `packed-refs`, and tracked files are
+   * unchanged (still bounded by `fullReconcileCeilingMs` and racy-git guard).
+   */
+  allowDegradedRemotePolling?: boolean
+  /**
+   * Epoch ms deadline for an active remote SMB `.git/HEAD` split-brain quiet
+   * backoff window. While `now < remoteHeadSplitBrainQuietUntilMs`, periodic
+   * background `reconcile`/`polling` ticks skip with zero filesystem I/O so
+   * Windows SMB2's 10 s metadata cache expires cleanly.
+   */
+  remoteHeadSplitBrainQuietUntilMs?: number | null
   priorState: MirrorState | null | undefined
   repoRoot: string
   submoduleCount?: number
@@ -251,6 +268,8 @@ export interface EvaluateReconcileStatGateInput {
   gitDir: string
   trigger: ReconcileStatGateTrigger
   watcherHealth: MirrorWatcherHealth
+  allowDegradedRemotePolling?: boolean
+  remoteHeadSplitBrainQuietUntilMs?: number | null
   priorState: MirrorState | null | undefined
   force?: boolean
   submodules?: ReadonlyArray<unknown>
@@ -365,6 +384,20 @@ export function parseHeadRefTarget(headContent: string | null): {
     return { normalizedHead: `ref: ${target}`, refTarget: null, reftableDetected: false }
   }
   return { normalizedHead: `ref: ${target}`, refTarget: target, reftableDetected: false }
+}
+
+const DETACHED_HEAD_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+/**
+ * Returns true when `parseHeadRefTarget` saw an unreadable, empty, or corrupt
+ * `.git/HEAD` (neither a valid `refs/...` symref, nor a valid 40/64-hex
+ * detached commit OID, nor a reftable sentinel).
+ */
+export function isParsedHeadInvalid(parsed: ReturnType<typeof parseHeadRefTarget>): boolean {
+  if (parsed.reftableDetected) return false
+  if (parsed.refTarget !== null) return false
+  if (!parsed.normalizedHead || parsed.normalizedHead === 'missing') return true
+  return !DETACHED_HEAD_OID_RE.test(parsed.normalizedHead)
 }
 
 /** Per-worktree refs live under `gitDir`, whereas shared refs live under `commonDir`. */
@@ -563,6 +596,8 @@ export function checkReconcileStatGatePreconditions(
     trigger,
     force = false,
     watcherHealth,
+    allowDegradedRemotePolling = false,
+    remoteHeadSplitBrainQuietUntilMs = null,
     priorState,
     repoRoot,
     submoduleCount = 0,
@@ -578,8 +613,38 @@ export function checkReconcileStatGatePreconditions(
   const age = baseline ? now - baseline.lastFullStatusAt : null
 
   if (force) return makeBypassDecision('forced', age, 0)
-  if (trigger !== 'reconcile') return makeBypassDecision('trigger-not-reconcile', age, 0)
-  if (watcherHealth !== 'healthy') return makeBypassDecision('watcher-not-healthy', age, 0)
+  // Remote SMB `.git/HEAD` split-brain quiet backoff: while inside the quiet
+  // window (> 10 s SMB cache TTL), skip periodic background `reconcile` and
+  // `polling` ticks BEFORE any filesystem I/O so `.git/HEAD` stays untouched
+  // until Windows SMB expires its stale metadata entry.
+  if (
+    typeof remoteHeadSplitBrainQuietUntilMs === 'number' &&
+    Number.isFinite(remoteHeadSplitBrainQuietUntilMs) &&
+    now < remoteHeadSplitBrainQuietUntilMs &&
+    (trigger === 'reconcile' || trigger === 'polling') &&
+    priorState &&
+    isValidPriorMirrorState(priorState, repoRoot, platform)
+  ) {
+    return {
+      skip: true,
+      action: 'hit-skip',
+      bypassReason: null,
+      changedComponent: null,
+      elapsedMs: 0,
+      ageSinceFullStatusMs: age,
+      statCount: 0,
+      snapshot: null
+    }
+  }
+  const triggerAllowed =
+    trigger === 'reconcile' ||
+    (allowDegradedRemotePolling && trigger === 'polling')
+  if (!triggerAllowed) return makeBypassDecision('trigger-not-reconcile', age, 0)
+  const watcherHealthAllowed =
+    watcherHealth === 'healthy' ||
+    (allowDegradedRemotePolling &&
+      (watcherHealth === 'degraded-polling' || watcherHealth === 'recovering'))
+  if (!watcherHealthAllowed) return makeBypassDecision('watcher-not-healthy', age, 0)
   if (!priorState) return makeBypassDecision('no-prior-state', age, 0)
   if (!isValidPriorMirrorState(priorState, repoRoot, platform)) {
     return makeBypassDecision('invalid-prior-state', age, 0)
@@ -682,9 +747,17 @@ export function decideReconcileStatGate(
   }
 
   // Racy-git guard: require `now - indexMtimeMs >= racyGitGuardMs` (default 2000 ms).
-  // Checked when tokens appear equal so an edit racing a recent `.git/index`
-  // write (or a future-skewed mtime where `now - indexMtimeMs < 0`) never skips.
-  if (input.now - current.indexMtimeMs < racyGitGuardMs) {
+  // Under remote FS (e.g. SMB/NFS) clock skew where the server clock is ahead of
+  // local wall time (`indexAgeMs < 0`), still guard near-zero skew (`|delta| <
+  // racyGitGuardMs`) and the initial `racyGitGuardMs` window after the baseline
+  // full status (`ageSinceFullStatusMs < racyGitGuardMs`), without permanently
+  // defeating stat-gate when the server clock stays several seconds ahead.
+  const indexAgeMs = input.now - current.indexMtimeMs
+  const isRacyIndex =
+    indexAgeMs < 0
+      ? Math.abs(indexAgeMs) < racyGitGuardMs || ageSinceFullStatusMs < racyGitGuardMs
+      : indexAgeMs < racyGitGuardMs
+  if (isRacyIndex) {
     return makeBypassDecision('racy-git-index', ageSinceFullStatusMs, current.statCount, current)
   }
 
@@ -916,6 +989,7 @@ export async function probeRepoStatSnapshot(input: {
     indexMtimeMs,
     hasSubmodulesOnDisk: gitmodulesStat !== null,
     reftableDetected: parsedHead.reftableDetected,
+    headInvalid: isParsedHeadInvalid(parsedHead),
     statCount,
     components
   }
@@ -1014,6 +1088,8 @@ export class MirrorReconcileStatGate {
       trigger: input.trigger,
       force: input.force,
       watcherHealth: input.watcherHealth,
+      allowDegradedRemotePolling: input.allowDegradedRemotePolling,
+      remoteHeadSplitBrainQuietUntilMs: input.remoteHeadSplitBrainQuietUntilMs,
       priorState: input.priorState,
       repoRoot: input.repoRoot,
       submoduleCount,
@@ -1060,6 +1136,8 @@ export class MirrorReconcileStatGate {
       trigger: input.trigger,
       force: input.force,
       watcherHealth: input.watcherHealth,
+      allowDegradedRemotePolling: input.allowDegradedRemotePolling,
+      remoteHeadSplitBrainQuietUntilMs: input.remoteHeadSplitBrainQuietUntilMs,
       priorState: input.priorState,
       repoRoot: input.repoRoot,
       submoduleCount,

@@ -34,6 +34,8 @@ import { promises as fs } from 'fs'
 import { join } from 'path'
 
 import { parseStatusPorcelainV2Z, type ParsedStatus } from './git-porcelain-parse.ts'
+import { isRemoteNetworkPath } from './git-smb-compat.ts'
+import { planWorktreeFingerprintStats } from '../shared/git-change-fingerprint-policy.ts'
 import type { MirrorState } from './git-state-mirror-types'
 
 const ZERO_OID_RE = /^0+$/
@@ -45,15 +47,16 @@ const PORCELAIN_V2_TYPE2_RE =
 const PORCELAIN_V2_UNMERGED_RE =
   /^u [ADU]{2} [NS][.C][.M][.U] [0-7]{6} [0-7]{6} [0-7]{6} [0-7]{6} [0-9a-f]{40,64} [0-9a-f]{40,64} [0-9a-f]{40,64} /
 
-/** Bounded parallel lstat batch size so large dirty trees stay fast without starving libuv's threadpool. */
-const WORKTREE_STAT_BATCH_SIZE = 8
-
 export interface MirrorChangeFingerprintResult {
   fingerprint: string
   fileCount: number
   statCount: number
   missingCount: number
   durationMs: number
+  /** True when Windows SMB untracked `lstat` calls were capped (all untracked names still hashed). */
+  untrackedStatCapped?: boolean
+  /** Number of untracked paths folded into the hash without per-file `lstat`. */
+  skippedUntrackedStatCount?: number
 }
 
 export type StagedOidLookup = ReadonlyMap<string, string> | Readonly<Record<string, string>>
@@ -89,6 +92,10 @@ export interface MirrorChangeFingerprintOptions {
   statPath?: (absPath: string) => Promise<MirrorChangeFingerprintStatSample | null>
   /** Injectable clock for deterministic `durationMs` in tests. */
   now?: () => number
+  /** Override remote network drive detection (defaults to `isRemoteNetworkPath(repoRoot)`). */
+  isWindowsSmb?: boolean
+  /** Override Windows SMB untracked `lstat` cap (defaults to `SMB_FINGERPRINT_UNTRACKED_STAT_CAP`). */
+  smbUntrackedStatCap?: number
 }
 
 function compareCodeUnit(a: string, b: string): number {
@@ -161,10 +168,6 @@ async function defaultLstatSample(absPath: string): Promise<MirrorChangeFingerpr
   } catch {
     return null
   }
-}
-
-function shouldStatWorkingTreePath(file: MirrorState['files'][number]): boolean {
-  return file.changeType === 'unstaged' || file.changeType === 'untracked' || file.changeType === 'conflict'
 }
 
 function getFieldAfterSpaceCount(record: string, spacesBeforeField: number): string | null {
@@ -320,19 +323,23 @@ async function appendWorktreeStatTokens(
   hash: ReturnType<typeof createHash>,
   repoRoot: string,
   files: ReadonlyArray<MirrorState['files'][number]>,
-  statPathFn: (absPath: string) => Promise<MirrorChangeFingerprintStatSample | null>
-): Promise<{ statCount: number; missingCount: number }> {
-  const worktreePaths = Array.from(
-    new Set(
-      files.flatMap((file) =>
-        shouldStatWorkingTreePath(file) ? [normalizeRelativeFilePath(file.filename)] : []
-      )
-    )
-  ).sort(compareCodeUnit)
+  statPathFn: (absPath: string) => Promise<MirrorChangeFingerprintStatSample | null>,
+  options: { isWindowsSmb?: boolean; smbUntrackedStatCap?: number } = {}
+): Promise<{
+  statCount: number
+  missingCount: number
+  untrackedStatCapped: boolean
+  skippedUntrackedStatCount: number
+}> {
+  const isWindowsSmb = options.isWindowsSmb ?? isRemoteNetworkPath(repoRoot)
+  const plan = planWorktreeFingerprintStats(files, {
+    isWindowsSmb,
+    smbUntrackedStatCap: options.smbUntrackedStatCap
+  })
 
   let missingCount = 0
-  for (let i = 0; i < worktreePaths.length; i += WORKTREE_STAT_BATCH_SIZE) {
-    const batch = worktreePaths.slice(i, i + WORKTREE_STAT_BATCH_SIZE)
+  for (let i = 0; i < plan.pathsToStat.length; i += plan.batchSize) {
+    const batch = plan.pathsToStat.slice(i, i + plan.batchSize)
     const samples = await Promise.all(batch.map((filePath) => statPathFn(join(repoRoot, filePath))))
     for (let j = 0; j < batch.length; j += 1) {
       const sample = samples[j]
@@ -345,7 +352,20 @@ async function appendWorktreeStatTokens(
     }
   }
 
-  return { statCount: worktreePaths.length, missingCount }
+  if (plan.untrackedStatCapped) {
+    hash.update(`\0untracked-capped:${plan.totalUntrackedCount}:${plan.untrackedStatCap ?? 0}`)
+    for (const skippedPath of plan.skippedUntrackedPaths) {
+      hash.update('\0untracked-path:')
+      hash.update(skippedPath)
+    }
+  }
+
+  return {
+    statCount: plan.pathsToStat.length,
+    missingCount,
+    untrackedStatCapped: plan.untrackedStatCapped,
+    skippedUntrackedStatCount: plan.skippedUntrackedPaths.length
+  }
 }
 
 /**
@@ -372,19 +392,21 @@ export async function buildMirrorChangeFingerprintFromParsed(
   hash.update('\0canonical-status:')
   hash.update(statusDigest)
 
-  const { statCount, missingCount } = await appendWorktreeStatTokens(
-    hash,
-    repoRoot,
-    effectiveParsed.files,
-    statPathFn
-  )
+  const { statCount, missingCount, untrackedStatCapped, skippedUntrackedStatCount } =
+    await appendWorktreeStatTokens(hash, repoRoot, effectiveParsed.files, statPathFn, {
+      isWindowsSmb: options.isWindowsSmb,
+      smbUntrackedStatCap: options.smbUntrackedStatCap
+    })
 
   return {
     fingerprint: hash.digest('hex'),
     fileCount: effectiveParsed.files.length,
     statCount,
     missingCount,
-    durationMs: Math.max(0, nowFn() - startedAt)
+    durationMs: Math.max(0, nowFn() - startedAt),
+    ...(untrackedStatCapped
+      ? { untrackedStatCapped: true, skippedUntrackedStatCount }
+      : {})
   }
 }
 
@@ -477,13 +499,20 @@ export async function buildMirrorChangeFingerprint(
     hash.update(tuple)
   }
 
-  const { statCount, missingCount } = await appendWorktreeStatTokens(hash, repoRoot, files, statPathFn)
+  const { statCount, missingCount, untrackedStatCapped, skippedUntrackedStatCount } =
+    await appendWorktreeStatTokens(hash, repoRoot, files, statPathFn, {
+      isWindowsSmb: options.isWindowsSmb,
+      smbUntrackedStatCap: options.smbUntrackedStatCap
+    })
 
   return {
     fingerprint: hash.digest('hex'),
     fileCount: files.length,
     statCount,
     missingCount,
-    durationMs: Math.max(0, nowFn() - startedAt)
+    durationMs: Math.max(0, nowFn() - startedAt),
+    ...(untrackedStatCapped
+      ? { untrackedStatCapped: true, skippedUntrackedStatCount }
+      : {})
   }
 }

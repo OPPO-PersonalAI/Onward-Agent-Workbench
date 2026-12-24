@@ -96,6 +96,7 @@ require_marker "GSY-00-fixture-loaded"
 require_marker "GSY-01-badge-renders-through-symlink-cwd"
 require_marker "GSY-02-dirty-flip-through-symlink-cwd"
 require_marker "GSY-03-badge-renders-through-real-cwd"
+require_marker "GSY-06-mapped-drive-or-alias-diff-and-root"
 
 echo ""
 echo "GitStateMirror symlink autotest passed"

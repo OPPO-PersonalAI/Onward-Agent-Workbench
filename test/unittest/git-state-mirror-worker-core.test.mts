@@ -12,20 +12,30 @@ import {
   addMirrorWatcherGroupEntry,
   beginMirrorRecompute,
   beginMirrorPoll,
+  buildCrossRepoWatcherIgnoreGlobs,
   classifyEventPath,
   computeMirrorWatcherBackoffMs,
+  computeMirrorWatcherDegradedPollIntervalMs,
+  computeRemoteHeadSplitBrainBackoffMs,
+  computeRemoteStatusTimeoutBackoffMs,
   completeMirrorAttach,
   computeMirrorDelta,
   createMirrorWorkerEntry,
   finishMirrorPoll,
   finishMirrorRecomputeIfCurrent,
+  getRemainingRemoteHeadQuietBackoffMs,
+  getRemainingRemoteStatusTimeoutBackoffMs,
   hardenReadonlyGitEnv,
   isMirrorWatcherPathMissingError,
+  isRemoteHeadSplitBrainSignal,
+  MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_CAP_MS,
+  MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_MS,
   MIRROR_WATCHER_IGNORE,
   requestMirrorAttach,
   requestMirrorDetach,
   normaliseMirrorRepoRootKey,
-  resolveMirrorWatcherRoot
+  resolveMirrorWatcherRoot,
+  SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS
 } from '../../electron/main/git-state-mirror-worker-core.ts'
 
 import type { MirrorState } from '../../electron/main/git-state-mirror-types.ts'
@@ -333,9 +343,14 @@ test('repo root dedupe reuses one watcher for cwd and subdir', () => {
   assert.equal(second.group.entries.size, 2)
 })
 
-test('repo root key normalizes Windows drive letter and slashes', () => {
-  assert.equal(normaliseMirrorRepoRootKey('C:\\Repo\\Project\\'), 'c:/Repo/Project')
-  assert.equal(normaliseMirrorRepoRootKey('c:/Repo/Project'), 'c:/Repo/Project')
+test('repo root key normalizes Windows drive letter, case, slashes, and preserves drive roots', () => {
+  assert.equal(normaliseMirrorRepoRootKey('C:\\Repo\\Project\\'), 'c:/repo/project')
+  assert.equal(normaliseMirrorRepoRootKey('c:/Repo/Project'), 'c:/repo/project')
+  assert.equal(normaliseMirrorRepoRootKey('Z:\\'), 'z:/')
+  assert.equal(normaliseMirrorRepoRootKey('z:/'), 'z:/')
+  assert.equal(normaliseMirrorRepoRootKey('\\\\?\\Z:\\Workspace\\Repo\\'), 'z:/workspace/repo')
+  assert.equal(normaliseMirrorRepoRootKey('/Users/Dev/Repo/', 'darwin'), '/Users/Dev/Repo')
+  assert.equal(normaliseMirrorRepoRootKey('/', 'linux'), '/')
 })
 
 // ---------------------------------------------------------------------------
@@ -432,4 +447,200 @@ test('computeMirrorDelta seeds refsDigest on the first snapshot (prev === null)'
   const next = { ...stateWithGen('/repo', 'clean', 1), refsDigest: 'refs-seed' }
   const delta = computeMirrorDelta(null, next)
   assert.equal(delta.refsDigest, 'refs-seed')
+})
+
+test('normaliseMirrorRepoRootKey preserves UNC double-slash and lowercases full UNC paths consistently', () => {
+  assert.equal(
+    normaliseMirrorRepoRootKey('\\\\FileServer\\Share\\Code\\Repo\\'),
+    '//fileserver/share/code/repo'
+  )
+  assert.equal(
+    normaliseMirrorRepoRootKey('//FILESERVER/SHARE//Code/Repo/'),
+    '//fileserver/share/code/repo'
+  )
+  assert.equal(
+    normaliseMirrorRepoRootKey('\\\\?\\UNC\\FileServer\\Share\\Code\\Repo\\'),
+    '//fileserver/share/code/repo'
+  )
+})
+
+test('computeMirrorDelta propagates dubiousOwnershipReadOnly transitions', () => {
+  const initial = computeMirrorDelta(null, {
+    ...snapshot('/repo', 'clean', 100),
+    dubiousOwnershipReadOnly: true
+  })
+  assert.equal(initial.dubiousOwnershipReadOnly, true)
+
+  const cleared = computeMirrorDelta(
+    { ...snapshot('/repo', 'clean', 100), dubiousOwnershipReadOnly: true },
+    { ...snapshot('/repo', 'clean', 200), dubiousOwnershipReadOnly: undefined }
+  )
+  assert.equal(cleared.dubiousOwnershipReadOnly, false)
+})
+
+test('classifyEventPath handles Windows case-insensitivity and extended-length prefixes', () => {
+  assert.deepEqual(
+    classifyEventPath('Z:\\Repo\\Project\\SRC\\App.ts', 'z:/repo/project', 'win32'),
+    { drop: false, reason: 'allowed' }
+  )
+  assert.deepEqual(
+    classifyEventPath('z:/repo/project/.GIT/INDEX', 'Z:\\Repo\\Project', 'win32'),
+    { drop: false, reason: 'allowed' }
+  )
+  assert.deepEqual(
+    classifyEventPath('Z:\\Repo\\Project\\.GIT\\HEAD', 'z:/repo/project', 'win32'),
+    { drop: false, reason: 'allowed' }
+  )
+  assert.deepEqual(
+    classifyEventPath('Z:\\Repo\\Project\\.GIT\\INDEX.LOCK', 'z:/repo/project', 'win32'),
+    { drop: true, reason: 'lockfile' }
+  )
+  assert.deepEqual(
+    classifyEventPath('Z:\\Repo\\Project\\.git\\objects\\aa\\bb', 'Z:\\Repo\\Project', 'win32'),
+    { drop: true, reason: 'gitObjects' }
+  )
+  assert.deepEqual(
+    classifyEventPath('\\\\?\\UNC\\FileServer\\Share\\Repo\\.git\\HEAD', '//fileserver/share/repo', 'win32'),
+    { drop: false, reason: 'allowed' }
+  )
+  assert.deepEqual(
+    classifyEventPath('\\\\?\\UNC\\FileServer\\Share\\Repo\\.git\\FETCH_HEAD', '//fileserver/share/repo', 'win32'),
+    { drop: true, reason: 'gitInternal' }
+  )
+  assert.deepEqual(
+    classifyEventPath('z:/src/main.ts', 'Z:\\', 'win32'),
+    { drop: false, reason: 'allowed' }
+  )
+  assert.deepEqual(
+    classifyEventPath('Z:\\Repo\\sub\\.GIT\\index.lock', 'z:/repo', 'win32'),
+    { drop: true, reason: 'lockfile' }
+  )
+})
+
+test('remote watcher backoff uses 5s/15s/30s/60s cap and 12s degraded polling interval', () => {
+  assert.equal(computeMirrorWatcherBackoffMs(1, { isRemote: true }), 5_000)
+  assert.equal(computeMirrorWatcherBackoffMs(2, { isRemote: true }), 15_000)
+  assert.equal(computeMirrorWatcherBackoffMs(3, { isRemote: true }), 30_000)
+  assert.equal(computeMirrorWatcherBackoffMs(4, { isRemote: true }), 60_000)
+  assert.equal(computeMirrorWatcherBackoffMs(10, { isRemote: true }), 60_000)
+  assert.equal(computeMirrorWatcherDegradedPollIntervalMs({ isRemote: false }), 3_000)
+  assert.equal(computeMirrorWatcherDegradedPollIntervalMs({ isRemote: true }), 12_000)
+})
+
+test('buildCrossRepoWatcherIgnoreGlobs emits rel for file linkfiles and rel + rel/** for dirs/nested projects', () => {
+  const globs = buildCrossRepoWatcherIgnoreGlobs([
+    { relPath: 'Makefile', source: 'linkfile', kind: 'file' },
+    { relPath: 'vendor/nested_repo', source: 'nested-project', kind: 'dir' },
+    { relPath: 'linked_dir', source: 'linkfile', kind: 'unknown' },
+    { relPath: 'Makefile', source: 'linkfile', kind: 'file' }
+  ])
+  assert.deepEqual(globs, [
+    'Makefile',
+    'vendor/nested_repo',
+    'vendor/nested_repo/**',
+    'linked_dir',
+    'linked_dir/**'
+  ])
+})
+
+test('computeMirrorDelta seeds and propagates isDetached transitions', () => {
+  const seeded = computeMirrorDelta(null, {
+    ...snapshot('/repo', 'clean', 100),
+    branch: 'a1b2c3d',
+    isDetached: true
+  })
+  assert.equal(seeded.isDetached, true)
+
+  const unchanged = computeMirrorDelta(
+    { ...snapshot('/repo', 'clean', 100), branch: 'a1b2c3d', isDetached: true },
+    { ...snapshot('/repo', 'clean', 200), branch: 'a1b2c3d', isDetached: true }
+  )
+  assert.equal(unchanged.isDetached, undefined)
+
+  const attached = computeMirrorDelta(
+    { ...snapshot('/repo', 'clean', 100), branch: 'a1b2c3d', isDetached: true },
+    { ...snapshot('/repo', 'clean', 200), branch: 'main', isDetached: false }
+  )
+  assert.equal(attached.isDetached, false)
+  assert.equal(attached.branch, 'main')
+})
+
+test('SMB .git/HEAD split-brain quiet backoff exceeds 10s SMB2 cache TTL on remote drives and has zero effect on local drives', () => {
+  assert.equal(SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS, 13_000)
+  assert.ok(SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS >= 13_000)
+
+  // Remote split-brain signal triggers on refs-read-error OR stat-gate headInvalid when a branch is known
+  assert.equal(
+    isRemoteHeadSplitBrainSignal({ isRemote: true, refsReadError: true, hasKnownBranch: true }),
+    true
+  )
+  assert.equal(
+    isRemoteHeadSplitBrainSignal({ isRemote: true, statGateHeadInvalid: true, hasKnownBranch: true }),
+    true
+  )
+  // Without a known branch or without a HEAD error -> false
+  assert.equal(
+    isRemoteHeadSplitBrainSignal({ isRemote: true, refsReadError: true, hasKnownBranch: false }),
+    false
+  )
+  assert.equal(
+    isRemoteHeadSplitBrainSignal({ isRemote: true, refsReadError: false, statGateHeadInvalid: false, hasKnownBranch: true }),
+    false
+  )
+  // Local drives MUST NEVER trigger split-brain quiet backoff
+  assert.equal(
+    isRemoteHeadSplitBrainSignal({ isRemote: false, refsReadError: true, statGateHeadInvalid: true, hasKnownBranch: true }),
+    false
+  )
+
+  assert.equal(
+    computeRemoteHeadSplitBrainBackoffMs({ isRemote: true, splitBrainDetected: true }),
+    13_000
+  )
+  assert.equal(
+    computeRemoteHeadSplitBrainBackoffMs({ isRemote: false, splitBrainDetected: true }),
+    0
+  )
+  assert.equal(
+    computeRemoteHeadSplitBrainBackoffMs({ isRemote: true, splitBrainDetected: false }),
+    0
+  )
+
+  // Remaining quiet window bookkeeping
+  assert.equal(getRemainingRemoteHeadQuietBackoffMs(113_000, 105_000, true), 8_000)
+  assert.equal(getRemainingRemoteHeadQuietBackoffMs(113_000, 113_000, true), 0)
+  assert.equal(getRemainingRemoteHeadQuietBackoffMs(113_000, 120_000, true), 0)
+  assert.equal(getRemainingRemoteHeadQuietBackoffMs(113_000, 105_000, false), 0)
+  assert.equal(getRemainingRemoteHeadQuietBackoffMs(null, 105_000, true), 0)
+})
+
+test('Gap 1: remote status timeout backoff escalates 60s -> 180s -> 300s cap on remote repos and is 0 on local repos', () => {
+  assert.deepEqual([...MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_MS], [60_000, 180_000, 300_000])
+  assert.equal(MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_CAP_MS, 300_000)
+
+  // Mega-remote and large-remote progression
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(1, 'mega-remote'), 60_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(2, 'mega-remote'), 180_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(3, 'mega-remote'), 300_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(7, 'mega-remote'), 300_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(1, 'large-remote'), 60_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(2, 'large-remote'), 180_000)
+
+  // Explicit isRemote=true works even for smaller remote repos (`tier: 'default'`)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(1, 'default', { isRemote: true }), 60_000)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(2, 'default', { isRemote: true }), 180_000)
+
+  // Zero effect on local repos or non-positive timeout counts
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(1, 'default'), 0)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(2, 'mega-remote', { isRemote: false }), 0)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(0, 'mega-remote'), 0)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(-1, 'mega-remote'), 0)
+  assert.equal(computeRemoteStatusTimeoutBackoffMs(Number.NaN, 'mega-remote'), 0)
+
+  // Remaining backoff window bookkeeping
+  assert.equal(getRemainingRemoteStatusTimeoutBackoffMs(260_000, 200_000, true), 60_000)
+  assert.equal(getRemainingRemoteStatusTimeoutBackoffMs(260_000, 260_000, true), 0)
+  assert.equal(getRemainingRemoteStatusTimeoutBackoffMs(260_000, 280_000, true), 0)
+  assert.equal(getRemainingRemoteStatusTimeoutBackoffMs(260_000, 200_000, false), 0)
+  assert.equal(getRemainingRemoteStatusTimeoutBackoffMs(null, 200_000, true), 0)
 })

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { resolve } from 'path'
+import { posix, resolve } from 'path'
 
 import type {
   MirrorDelta,
@@ -16,9 +16,136 @@ export type MirrorWatcherFilterReason = 'gitObjects' | 'lockfile' | 'tmpfile' | 
 
 export const MIRROR_WATCHER_RESTART_BACKOFF_MS = [800, 1600, 3200] as const
 export const MIRROR_WATCHER_RESTART_BACKOFF_CAP_MS = 5000
+export const MIRROR_WATCHER_REMOTE_RESTART_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000] as const
+export const MIRROR_WATCHER_REMOTE_RESTART_BACKOFF_CAP_MS = 60_000
 export const MIRROR_WATCHER_DEGRADED_POLLING_INTERVAL_MS = 3000
+export const MIRROR_WATCHER_REMOTE_DEGRADED_POLLING_INTERVAL_MS = 12_000
 export const MIRROR_WATCHER_SUSPENDED_PROBE_INTERVAL_MS = 5000
 export const MIRROR_WATCHER_POLLING_FAILURE_THRESHOLD = 3
+
+/**
+ * Quiet backoff window (ms) after detecting Windows SMB2 / remote `.git/HEAD`
+ * split-brain (`refs-read-error` / `invalid-head` / `activeRefPath === null`
+ * while a branch is still known).
+ *
+ * Windows SMB2 defaults to `FileInfoCacheLifetime = 10s` and
+ * `DirectoryCacheLifetime = 10s`. Pausing remote `.git/HEAD` polling for 13 s
+ * safely exceeds the 10 s SMB metadata cache TTL so the stale inode/content
+ * view expires cleanly and self-heals on the next probe instead of staying
+ * pinned by `< 10s` polling.
+ */
+export const SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS = 13_000
+
+export interface RemoteHeadSplitBrainSignalInput {
+  isRemote: boolean
+  /** True when pure-FS refs read failed due to an invalid/unreadable `.git/HEAD`. */
+  refsReadError?: boolean
+  /** True when stat-gate observed an invalid/unreadable `.git/HEAD` (`activeRefPath === null` and not a valid detached OID / reftable). */
+  statGateHeadInvalid?: boolean
+  /** True when a prior valid branch existed OR CLI `git status` still reports a branch. */
+  hasKnownBranch: boolean
+}
+
+/**
+ * Pure detector for remote SMB `.git/HEAD` split-brain: returns true ONLY on
+ * remote network drives when `.git/HEAD` becomes unreadable/invalid while a
+ * valid branch is still known (either in prior state or CLI `git status`).
+ * Always returns `false` for local drives.
+ */
+export function isRemoteHeadSplitBrainSignal(input: RemoteHeadSplitBrainSignalInput): boolean {
+  if (!input.isRemote) return false
+  if (!input.hasKnownBranch) return false
+  return Boolean(input.refsReadError || input.statGateHeadInvalid)
+}
+
+/**
+ * Compute the quiet backoff duration (ms) to let Windows SMB2's 10 s metadata
+ * cache expire cleanly after `.git/HEAD` split-brain is detected.
+ * Always returns `0` for local drives or when split-brain was not detected.
+ */
+export function computeRemoteHeadSplitBrainBackoffMs(input: {
+  isRemote: boolean
+  splitBrainDetected: boolean
+  quietWindowMs?: number
+}): number {
+  if (!input.isRemote || !input.splitBrainDetected) return 0
+  const candidate = input.quietWindowMs ?? SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS
+  return Number.isFinite(candidate) && candidate > 0
+    ? Math.floor(candidate)
+    : SMB_HEAD_SPLIT_BRAIN_QUIET_BACKOFF_MS
+}
+
+/**
+ * Returns remaining milliseconds inside an active remote `.git/HEAD` quiet
+ * backoff window, or `0` once expired (or on local drives).
+ */
+export function getRemainingRemoteHeadQuietBackoffMs(
+  quietUntilMs: number | null | undefined,
+  nowMs: number,
+  isRemote: boolean
+): number {
+  if (!isRemote || typeof quietUntilMs !== 'number' || !Number.isFinite(quietUntilMs)) {
+    return 0
+  }
+  const remaining = quietUntilMs - nowMs
+  return remaining > 0 ? remaining : 0
+}
+
+/**
+ * Exponential backoff schedule (ms) for background `reconcile` / `polling`
+ * status probes after a remote repository's `git status` times out (e.g. a
+ * 65 MiB mega-repo index over SMB).
+ *
+ * Prevents repeated back-to-back 45 s SIGTERM'd `git.exe` spawns while keeping
+ * Fast-Meta (`repoName` + `branch`) intact. Explicit user refreshes
+ * (`focus-resync` / `revalidate` / `manual`) bypass this backoff.
+ */
+export const MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_MS = [60_000, 180_000, 300_000] as const
+export const MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_CAP_MS = 300_000
+
+export type RemoteStatusTimeoutTier = 'default' | 'large-remote' | 'mega-remote'
+
+/**
+ * Pure backoff calculator for remote status timeout storms.
+ *
+ * Returns `60_000 -> 180_000 -> 300_000` ms (capped at 300 s) for remote repos
+ * when `consecutiveTimeouts >= 1`. Always returns `0` on local repos
+ * (`isRemote === false` or `tier === 'default'` when `isRemote` is omitted)
+ * and when `consecutiveTimeouts <= 0`.
+ */
+export function computeRemoteStatusTimeoutBackoffMs(
+  consecutiveTimeouts: number,
+  tier: RemoteStatusTimeoutTier,
+  options: { isRemote?: boolean } = {}
+): number {
+  const isRemote = options.isRemote ?? (tier !== 'default')
+  if (!isRemote) return 0
+  if (!Number.isFinite(consecutiveTimeouts) || consecutiveTimeouts <= 0) return 0
+  const idx = Math.min(
+    Math.max(0, Math.floor(consecutiveTimeouts) - 1),
+    MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_MS.length - 1
+  )
+  return Math.min(
+    MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_CAP_MS,
+    MIRROR_REMOTE_STATUS_TIMEOUT_BACKOFF_MS[idx]
+  )
+}
+
+/**
+ * Returns remaining milliseconds inside an active remote status timeout
+ * backoff window, or `0` once expired (or on local drives).
+ */
+export function getRemainingRemoteStatusTimeoutBackoffMs(
+  backoffUntilMs: number | null | undefined,
+  nowMs: number,
+  isRemote: boolean
+): number {
+  if (!isRemote || typeof backoffUntilMs !== 'number' || !Number.isFinite(backoffUntilMs)) {
+    return 0
+  }
+  const remaining = backoffUntilMs - nowMs
+  return remaining > 0 ? remaining : 0
+}
 
 export const MIRROR_WATCHER_IGNORE = [
   '.git/objects/**',
@@ -114,47 +241,83 @@ export function resolveMirrorWatcherRoot(state: MirrorState | null): string | nu
  * subpath after the LAST `.git/` segment, applying the same rules whether the
  * `.git/` is top-level or a nested submodule dir.
  */
-export function classifyEventPath(eventPath: string, watchedRoot: string): {
+function stripExtendedWin32PrefixSlash(rawPath: string): string {
+  const slash = rawPath.replace(/\\/g, '/')
+  const extUnc = /^\/\/\?\/UNC\/(.+)$/i.exec(slash)
+  if (extUnc) return `//${extUnc[1]}`
+  const extDrive = /^\/\/\?\/([A-Za-z]:(?:\/.*)?)$/i.exec(slash)
+  if (extDrive) return extDrive[1]
+  return slash
+}
+
+function isWindowsShapedSlashPath(slashPath: string): boolean {
+  return /^[A-Za-z]:(?:\/|$)/.test(slashPath) || /^\/\/[^/]+\/[^/]/.test(slashPath)
+}
+
+export function classifyEventPath(
+  eventPath: string,
+  watchedRoot: string,
+  platform: NodeJS.Platform = process.platform
+): {
   drop: boolean
   reason: MirrorWatcherFilterReason
 } {
-  const normWatched = watchedRoot.replace(/\\/g, '/').replace(/\/+$/, '')
-  const normEvent = eventPath.replace(/\\/g, '/')
-  const rel = normEvent.startsWith(normWatched + '/')
+  const normWatchedRaw = stripExtendedWin32PrefixSlash(watchedRoot)
+  const normWatched = normWatchedRaw === '/' ? '' : normWatchedRaw.replace(/\/+$/, '')
+  const normEvent = stripExtendedWin32PrefixSlash(eventPath)
+  const isWindows =
+    platform === 'win32' ||
+    isWindowsShapedSlashPath(normWatchedRaw) ||
+    isWindowsShapedSlashPath(normEvent)
+
+  const cmpWatched = isWindows ? normWatched.toLowerCase() : normWatched
+  const cmpEvent = isWindows ? normEvent.toLowerCase() : normEvent
+  const watchedPrefix = `${cmpWatched}/`
+  const rel = cmpEvent.startsWith(watchedPrefix)
     ? normEvent.slice(normWatched.length + 1)
     : normEvent
+  const relCmp = isWindows ? rel.toLowerCase() : rel
 
   // The `.git` ENTRY itself (top-level dir node, or a submodule's gitfile/dir
   // node) is internal noise.
-  if (rel === '.git' || rel.endsWith('/.git')) {
+  if (relCmp === '.git' || relCmp.endsWith('/.git')) {
     return { drop: true, reason: 'gitInternal' }
   }
 
   // Subpath after the LAST `.git/` segment — handles top-level (`.git/...`) AND
   // nested submodule (`a/b/.git/...`, even submodule-in-submodule) git dirs.
-  const lastGit = rel.lastIndexOf('/.git/')
-  const sub = rel.startsWith('.git/')
+  const lastGit = relCmp.lastIndexOf('/.git/')
+  const sub = relCmp.startsWith('.git/')
     ? rel.slice('.git/'.length)
     : (lastGit >= 0 ? rel.slice(lastGit + '/.git/'.length) : null)
 
   if (sub !== null) {
-    if (sub.endsWith('.lock')) return { drop: true, reason: 'lockfile' }
-    if (/(?:^|\/)\.tmp_/.test(sub)) return { drop: true, reason: 'tmpfile' }
-    if (/~\d+$/.test(sub)) return { drop: true, reason: 'tmpfile' }
-    if (sub.startsWith('objects/')) return { drop: true, reason: 'gitObjects' }
+    const subCmp = isWindows ? sub.toLowerCase() : sub
+    if (subCmp.endsWith('.lock')) return { drop: true, reason: 'lockfile' }
+    if (/(?:^|\/)\.tmp_/.test(subCmp)) return { drop: true, reason: 'tmpfile' }
+    if (/~\d+$/.test(subCmp)) return { drop: true, reason: 'tmpfile' }
+    if (subCmp.startsWith('objects/')) return { drop: true, reason: 'gitObjects' }
     if (
       sub === 'HEAD' ||
       sub === 'ORIG_HEAD' ||
       sub === 'MERGE_HEAD' ||
       sub === 'CHERRY_PICK_HEAD' ||
       sub === 'REBASE_HEAD' ||
-      sub === 'index' ||
-      sub === 'packed-refs' ||
-      sub === 'config' ||
-      sub.startsWith('refs/') ||
+      (isWindows && (
+        subCmp === 'head' ||
+        subCmp === 'orig_head' ||
+        subCmp === 'merge_head' ||
+        subCmp === 'cherry_pick_head' ||
+        subCmp === 'rebase_head' ||
+        subCmp === 'logs/head'
+      )) ||
+      subCmp === 'index' ||
+      subCmp === 'packed-refs' ||
+      subCmp === 'config' ||
+      subCmp.startsWith('refs/') ||
       sub === 'logs/HEAD' ||
-      sub.startsWith('logs/refs/') ||
-      sub.startsWith('rebase-')
+      subCmp.startsWith('logs/refs/') ||
+      subCmp.startsWith('rebase-')
     ) {
       return { drop: false, reason: 'allowed' }
     }
@@ -258,9 +421,53 @@ export function clearMirrorWatcherTimers(entry: MirrorWorkerEntryCore): void {
   }
 }
 
-export function computeMirrorWatcherBackoffMs(failureCount: number): number {
+export function computeMirrorWatcherBackoffMs(
+  failureCount: number,
+  options: { isRemote?: boolean } = {}
+): number {
   const safeCount = Math.max(1, Math.floor(failureCount))
+  if (options.isRemote) {
+    return (
+      MIRROR_WATCHER_REMOTE_RESTART_BACKOFF_MS[safeCount - 1] ??
+      MIRROR_WATCHER_REMOTE_RESTART_BACKOFF_CAP_MS
+    )
+  }
   return MIRROR_WATCHER_RESTART_BACKOFF_MS[safeCount - 1] ?? MIRROR_WATCHER_RESTART_BACKOFF_CAP_MS
+}
+
+export function computeMirrorWatcherDegradedPollIntervalMs(
+  options: { isRemote?: boolean } = {}
+): number {
+  return options.isRemote
+    ? MIRROR_WATCHER_REMOTE_DEGRADED_POLLING_INTERVAL_MS
+    : MIRROR_WATCHER_DEGRADED_POLLING_INTERVAL_MS
+}
+
+/**
+ * Convert structured cross-repo `<linkfile>` and nested `<project>` exclude specs
+ * into `@parcel/watcher` ignore globs:
+ *   - `kind === 'file'` → `relPath` only
+ *   - `kind === 'dir'` (or `'unknown'`) → BOTH `relPath` AND `${relPath}/**`
+ */
+export function buildCrossRepoWatcherIgnoreGlobs(
+  specs: ReadonlyArray<{ relPath: string; kind: 'dir' | 'file' | 'unknown' }>
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (glob: string): void => {
+    if (!glob || seen.has(glob)) return
+    seen.add(glob)
+    out.push(glob)
+  }
+  for (const spec of specs) {
+    const rel = spec.relPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!rel) continue
+    add(rel)
+    if (spec.kind !== 'file') {
+      add(`${rel}/**`)
+    }
+  }
+  return out
 }
 
 export function isMirrorWatcherPathMissingError(error: unknown): boolean {
@@ -271,12 +478,42 @@ export function isMirrorWatcherPathMissingError(error: unknown): boolean {
   return /ENOENT|ENOTDIR|not found|no such file|path.*missing|does not exist/i.test(`${code} ${name} ${message}`)
 }
 
-export function normaliseMirrorRepoRootKey(repoRoot: string): string {
-  const slashNormalised = repoRoot.replace(/\\/g, '/').replace(/\/+$/, '')
-  if (/^[A-Za-z]:\//.test(slashNormalised)) {
-    return slashNormalised.replace(/^([A-Z]):/, (m) => m.toLowerCase())
+export function normaliseMirrorRepoRootKey(
+  repoRoot: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const slashNormalised = stripExtendedWin32PrefixSlash(repoRoot.trim())
+  const uncMatch = /^\/\/([^/]+)\/([^/]+)(\/.*)?$/.exec(slashNormalised)
+  if (uncMatch) {
+    const host = uncMatch[1].toLowerCase()
+    const share = uncMatch[2].toLowerCase()
+    const rest = (uncMatch[3] ?? '').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+    return `//${host}/${share}${rest}`.toLowerCase()
   }
-  return resolve(slashNormalised).replace(/\\/g, '/').replace(/\/+$/, '')
+  // Never strip a Windows drive root (`Z:/`) down to bare `Z:` — calling
+  // `path.resolve('Z:')` on Windows resolves to the process CWD on drive Z!
+  if (/^[A-Za-z]:\/+$/.test(slashNormalised)) {
+    return `${slashNormalised.charAt(0).toLowerCase()}:/`
+  }
+  const stripped = slashNormalised.replace(/\/+$/, '')
+  if (/^[A-Za-z]:\//.test(stripped)) {
+    return stripped.replace(/\/{2,}/g, '/').toLowerCase()
+  }
+  if (/^[A-Za-z]:$/.test(stripped)) {
+    return `${stripped.charAt(0).toLowerCase()}:/`
+  }
+  if (stripped === '' && slashNormalised.startsWith('/')) {
+    return '/'
+  }
+  if (platform !== 'win32' && stripped.startsWith('/')) {
+    return posix.normalize(stripped).replace(/\/+$/, '') || '/'
+  }
+  const resolved = resolve(stripped).replace(/\\/g, '/')
+  if (/^[A-Za-z]:\/+$/.test(resolved)) {
+    return `${resolved.charAt(0).toLowerCase()}:/`
+  }
+  const trimmed = resolved.replace(/\/+$/, '') || '/'
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed
 }
 
 export function addMirrorWatcherGroupEntry(
@@ -386,11 +623,18 @@ export function computeMirrorDelta(prev: MirrorState | null, next: MirrorState):
     out.repoRoot = next.repoRoot
     out.repoName = next.repoName
     out.branch = next.branch
+    if (next.isDetached !== undefined) {
+      out.isDetached = next.isDetached
+    }
     out.branchOid = next.branchOid
     out.refsDigest = next.refsDigest
     out.ahead = next.ahead
     out.behind = next.behind
+    out.dubiousOwnershipReadOnly = next.dubiousOwnershipReadOnly
     out.status = next.status
+    if (next.statusLoading !== undefined) {
+      out.statusLoading = next.statusLoading
+    }
     out.files = next.files
     out.repos = next.repos
     out.submodulesLoading = next.submodulesLoading
@@ -400,6 +644,9 @@ export function computeMirrorDelta(prev: MirrorState | null, next: MirrorState):
   if (prev.repoRoot !== next.repoRoot) out.repoRoot = next.repoRoot
   if (prev.repoName !== next.repoName) out.repoName = next.repoName
   if (prev.branch !== next.branch) out.branch = next.branch
+  if (Boolean(prev.isDetached) !== Boolean(next.isDetached)) {
+    out.isDetached = Boolean(next.isDetached)
+  }
   if (prev.branchOid !== next.branchOid) out.branchOid = next.branchOid
   // refsDigest is the History-cache freshness signal for ref-only moves (push /
   // fetch advancing origin/<branch> without moving HEAD). Surfacing it here makes
@@ -414,7 +661,13 @@ export function computeMirrorDelta(prev: MirrorState | null, next: MirrorState):
   // the >1-key emit gate in the worker entry.
   if (prev.ahead !== next.ahead) out.ahead = next.ahead
   if (prev.behind !== next.behind) out.behind = next.behind
+  if (Boolean(prev.dubiousOwnershipReadOnly) !== Boolean(next.dubiousOwnershipReadOnly)) {
+    out.dubiousOwnershipReadOnly = Boolean(next.dubiousOwnershipReadOnly)
+  }
   if (prev.status !== next.status) out.status = next.status
+  if (Boolean(prev.statusLoading) !== Boolean(next.statusLoading)) {
+    out.statusLoading = Boolean(next.statusLoading)
+  }
   if (prev.submodulesLoading !== next.submodulesLoading) out.submodulesLoading = next.submodulesLoading
   if (!sameFileList(prev.files, next.files)) out.files = next.files
   if (!sameRepos(prev.repos, next.repos)) out.repos = next.repos

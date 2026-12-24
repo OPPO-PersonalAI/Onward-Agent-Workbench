@@ -25,6 +25,8 @@ import { homedir } from 'os'
 import { ipcMain, webContents, type BrowserWindow } from 'electron'
 
 import { IPC } from '../shared/ipc-channels'
+import { doesSafeDirectoryTargetMatchPath } from '../shared/git-safe-directory'
+import { resolveWindowsSmbUncPath } from './git-smb-compat'
 import {
   performanceTrace,
   isPerfTraceWorkerEvent,
@@ -39,6 +41,7 @@ import {
 import { resolveExistingTerminalCwd } from './terminal-cwd-validation'
 import { getTelemetryService } from './telemetry/telemetry-service'
 import { shouldRespawnGitStateMirrorWorker } from './git-state-mirror-teardown'
+import { normaliseMirrorRepoRootKey } from './git-state-mirror-worker-core'
 import { bindWatcherWorker } from './watcher-service-client'
 import { isWatchCommand } from './watcher-rpc'
 import type {
@@ -461,10 +464,33 @@ class GitStateMirrorRouter {
         // GitDiffViewer refetch chain that re-runs `git status`,
         // because the worker's `computeDelta` step short-circuits when
         // git status produces the same answer twice in a row.
-        for (const invalidateCwd of normaliseGitDiffInvalidationTargets([msg.cwd, msg.state.repoRoot])) {
-          gitDiffCacheInvalidator.invalidate(invalidateCwd, 'mirror')
+        // Phase-1 progressive fast-meta snapshots (`statusLoading === true`)
+        // carry pure-FS repo/branch identity before full status has landed —
+        // skip Diff cache invalidation so Phase 1 never wipes or triggers a
+        // redundant re-warm ahead of the settled Phase-2 snapshot.
+        if (!msg.state.statusLoading) {
+          const refsChanged =
+            msg.delta.branchOid !== undefined ||
+            msg.delta.refsDigest !== undefined ||
+            msg.delta.branch !== undefined
+          for (const invalidateCwd of normaliseGitDiffInvalidationTargets([msg.cwd, msg.state.repoRoot])) {
+            gitDiffCacheInvalidator.invalidate(
+              invalidateCwd,
+              'mirror',
+              refsChanged ? { refsChanged: true } : undefined
+            )
+          }
         }
         return
+      case 'remote-head-split-brain': {
+        for (const invalidateCwd of normaliseGitDiffInvalidationTargets([msg.cwd, msg.repoRoot])) {
+          gitDiffCacheInvalidator.invalidate(invalidateCwd, 'force', {
+            refsChanged: true,
+            skipPrewarm: true
+          })
+        }
+        return
+      }
       case 'file-body-update': {
         const pending = this.pendingBodies.get(msg.replyId)
         if (!pending) return
@@ -952,6 +978,29 @@ class GitStateMirrorRouter {
   }
 
   /**
+   * Revalidate all active subscribed cwds matched by a newly trusted
+   * `safe.directory` target (exact repo root, Windows drive wildcard `X:/*`,
+   * or Windows UNC share wildcard `%(prefix)///<host>/<share>/*`) so the
+   * mirror worker clears `dubiousOwnershipReadOnly` and refreshes state.
+   */
+  revalidateTrustedTarget(target: string, source: string): void {
+    if (!target) return
+
+    for (const [cwd, count] of this.refCounts) {
+      if (count <= 0) continue
+      const candidate = this.latest.get(cwd)?.repoRoot || cwd
+      const matched = doesSafeDirectoryTargetMatchPath(target, [
+        candidate,
+        cwd,
+        resolveWindowsSmbUncPath(candidate)
+      ])
+      if (matched) {
+        this.postToWorker({ kind: 'revalidate', cwd, source })
+      }
+    }
+  }
+
+  /**
    * Tell the worker which repo (by the focused terminal's cwd) is focused, so
    * its always-on reconcile heartbeat polls that repo at 1 s and the rest of
    * the visible repos at 3 s. Forward-only — no git work on main (constraint
@@ -1132,6 +1181,28 @@ class GitStateMirrorRouter {
   getLatest(rawCwd: string): MirrorState | null {
     if (!rawCwd) return null
     return this.latest.get(canonicalise(rawCwd)) ?? null
+  }
+
+  /**
+   * Read-only lookup for the freshest snapshot matching a canonical `repoRoot`
+   * (e.g. when a `<linkfile>` alias or subdir queries Git History while the
+   * active mirror subscription is keyed under the owning `<project>` root or
+   * another sibling subdir).
+   */
+  getLatestForRepoRoot(rawRepoRoot: string | null | undefined): MirrorState | null {
+    if (!rawRepoRoot) return null
+    const direct = this.latest.get(canonicalise(rawRepoRoot))
+    if (direct) return direct
+    const targetKey = normaliseMirrorRepoRootKey(rawRepoRoot)
+    let best: MirrorState | null = null
+    for (const state of this.latest.values()) {
+      if (!state.repoRoot) continue
+      if (normaliseMirrorRepoRootKey(state.repoRoot) !== targetKey) continue
+      if (!best || state.capturedAt > best.capturedAt) {
+        best = state
+      }
+    }
+    return best
   }
 
   /** Register a listener for mirror-update events. Returns dispose fn. */

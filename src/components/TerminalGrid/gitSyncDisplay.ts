@@ -215,13 +215,14 @@ export function bucketSyncAge(ageMs: number): SyncAgeBucket {
 export const SYNC_FAILURE_HINT_MS = 15_000
 
 /** Failure classes a manual fetch reports back (mirrors the main-side classifier). */
-export type SyncFailureKind = 'timeout' | 'auth' | 'no-remote' | 'network' | 'other'
+export type SyncFailureKind = 'timeout' | 'auth' | 'no-remote' | 'network' | 'dubious-ownership' | 'other'
 
 const SYNC_FAILURE_MESSAGE_KEYS: Record<SyncFailureKind, TranslationKey> = {
   timeout: 'terminalGrid.syncFailed.timeout',
   network: 'terminalGrid.syncFailed.network',
   auth: 'terminalGrid.syncFailed.auth',
   'no-remote': 'terminalGrid.syncFailed.noRemote',
+  'dubious-ownership': 'terminalGrid.syncFailed.dubiousOwnership',
   other: 'terminalGrid.syncFailed.other'
 }
 

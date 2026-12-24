@@ -30,8 +30,10 @@ import {
   formatStatGateEntryToken,
   hasConcurrentRepoMutation,
   isBackgroundHeartbeatReconcileReason,
+  isParsedHeadInvalid,
   normalizeStatGateRepoKey,
   parseHeadRefTarget,
+  probeRepoStatSnapshot,
   toStatGateTriggerFromReconcileReason,
   type ReconcileStatGateTrigger,
   type RepoStatBaseline,
@@ -537,6 +539,35 @@ test('SG-U06: decideReconcileStatGate enforces fullReconcileCeilingMs (GSM-19 sa
   })
   assert.equal(futureIndexMtime.skip, false)
   assert.equal(futureIndexMtime.bypassReason, 'racy-git-index')
+
+  // Sustained SMB server clock skew (+10 s ahead of local clock):
+  // - Immediately after baseline (< 2 s local elapsed) -> still bypasses as racy-git-index.
+  // - Once >= 2 s local wall time has passed with the same unchanged index token -> skips cleanly!
+  const smbSkewImmediate = decideReconcileStatGate({
+    trigger: 'reconcile',
+    watcherHealth: 'healthy',
+    priorState,
+    repoRoot: '/repo/a',
+    baseline: makeBaseline({ lastFullStatusAt: 10_000, snapshot: makeSnapshot({ indexMtimeMs: 25_000 }) }),
+    currentSnapshot: makeSnapshot({ indexMtimeMs: 25_000 }),
+    now: 11_500,
+    platform: 'win32'
+  })
+  assert.equal(smbSkewImmediate.skip, false)
+  assert.equal(smbSkewImmediate.bypassReason, 'racy-git-index')
+
+  const smbSkewSettled = decideReconcileStatGate({
+    trigger: 'reconcile',
+    watcherHealth: 'healthy',
+    priorState,
+    repoRoot: '/repo/a',
+    baseline: makeBaseline({ lastFullStatusAt: 10_000, snapshot: makeSnapshot({ indexMtimeMs: 25_000 }) }),
+    currentSnapshot: makeSnapshot({ indexMtimeMs: 25_000 }),
+    now: 12_500,
+    platform: 'win32'
+  })
+  assert.equal(smbSkewSettled.skip, true)
+  assert.equal(smbSkewSettled.action, 'hit-skip')
 })
 
 test('SG-U07: pre-I/O bypasses perform zero fs.stat() calls', async () => {
@@ -1204,4 +1235,212 @@ test('SG-U13: concurrency & TOCTOU guards — invalidation epoch prevents stale 
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('SG-U14: allowDegradedRemotePolling enables stat-gate skip for remote degraded polling while keeping local default bypass', () => {
+  const baseline = makeBaseline({ lastFullStatusAt: 10_000 })
+  const current = makeSnapshot({ indexMtimeMs: 5_000 })
+  const priorState = makeMirrorState()
+
+  // Default (local): degraded polling and recovering MUST bypass stat-gate.
+  const localPoll = decideReconcileStatGate({
+    trigger: 'polling',
+    watcherHealth: 'degraded-polling',
+    priorState,
+    repoRoot: '/repo/a',
+    baseline,
+    currentSnapshot: current,
+    now: 20_000,
+    platform: 'win32'
+  })
+  assert.equal(localPoll.skip, false)
+  assert.equal(localPoll.action, 'bypass-trigger-not-reconcile')
+  assert.equal(localPoll.bypassReason, 'trigger-not-reconcile')
+
+  const localRecover = decideReconcileStatGate({
+    trigger: 'reconcile',
+    watcherHealth: 'recovering',
+    priorState,
+    repoRoot: '/repo/a',
+    baseline,
+    currentSnapshot: current,
+    now: 20_000,
+    platform: 'win32'
+  })
+  assert.equal(localRecover.skip, false)
+  assert.equal(localRecover.action, 'bypass-watcher-not-healthy')
+
+  // Remote opt-in: unchanged degraded polling tick SKIPS CLI `git status`.
+  const remotePollHit = decideReconcileStatGate({
+    trigger: 'polling',
+    watcherHealth: 'degraded-polling',
+    allowDegradedRemotePolling: true,
+    priorState,
+    repoRoot: '/repo/a',
+    baseline,
+    currentSnapshot: current,
+    now: 20_000,
+    platform: 'win32'
+  })
+  assert.equal(remotePollHit.skip, true)
+  assert.equal(remotePollHit.action, 'hit-skip')
+
+  const remoteRecoverHit = decideReconcileStatGate({
+    trigger: 'reconcile',
+    watcherHealth: 'recovering',
+    allowDegradedRemotePolling: true,
+    priorState,
+    repoRoot: '/repo/a',
+    baseline,
+    currentSnapshot: current,
+    now: 20_000,
+    platform: 'win32'
+  })
+  assert.equal(remoteRecoverHit.skip, true)
+  assert.equal(remoteRecoverHit.action, 'hit-skip')
+
+  // Manual refresh STILL bypasses even with allowDegradedRemotePolling: true.
+  const remoteManual = decideReconcileStatGate({
+    trigger: 'manual',
+    watcherHealth: 'degraded-polling',
+    allowDegradedRemotePolling: true,
+    priorState,
+    repoRoot: '/repo/a',
+    baseline,
+    currentSnapshot: current,
+    now: 20_000,
+    platform: 'win32'
+  })
+  assert.equal(remoteManual.skip, false)
+  assert.equal(remoteManual.action, 'bypass-trigger-not-reconcile')
+})
+
+test('SG-U15: remote SMB HEAD split-brain quiet backoff skips periodic probes with zero FS I/O until deadline expires', async () => {
+  // 1. Pure `isParsedHeadInvalid` classification
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('ref: refs/heads/main\n')), false)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('1111111111111111111111111111111111111111\n')), false)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('ref: refs/heads/.invalid\n')), false)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget(null)), true)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('')), true)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('ref: refs/heads/../../escape\n')), true)
+  assert.equal(isParsedHeadInvalid(parseHeadRefTarget('corrupt-head-bytes')), true)
+
+  // 2. `probeRepoStatSnapshot` flags `headInvalid: true` when `.git/HEAD` is unreadable/corrupt
+  const invalidSnap = await probeRepoStatSnapshot({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trackedFiles: [],
+    trackedParentDirs: [],
+    platform: 'win32',
+    fsDeps: {
+      statPath: async (p) => (p.endsWith('.gitmodules') ? null : { mtimeNs: 5_000_000_000n, size: 64n, mode: 33188n, kind: 'file' }),
+      lstatPath: async () => null,
+      readTextFile: async () => null
+    }
+  })
+  assert.equal(invalidSnap.headInvalid, true)
+
+  const validSnap = await probeRepoStatSnapshot({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trackedFiles: [],
+    trackedParentDirs: [],
+    platform: 'win32',
+    fsDeps: {
+      statPath: async (p) => (p.endsWith('.gitmodules') ? null : { mtimeNs: 5_000_000_000n, size: 64n, mode: 33188n, kind: 'file' }),
+      lstatPath: async () => null,
+      readTextFile: async (p) => (p.endsWith('HEAD') ? 'ref: refs/heads/main\n' : null)
+    }
+  })
+  assert.equal(validSnap.headInvalid, false)
+
+  // 3. During active quiet window (`now < quietUntilMs`), periodic reconcile/polling skips with ZERO FS calls
+  //    even when baseline was cleared and watcher is `degraded-polling`.
+  let fsCallCount = 0
+  let clock = 100_000
+  const quietUntil = clock + 13_000
+  const gate = new MirrorReconcileStatGate({
+    now: () => clock,
+    platform: 'win32',
+    fsDeps: {
+      statPath: async () => {
+        fsCallCount += 1
+        return null
+      },
+      lstatPath: async () => {
+        fsCallCount += 1
+        return null
+      },
+      readTextFile: async () => {
+        fsCallCount += 1
+        return null
+      }
+    }
+  })
+  const priorState = makeMirrorState({ cwd: 'Z:/ws/repo', repoRoot: 'Z:/ws/repo' })
+
+  const quietReconcile = await gate.evaluate({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trigger: 'reconcile',
+    watcherHealth: 'degraded-polling',
+    allowDegradedRemotePolling: true,
+    remoteHeadSplitBrainQuietUntilMs: quietUntil,
+    priorState
+  })
+  assert.equal(quietReconcile.skip, true)
+  assert.equal(quietReconcile.action, 'hit-skip')
+  assert.equal(quietReconcile.statCount, 0)
+  assert.equal(fsCallCount, 0)
+
+  const quietPolling = await gate.evaluate({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trigger: 'polling',
+    watcherHealth: 'degraded-polling',
+    allowDegradedRemotePolling: true,
+    remoteHeadSplitBrainQuietUntilMs: quietUntil,
+    priorState
+  })
+  assert.equal(quietPolling.skip, true)
+  assert.equal(quietPolling.statCount, 0)
+  assert.equal(fsCallCount, 0)
+
+  // Explicit force or manual trigger MUST bypass the quiet window immediately
+  const forcedDuringQuiet = await gate.evaluate({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trigger: 'reconcile',
+    force: true,
+    watcherHealth: 'degraded-polling',
+    remoteHeadSplitBrainQuietUntilMs: quietUntil,
+    priorState
+  })
+  assert.equal(forcedDuringQuiet.skip, false)
+  assert.equal(forcedDuringQuiet.bypassReason, 'forced')
+
+  const manualDuringQuiet = await gate.evaluate({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trigger: 'manual',
+    watcherHealth: 'degraded-polling',
+    remoteHeadSplitBrainQuietUntilMs: quietUntil,
+    priorState
+  })
+  assert.equal(manualDuringQuiet.skip, false)
+  assert.equal(manualDuringQuiet.bypassReason, 'trigger-not-reconcile')
+
+  // Once the 13 s quiet window expires (`now >= quietUntil`), periodic reconcile resumes probing
+  clock = quietUntil
+  const afterQuiet = await gate.evaluate({
+    repoRoot: 'Z:/ws/repo',
+    gitDir: 'Z:/ws/repo/.git',
+    trigger: 'reconcile',
+    watcherHealth: 'degraded-polling',
+    allowDegradedRemotePolling: true,
+    remoteHeadSplitBrainQuietUntilMs: quietUntil,
+    priorState
+  })
+  assert.equal(afterQuiet.skip, false)
+  assert.equal(afterQuiet.bypassReason, 'no-baseline')
 })

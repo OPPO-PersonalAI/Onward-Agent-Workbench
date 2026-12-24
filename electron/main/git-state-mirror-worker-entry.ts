@@ -29,14 +29,21 @@ import { isWatchReply } from './watcher-rpc'
 
 import {
   beginMirrorRecompute,
+  buildCrossRepoWatcherIgnoreGlobs,
   classifyEventPath,
   completeMirrorAttach,
+  computeMirrorDelta,
   computeMirrorWatcherBackoffMs,
+  computeMirrorWatcherDegradedPollIntervalMs,
+  computeRemoteHeadSplitBrainBackoffMs,
+  computeRemoteStatusTimeoutBackoffMs,
   createMirrorWorkerEntry,
   finishMirrorRecomputeIfCurrent,
+  getRemainingRemoteHeadQuietBackoffMs,
+  getRemainingRemoteStatusTimeoutBackoffMs,
   hardenReadonlyGitEnv,
   isMirrorWatcherPathMissingError,
-  MIRROR_WATCHER_DEGRADED_POLLING_INTERVAL_MS,
+  isRemoteHeadSplitBrainSignal,
   MIRROR_WATCHER_IGNORE,
   MIRROR_WATCHER_POLLING_FAILURE_THRESHOLD,
   MIRROR_WATCHER_SUSPENDED_PROBE_INTERVAL_MS,
@@ -45,7 +52,8 @@ import {
   requestMirrorDetach,
   resolveMirrorWatcherRoot,
   shouldReattachWatcherAfterRecompute,
-  type MirrorWorkerEntryCore
+  type MirrorWorkerEntryCore,
+  type RemoteStatusTimeoutTier
 } from './git-state-mirror-worker-core'
 import { buildMirrorChangeFingerprintFromParsed } from './git-state-mirror-change-fingerprint'
 import { GitStateMirrorFileBodyReader } from './git-state-mirror-file-body-reader'
@@ -58,8 +66,44 @@ import {
 } from './git-state-mirror-stat-gate'
 import { GitRepoMetaCache } from './git-repo-meta-cache'
 import { discoverGitRepoFs } from './git-repo-discover-fs'
+import { readGitRefsFs } from './git-refs-reader-fs'
 import { GitFastStatusEngine } from './git-fast-status-engine'
-import type { StatusComputeTrigger } from './git-status-engine-types'
+import { extractGitSubcommand } from './git-exec-subcommand'
+import {
+  buildHardenedReadOnlyGitArgs,
+  buildPreappliedDubiousReadOnlyArgs,
+  DubiousOwnershipFallbackTracker,
+  extractDubiousOwnershipPath,
+  extractLeadingGitCPath,
+  formatGitExecError,
+  isDubiousOwnershipError,
+  isGitDiffNotARepoError,
+  isReadOnlyDiffGitSubcommand,
+  isReadOnlyGitSubcommand
+} from '../shared/git-safe-directory'
+import {
+  applyWindowsSmbReadOnlyWorktreeArgs,
+  GIT_STATUS_LARGE_REMOTE_TIMEOUT_MS,
+  isRemoteNetworkPath,
+  preserveWindowsMappedDrivePrefix,
+  resolveGitStatusStrategyForRepo,
+  resolveWindowsSmbUncPath,
+  warmRemoteNetworkDriveCache
+} from './git-smb-compat'
+import {
+  getWindowsSmbRepoCrossExcludeSpecs,
+  getWindowsSmbRepoCrossLinkfileExcludes,
+  resolveWindowsSmbRepoLinkfileTarget
+} from './git-smb-repo-linkfile'
+import { appendGitStatusExcludePathspecs } from '../shared/repo-manifest-linkfile'
+import {
+  buildFastMetaMirrorState,
+  RepoRootStatusCoalescer,
+  shouldEmitFastMetaPhase1,
+  type MirrorRecomputeReason
+} from './git-state-mirror-fast-meta'
+import type { StatusComputeResult, StatusComputeTrigger } from './git-status-engine-types'
+import type { MirrorChangeFingerprintResult } from './git-state-mirror-change-fingerprint'
 import {
   GitReconcileScheduler,
   RECONCILE_FOCUSED_INTERVAL_MS,
@@ -75,6 +119,8 @@ import { buildGitStatusPorcelainArgs } from './git-status-args'
 import { gitignoreToWatchIgnoreGlobs } from './git-gitignore-watch-globs'
 import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
+
+void warmRemoteNetworkDriveCache()
 import { MirrorRecomputeGovernor, type RecomputeAdmitKind } from './git-state-mirror-recompute-governor'
 import { classifyRepoProbeError, repoProbeBackoffTtlMs, type RepoProbeState } from './git-meta-cache-policy'
 
@@ -164,6 +210,79 @@ interface MirrorWatcherGroup {
 
 const watcherGroups = new Map<string, MirrorWatcherGroup>()
 const entryToGroupKey = new Map<string, string>()
+// Per-repo remote SMB `.git/HEAD` split-brain quiet backoff deadlines (epoch ms).
+// While `Date.now() < deadline`, periodic background reconcile/polling skips
+// touching `.git/HEAD` so Windows SMB2's 10 s metadata cache expires cleanly.
+const remoteHeadQuietUntilByRepo = new Map<string, number>()
+
+interface RemoteStatusTimeoutBackoffState {
+  consecutiveTimeouts: number
+  untilMs: number
+  tier: RemoteStatusTimeoutTier
+}
+
+// Per-repo remote status timeout backoff (60 s -> 180 s -> 300 s capped).
+// Breaks timeout storms on mega-remote repos (e.g. 65 MiB index over SMB) for
+// background reconcile/polling while keeping Fast-Meta (`repoName` + `branch`)
+// intact. Explicit user refreshes (`focus-resync` / `revalidate`) clear it.
+const remoteStatusTimeoutBackoffByRepo = new Map<string, RemoteStatusTimeoutBackoffState>()
+const lastRemoteStatusTierByRepo = new Map<string, RemoteStatusTimeoutTier>()
+
+function recordRemoteStatusTimeoutBackoff(
+  repoRoot: string,
+  nowMs: number
+): { consecutiveTimeouts: number; backoffMs: number; tier: RemoteStatusTimeoutTier } | null {
+  if (!isRemoteNetworkPath(repoRoot)) return null
+  const repoRootKey = normaliseMirrorRepoRootKey(repoRoot)
+  const prev = remoteStatusTimeoutBackoffByRepo.get(repoRootKey)
+  const consecutiveTimeouts = (prev?.consecutiveTimeouts ?? 0) + 1
+  const tier = lastRemoteStatusTierByRepo.get(repoRootKey) ?? prev?.tier ?? 'default'
+  const backoffMs = computeRemoteStatusTimeoutBackoffMs(consecutiveTimeouts, tier, { isRemote: true })
+  if (backoffMs <= 0) return null
+  remoteStatusTimeoutBackoffByRepo.set(repoRootKey, {
+    consecutiveTimeouts,
+    untilMs: nowMs + backoffMs,
+    tier
+  })
+  performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECONCILE_BACKOFF, {
+    repoRoot,
+    reason: 'remote-status-timeout',
+    tier,
+    consecutiveTimeouts,
+    backoffMs
+  })
+  return { consecutiveTimeouts, backoffMs, tier }
+}
+
+function enterRemoteHeadSplitBrainQuietBackoff(
+  cwd: string,
+  repoRoot: string,
+  nowMs: number,
+  source: 'stat-gate' | 'recompute',
+  details: Record<string, unknown> = {}
+): number {
+  const isRemote = isRemoteNetworkPath(repoRoot)
+  const quietBackoffMs = computeRemoteHeadSplitBrainBackoffMs({
+    isRemote,
+    splitBrainDetected: true
+  })
+  if (quietBackoffMs <= 0) return 0
+  const repoRootKey = normaliseMirrorRepoRootKey(repoRoot)
+  const quietUntilMs = nowMs + quietBackoffMs
+  remoteHeadQuietUntilByRepo.set(repoRootKey, quietUntilMs)
+  reconcileStatGate.clear(repoRoot)
+  fastStatusEngine.clear(repoRoot)
+  void headFileBodyReader.disposeRepo(repoRoot)
+  performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECONCILE_BACKOFF, {
+    repoRoot,
+    reason: 'remote-head-split-brain',
+    source,
+    quietBackoffMs,
+    ...details
+  })
+  emit({ kind: 'remote-head-split-brain', cwd, repoRoot, quietBackoffMs })
+  return quietBackoffMs
+}
 
 // Proxy ownership accounting. No watcher.node code runs in this environment.
 let activeWatcherSubscriptions = 0
@@ -366,7 +485,7 @@ async function resolveGitExecutable(): Promise<string | null> {
     }
   }
   try {
-    await execFileAsync('git', ['--version'], { timeout: EXEC_TIMEOUT_MS, env: getExecEnv() })
+    await execFileAsync('git', ['--version'], { timeout: EXEC_TIMEOUT_MS, env: getExecEnv(), windowsHide: true })
     cachedGitExecutable = 'git'
     return cachedGitExecutable
   } catch {
@@ -375,16 +494,140 @@ async function resolveGitExecutable(): Promise<string | null> {
   }
 }
 
-async function spawnGit(args: string[], cwd: string, maxBuffer = MAX_STATUS_OUTPUT): Promise<string> {
+const MAX_WORKER_DUBIOUS_ROOTS = 256
+const workerDubiousOwnershipTracker = new DubiousOwnershipFallbackTracker({
+  maxEntries: MAX_WORKER_DUBIOUS_ROOTS
+})
+
+function recordWorkerDubiousOwnership(
+  rawRoot: string,
+  aliases: readonly (string | null | undefined)[] = []
+): void {
+  workerDubiousOwnershipTracker.record(rawRoot, [
+    ...aliases,
+    resolveWindowsSmbUncPath(rawRoot)
+  ])
+}
+
+function clearWorkerDubiousOwnership(rawRoot: string): void {
+  workerDubiousOwnershipTracker.clearByTarget(rawRoot, [
+    resolveWindowsSmbUncPath(rawRoot)
+  ])
+}
+
+function isWorkerDubiousOwnershipRepo(repoRoot: string): boolean {
+  return workerDubiousOwnershipTracker.has(repoRoot, [
+    resolveWindowsSmbUncPath(repoRoot)
+  ])
+}
+
+function isWorkerGitTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const err = error as { killed?: boolean; signal?: string | null; code?: string | number | null }
+  return classifyRepoProbeError(err) === 'timeout' || err.code === 'ETIMEDOUT'
+}
+
+async function spawnGit(
+  args: string[],
+  cwd: string,
+  maxBuffer = MAX_STATUS_OUTPUT,
+  timeoutMs = EXEC_TIMEOUT_MS
+): Promise<string> {
   const exe = await resolveGitExecutable()
   if (!exe) throw new Error('git executable not found')
-  const { stdout } = await execFileAsync(exe, args, {
-    cwd,
-    timeout: EXEC_TIMEOUT_MS,
-    env: getExecEnv(),
-    maxBuffer
-  })
-  return String(stdout)
+  const dashCPath = extractLeadingGitCPath(args)
+  const targetPath = dashCPath || cwd
+  const smbCompat = applyWindowsSmbReadOnlyWorktreeArgs(args, cwd)
+  const execArgs = smbCompat.args
+  const isReadOnlyGit = isReadOnlyGitSubcommand(execArgs)
+  const isReadOnlyDiff = isReadOnlyDiffGitSubcommand(execArgs)
+  const targetUnc = isReadOnlyGit
+    ? (smbCompat.uncPath ?? resolveWindowsSmbUncPath(targetPath))
+    : smbCompat.uncPath
+  const preappliedReadOnly = isReadOnlyGit
+    ? buildPreappliedDubiousReadOnlyArgs(
+        workerDubiousOwnershipTracker,
+        execArgs,
+        [targetPath, cwd, targetUnc]
+      )
+    : { args: execArgs, preappliedRoot: null }
+  const initialExecArgs = preappliedReadOnly.args
+  try {
+    const { stdout } = await execFileAsync(exe, initialExecArgs, {
+      cwd,
+      timeout: timeoutMs,
+      env: getExecEnv(),
+      maxBuffer,
+      windowsHide: true
+    })
+    if (!preappliedReadOnly.preappliedRoot && isReadOnlyGit) {
+      clearWorkerDubiousOwnership(targetPath)
+    }
+    return String(stdout)
+  } catch (error) {
+    let targetRoot: string | null = null
+    let viaDiffProbe = false
+    if (isDubiousOwnershipError(error) && isReadOnlyGit) {
+      targetRoot = extractDubiousOwnershipPath(error) || targetUnc || targetPath
+    } else if (isReadOnlyDiff && isGitDiffNotARepoError(error, execArgs)) {
+      const probeArgs = dashCPath
+        ? ['-C', dashCPath, 'rev-parse', '--show-toplevel']
+        : ['rev-parse', '--show-toplevel']
+      try {
+        await execFileAsync(exe, probeArgs, {
+          cwd,
+          timeout: EXEC_TIMEOUT_MS,
+          env: getExecEnv(),
+          maxBuffer: 64 * 1024,
+          windowsHide: true
+        })
+      } catch (probeError) {
+        if (isDubiousOwnershipError(probeError)) {
+          viaDiffProbe = true
+          targetRoot = extractDubiousOwnershipPath(probeError) || targetUnc || targetPath
+        }
+      }
+    }
+    if (targetRoot) {
+      let hardenedArgs: string[] | null = null
+      try {
+        hardenedArgs = buildHardenedReadOnlyGitArgs(targetRoot, execArgs)
+      } catch {
+        hardenedArgs = null
+      }
+      if (hardenedArgs) {
+        const subcommand = extractGitSubcommand(execArgs)
+        try {
+          const { stdout } = await execFileAsync(exe, hardenedArgs, {
+            cwd,
+            timeout: timeoutMs,
+            env: getExecEnv(),
+            maxBuffer,
+            windowsHide: true
+          })
+          recordWorkerDubiousOwnership(targetRoot, [targetPath, cwd, targetUnc])
+          performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_DUBIOUS_OWNERSHIP_FALLBACK, {
+            repoRoot: targetRoot.slice(0, 512),
+            subcommand,
+            source: 'worker-spawn',
+            ok: true,
+            ...(viaDiffProbe ? { viaDiffProbe: true } : {})
+          })
+          return String(stdout)
+        } catch (retryError) {
+          performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_DUBIOUS_OWNERSHIP_FALLBACK, {
+            repoRoot: targetRoot.slice(0, 512),
+            subcommand,
+            source: 'worker-spawn',
+            ok: false,
+            ...(viaDiffProbe ? { viaDiffProbe: true } : {})
+          })
+          throw retryError
+        }
+      }
+    }
+    throw error
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +666,8 @@ const headFileBodyReader = new GitStateMirrorFileBodyReader({
     if (
       event.kind === 'batch-spawned' ||
       event.kind === 'cli-fallback' ||
-      event.kind === 'oversize-aborted'
+      event.kind === 'oversize-aborted' ||
+      (event.kind === 'batch-exited' && (event.reason === 'idle-ttl' || event.reason === 'head-missing-recycle'))
     ) {
       performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_FILE_BODY_BATCH, {
         ...event
@@ -437,17 +681,65 @@ const reconcileStatGate = new MirrorReconcileStatGate()
 // Layer 4A: in-process anchored fast-status engine (`ts-fast` + pluggable
 // Phase 4B `gix-sidecar` slot + conservative CLI `git status` fallback).
 const fastStatusEngine = new GitFastStatusEngine({
-  runCliStatus: async (repoRoot) =>
-    await spawnGit(
-      buildGitStatusPorcelainArgs({
-        branch: true,
-        z: true,
-        untracked: 'all',
-        ignoreSubmodules: 'dirty'
-      }),
-      repoRoot
-    )
+  runCliStatus: async (repoRoot, gitDir) => {
+    const [crossRepoExcludes, strategy] = await Promise.all([
+      getWindowsSmbRepoCrossLinkfileExcludes(repoRoot),
+      resolveGitStatusStrategyForRepo({ repoRoot, gitDir })
+    ])
+    if (strategy.isRemote) {
+      lastRemoteStatusTierByRepo.set(normaliseMirrorRepoRootKey(repoRoot), strategy.tier)
+    }
+    if (strategy.tier !== 'default') {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+        repoRoot: repoRoot.slice(0, 512),
+        source: 'mirror-worker',
+        tier: strategy.tier,
+        untrackedMode: strategy.untrackedMode,
+        timeoutMs: strategy.timeoutMs,
+        indexSizeBytes: strategy.indexSizeBytes,
+        retriedAfterTimeout: false
+      })
+    }
+    const buildArgs = (untracked: 'all' | 'normal') =>
+      appendGitStatusExcludePathspecs(
+        buildGitStatusPorcelainArgs({
+          branch: true,
+          z: true,
+          untracked,
+          ignoreSubmodules: 'dirty'
+        }),
+        crossRepoExcludes
+      )
+    try {
+      return await spawnGit(buildArgs(strategy.untrackedMode), repoRoot, MAX_STATUS_OUTPUT, strategy.timeoutMs)
+    } catch (error) {
+      if (isWorkerGitTimeoutError(error) && strategy.isRemote && strategy.untrackedMode === 'all') {
+        const retryTimeoutMs = Math.max(strategy.timeoutMs, GIT_STATUS_LARGE_REMOTE_TIMEOUT_MS)
+        performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+          repoRoot: repoRoot.slice(0, 512),
+          source: 'mirror-worker',
+          tier: strategy.tier,
+          untrackedMode: 'normal',
+          timeoutMs: retryTimeoutMs,
+          indexSizeBytes: strategy.indexSizeBytes,
+          retriedAfterTimeout: true
+        })
+        return await spawnGit(buildArgs('normal'), repoRoot, MAX_STATUS_OUTPUT, retryTimeoutMs)
+      }
+      throw error
+    }
+  }
 })
+// G2-A: single-flight status + fingerprint + refsDigest coalescer keyed by
+// canonical `repoRoot` so concurrent attaches/reconciles for multiple cwds in
+// the same repo execute ONE git status + fingerprint pass and fan out cleanly.
+interface CoalescedRepoStatusOutcome {
+  statusResult: StatusComputeResult
+  changeFingerprint: MirrorChangeFingerprintResult
+  refsDigest: string | undefined
+  dubiousOwnershipReadOnly: boolean
+}
+const repoStatusCoalescer = new RepoRootStatusCoalescer<CoalescedRepoStatusOutcome>()
 
 function resolveStatusEngineTrigger(
   reason: 'attach' | 'watcher' | 'polling' | 'focus-resync' | 'osc-switch' | 'reconcile',
@@ -567,6 +859,14 @@ async function getRepoMeta(cwd: string, options: { force?: boolean } = {}): Prom
         isRepo: true
       })
     }
+    if (discovered.smbLinkfileRemap) {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_SMB_LINKFILE_REMAPPED, {
+        source: 'worker',
+        repoRoot: discovered.repoRoot.slice(0, 512),
+        projectPath: discovered.smbLinkfileRemap.projectPath,
+        remainingSubpathLen: discovered.smbLinkfileRemap.remainingSubpath.length
+      })
+    }
     return {
       isRepo: true,
       repoRoot: discovered.repoRoot,
@@ -576,8 +876,11 @@ async function getRepoMeta(cwd: string, options: { force?: boolean } = {}): Prom
       fromCache: false
     }
   }
+  const remappedForCli = await resolveWindowsSmbRepoLinkfileTarget(cwd)
+  const effectiveCliCwd = remappedForCli?.remappedPath ?? cwd
+  const callerUnc = resolveWindowsSmbUncPath(effectiveCliCwd)
   try {
-    const out = await spawnGit(['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'], cwd)
+    const out = await spawnGit(['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'], effectiveCliCwd)
     const lines = out.trim().split(/\r?\n/)
     const isRepo = lines[0]?.trim() === 'true'
     repoProbeTimeoutBackoff.delete(cwd)
@@ -585,12 +888,29 @@ async function getRepoMeta(cwd: string, options: { force?: boolean } = {}): Prom
       repoMetaCache.delete(cwd)
       return { isRepo: false, repoRoot: null, gitDir: null, probeState: 'not-repo' }
     }
-    const repoRootRaw = lines[1]?.trim() || cwd
+    const repoRootRaw = lines[1]?.trim() || effectiveCliCwd
     const gitDirRaw = lines[2]?.trim() || null
-    const repoRoot = repoRootRaw.replace(/\\/g, '/')
-    const gitDir = gitDirRaw
+    // P1-7 fix: preserve caller's mapped drive letter (`Z:/...`) when CLI
+    // `rev-parse --show-toplevel` returns UNC (`//server/share/...`).
+    const repoRoot = preserveWindowsMappedDrivePrefix(
+      repoRootRaw.replace(/\\/g, '/'),
+      effectiveCliCwd,
+      callerUnc
+    )
+    const resolvedRawGitDir = gitDirRaw
       ? (isAbsolute(gitDirRaw) ? gitDirRaw : resolvePath(repoRootRaw, gitDirRaw)).replace(/\\/g, '/')
       : null
+    const gitDir = resolvedRawGitDir
+      ? preserveWindowsMappedDrivePrefix(resolvedRawGitDir, effectiveCliCwd, callerUnc)
+      : null
+    if (remappedForCli) {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_SMB_LINKFILE_REMAPPED, {
+        source: 'worker-cli',
+        repoRoot: repoRoot.slice(0, 512),
+        projectPath: remappedForCli.linkfile.projectPath,
+        remainingSubpathLen: remappedForCli.remainingSubpath.length
+      })
+    }
     if (gitDir) {
       const populated = await repoMetaCache.populate(cwd, repoRoot, gitDir)
       if (populated) {
@@ -629,6 +949,7 @@ interface ComputeMirrorStateResult {
 async function computeMirrorState(
   cwd: string,
   options: {
+    reason?: MirrorRecomputeReason
     forceMetaProbe?: boolean
     forceRefsDigest?: boolean
     statGateTrigger?: ReconcileStatGateTrigger
@@ -637,6 +958,7 @@ async function computeMirrorState(
     changedPathsHint?: ReadonlyArray<string>
     watcherHealth?: MirrorWatcherHealth
     priorState?: MirrorState | null
+    onFastMeta?: (fastState: MirrorState, durationMs: number) => void
   } = {}
 ): Promise<ComputeMirrorStateResult> {
   const capturedAt = Date.now()
@@ -668,6 +990,50 @@ async function computeMirrorState(
     return parts[parts.length - 1] || null
   })()
 
+  // G2-A Phase 1 (Fast-Meta First): on initial attach / repo switch when no
+  // settled snapshot exists yet for this repoRoot, emit pure-FS identity
+  // (`repoRoot`, `repoName`, `branch`, `status: null`, `statusLoading: true`)
+  // immediately (< 150 ms) before slow `git status` + `change-fingerprint`
+  // executes in Phase 2.
+  if (
+    options.onFastMeta &&
+    options.reason &&
+    shouldEmitFastMetaPhase1({
+      priorState: options.priorState,
+      nextRepoRoot: meta.repoRoot,
+      reason: options.reason
+    })
+  ) {
+    let fastBranch: string | null = null
+    let fastIsDetached: boolean | undefined
+    let fastBranchOid: string | null = null
+    try {
+      const effectiveGitDir = meta.gitDir ?? join(meta.repoRoot, '.git').replace(/\\/g, '/')
+      const refs = await readGitRefsFs({
+        repoRoot: meta.repoRoot,
+        gitDir: effectiveGitDir,
+        commonDir: meta.commonDir ?? undefined
+      })
+      fastBranch = refs.branch
+      fastIsDetached = refs.isDetached
+      fastBranchOid = refs.branchOid ?? null
+    } catch {
+      // Best-effort pure-FS refs read; repoRoot/repoName still emit immediately.
+    }
+    const fastMetaNow = Date.now()
+    const fastState = buildFastMetaMirrorState({
+      cwd,
+      repoRoot: meta.repoRoot,
+      repoName,
+      branch: fastBranch,
+      isDetached: fastIsDetached,
+      branchOid: fastBranchOid,
+      capturedAt: fastMetaNow,
+      generation
+    })
+    options.onFastMeta(fastState, Math.max(0, fastMetaNow - capturedAt))
+  }
+
   // Layer 3B: evaluate zero-spawn stat-gate BEFORE running status.
   // Only periodic background `reconcile` ticks on healthy idle repos may skip;
   // all other triggers / unhealthy watchers / forced refreshes short-circuit
@@ -676,6 +1042,14 @@ async function computeMirrorState(
   const statGateTrigger = options.statGateTrigger ?? 'manual'
   const statusTrigger = options.statusTrigger ?? 'reconcile'
   const watcherHealth = options.watcherHealth ?? 'idle'
+  const isRemoteRepo = isRemoteNetworkPath(meta.repoRoot)
+  const repoRootKey = normaliseMirrorRepoRootKey(meta.repoRoot)
+  const remoteHeadQuietUntilMs = isRemoteRepo
+    ? (remoteHeadQuietUntilByRepo.get(repoRootKey) ?? null)
+    : null
+  const allowDegradedRemotePolling =
+    isRemoteRepo &&
+    (watcherHealth === 'degraded-polling' || watcherHealth === 'recovering')
   let statGateEpoch: number | undefined
   let preSnapshot: Awaited<ReturnType<typeof reconcileStatGate.capturePreSnapshot>> = null
   if (meta.gitDir) {
@@ -685,6 +1059,8 @@ async function computeMirrorState(
       gitDir: meta.gitDir,
       trigger: statGateTrigger,
       watcherHealth,
+      allowDegradedRemotePolling,
+      remoteHeadSplitBrainQuietUntilMs: remoteHeadQuietUntilMs,
       priorState: options.priorState,
       force: Boolean(options.forceMetaProbe) || Boolean(options.forceRefsDigest) || !meta.fromCache
     })
@@ -716,6 +1092,26 @@ async function computeMirrorState(
       })
       return { skipped: true, state: options.priorState }
     }
+    // Remote SMB `.git/HEAD` split-brain fast-break: if stat-gate observed an
+    // unreadable/invalid `.git/HEAD` (`activeRefPath === null`) while a valid
+    // branch already existed, immediately enter the 13 s quiet backoff window
+    // instead of spawning CLI `git status` and re-pinning the 10 s SMB cache.
+    if (
+      isRemoteHeadSplitBrainSignal({
+        isRemote: isRemoteRepo,
+        statGateHeadInvalid: Boolean(gateDecision.snapshot?.headInvalid),
+        hasKnownBranch: Boolean(options.priorState?.branch)
+      }) &&
+      (statGateTrigger === 'reconcile' || statGateTrigger === 'polling') &&
+      !Boolean(options.forceMetaProbe || options.forceRefsDigest) &&
+      options.priorState
+    ) {
+      enterRemoteHeadSplitBrainQuietBackoff(cwd, meta.repoRoot, Date.now(), 'stat-gate', {
+        statGateHeadInvalid: true,
+        trigger: statGateTrigger
+      })
+      return { skipped: true, state: options.priorState }
+    }
     preSnapshot =
       gateDecision.snapshot ??
       (await reconcileStatGate.capturePreSnapshot({
@@ -725,84 +1121,139 @@ async function computeMirrorState(
   }
 
   try {
-    // Layer 4A: evaluate status via in-process `GitFastStatusEngine` (0-spawn
-    // `ts-fast` for tracked edits & clean/dirty reconciles, optional Phase 4B
-    // `gix-sidecar`, or conservative CLI `git status --porcelain=2 --branch -z
-    // --untracked-files=all --ignore-submodules=dirty` fallback).
-    const effectiveGitDir = meta.gitDir ?? join(meta.repoRoot, '.git').replace(/\\/g, '/')
-    const statusResult = await fastStatusEngine.computeStatus({
-      cwd,
-      repoRoot: meta.repoRoot,
-      gitDir: effectiveGitDir,
-      commonDir: meta.commonDir ?? undefined,
-      trigger: statusTrigger,
-      forceCli: Boolean(options.forceCliStatus),
-      changedPathsHint: options.changedPathsHint
-    })
-    performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_STATUS_ENGINE, {
-      repoRoot: meta.repoRoot,
-      engine: statusResult.engine,
-      spawned: statusResult.spawned,
-      fallbackReason: statusResult.fallbackReason ?? null,
-      reason: statusTrigger,
-      durationMs: statusResult.durationMs
-    })
-    const parsed = statusResult.parsed
-    const changeFingerprint = await buildMirrorChangeFingerprintFromParsed(meta.repoRoot, parsed, {
-      stagedOids: statusResult.stagedOids
-    })
-    performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_CHANGE_FINGERPRINT, {
-      repoRoot: meta.repoRoot,
-      fileCount: changeFingerprint.fileCount,
-      statCount: changeFingerprint.statCount,
-      missingCount: changeFingerprint.missingCount,
-      durationMs: changeFingerprint.durationMs
-    })
-    // Spawn-free ref digest (sibling freshness signal to branchOid). Large-ref
-    // repos (> 200 loose refs) reuse the cached digest on idle heartbeats after
-    // cheap packed-refs + directory mtime checks and recompute immediately on
-    // refs watcher events, branchOid moves, forced refreshes, or 30 s fallback.
-    let refsDigest: string | undefined
-    if (meta.gitDir) {
-      const digestOutcome = await refsDigestCache.resolve({
-        gitDir: meta.gitDir,
-        branchOid: parsed.branchOid ?? null,
-        force: Boolean(options.forceRefsDigest)
-      })
-      refsDigest = digestOutcome.digest
-      if (
-        digestOutcome.enteredLargeMode ||
-        (!digestOutcome.cacheHit && digestOutcome.reason !== 'small-repo' && digestOutcome.reason !== 'cold')
-      ) {
-        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REFS_DIGEST_CACHE, {
-          repoRoot: meta.repoRoot,
-          action: digestOutcome.enteredLargeMode ? 'entered-large-mode' : 'recomputed',
-          reason: digestOutcome.reason,
-          refCount: digestOutcome.refCount,
-          looseRefCount: digestOutcome.looseRefCount,
-          durationMs: digestOutcome.durationMs
+    // Layer 4A + G2-A single-flight coalescing by canonical `repoRoot`:
+    // evaluate status + change-fingerprint + refsDigest ONCE across concurrent
+    // subscribed cwds resolving to the same repoRoot, fanning out cleanly.
+    const repoRoot = meta.repoRoot
+    const effectiveGitDir = meta.gitDir ?? join(repoRoot, '.git').replace(/\\/g, '/')
+    const coalescedRun = await repoStatusCoalescer.run(
+      {
+        repoRoot,
+        forceCliStatus: Boolean(options.forceCliStatus),
+        forceRefsDigest: Boolean(options.forceRefsDigest),
+        changedPathsHint: options.changedPathsHint
+      },
+      async () => {
+        const statusResult = await fastStatusEngine.computeStatus({
+          cwd,
+          repoRoot,
+          gitDir: effectiveGitDir,
+          commonDir: meta.commonDir ?? undefined,
+          trigger: statusTrigger,
+          forceCli: Boolean(options.forceCliStatus),
+          changedPathsHint: options.changedPathsHint
         })
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_STATUS_ENGINE, {
+          repoRoot,
+          engine: statusResult.engine,
+          spawned: statusResult.spawned,
+          fallbackReason: statusResult.fallbackReason ?? null,
+          reason: statusTrigger,
+          durationMs: statusResult.durationMs
+        })
+        const parsed = statusResult.parsed
+        const changeFingerprint = await buildMirrorChangeFingerprintFromParsed(repoRoot, parsed, {
+          stagedOids: statusResult.stagedOids
+        })
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_CHANGE_FINGERPRINT, {
+          repoRoot,
+          fileCount: changeFingerprint.fileCount,
+          statCount: changeFingerprint.statCount,
+          missingCount: changeFingerprint.missingCount,
+          durationMs: changeFingerprint.durationMs,
+          ...(changeFingerprint.untrackedStatCapped
+            ? {
+                untrackedStatCapped: true,
+                skippedUntrackedStatCount: changeFingerprint.skippedUntrackedStatCount ?? 0
+              }
+            : {})
+        })
+        // Spawn-free ref digest (sibling freshness signal to branchOid). Large-ref
+        // repos (> 200 loose refs) reuse the cached digest on idle heartbeats after
+        // cheap packed-refs + directory mtime checks and recompute immediately on
+        // refs watcher events, branchOid moves, forced refreshes, or 30 s fallback.
+        let refsDigest: string | undefined
+        if (meta.gitDir) {
+          const digestOutcome = await refsDigestCache.resolve({
+            gitDir: meta.gitDir,
+            branchOid: parsed.branchOid ?? null,
+            force: Boolean(options.forceRefsDigest)
+          })
+          refsDigest = digestOutcome.digest
+          if (
+            digestOutcome.enteredLargeMode ||
+            (!digestOutcome.cacheHit && digestOutcome.reason !== 'small-repo' && digestOutcome.reason !== 'cold')
+          ) {
+            performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REFS_DIGEST_CACHE, {
+              repoRoot,
+              action: digestOutcome.enteredLargeMode ? 'entered-large-mode' : 'recomputed',
+              reason: digestOutcome.reason,
+              refCount: digestOutcome.refCount,
+              looseRefCount: digestOutcome.looseRefCount,
+              durationMs: digestOutcome.durationMs
+            })
+          }
+        }
+        return {
+          statusResult,
+          changeFingerprint,
+          refsDigest,
+          dubiousOwnershipReadOnly: isWorkerDubiousOwnershipRepo(repoRoot)
+        }
       }
+    )
+
+    if (coalescedRun.coalesced) {
+      performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECOMPUTE_COALESCED, {
+        cwd,
+        repoRoot,
+        reason: options.reason ?? statusTrigger,
+        waitedMs: coalescedRun.waitedMs
+      })
     }
+
+    const { statusResult, changeFingerprint, refsDigest, dubiousOwnershipReadOnly } = coalescedRun.result
+    const parsed = statusResult.parsed
     const nextState: MirrorState = {
       cwd,
-      repoRoot: meta.repoRoot,
+      repoRoot,
       repoName,
       branch: parsed.branch,
+      ...(parsed.isDetached !== undefined ? { isDetached: parsed.isDetached } : {}),
       branchOid: parsed.branchOid ?? undefined,
       refsDigest,
       ahead: parsed.ahead,
       behind: parsed.behind,
+      dubiousOwnershipReadOnly: dubiousOwnershipReadOnly || undefined,
       status: parsed.status,
-      files: parsed.files,
-      capturedAt,
+      statusLoading: false,
+      files: coalescedRun.coalesced ? parsed.files.map((file) => ({ ...file })) : parsed.files,
+      capturedAt: Date.now(),
       changeFingerprint: changeFingerprint.fingerprint,
       generation,
       repoProbe: 'ok'
     }
-    if (meta.gitDir) {
+    const splitBrainDetected = isRemoteHeadSplitBrainSignal({
+      isRemote: isRemoteRepo,
+      refsReadError: Boolean(statusResult.invalidHeadDetected),
+      statGateHeadInvalid: Boolean(preSnapshot?.headInvalid),
+      hasKnownBranch: Boolean(options.priorState?.branch || parsed.branch)
+    })
+    if (isRemoteRepo) {
+      remoteStatusTimeoutBackoffByRepo.delete(repoRootKey)
+    }
+    if (splitBrainDetected) {
+      enterRemoteHeadSplitBrainQuietBackoff(cwd, repoRoot, Date.now(), 'recompute', {
+        refsReadError: Boolean(statusResult.invalidHeadDetected),
+        statGateHeadInvalid: Boolean(preSnapshot?.headInvalid),
+        fallbackReason: statusResult.fallbackReason ?? null
+      })
+    } else if (isRemoteRepo && remoteHeadQuietUntilMs !== null && Date.now() >= remoteHeadQuietUntilMs) {
+      remoteHeadQuietUntilByRepo.delete(repoRootKey)
+    }
+    if (meta.gitDir && !coalescedRun.coalesced && !splitBrainDetected) {
       const baselineResult = await reconcileStatGate.recordBaseline({
-        repoRoot: meta.repoRoot,
+        repoRoot,
         gitDir: meta.gitDir,
         state: nextState,
         startedAt: capturedAt,
@@ -814,7 +1265,7 @@ async function computeMirrorState(
         (baselineResult.reason === 'concurrent-mutation' || baselineResult.reason === 'invalidated-in-flight')
       ) {
         performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_RECONCILE_STAT_GATE, {
-          repoRoot: meta.repoRoot,
+          repoRoot,
           action: `baseline-${baselineResult.reason}`,
           bypassReason: baselineResult.reason,
           changedComponent: baselineResult.changedComponent,
@@ -828,9 +1279,34 @@ async function computeMirrorState(
   } catch (error) {
     reconcileStatGate.clear(meta.repoRoot)
     fastStatusEngine.clear(meta.repoRoot)
+    // Preserve pure-FS branch identity even when CLI status fails (e.g. slow
+    // or restricted volume) so the terminal branch pill never blanks out.
+    let fallbackBranch: string | null = null
+    let fallbackIsDetached: boolean | undefined
+    let fallbackBranchOid: string | undefined
+    try {
+      const effectiveGitDir = meta.gitDir ?? join(meta.repoRoot, '.git').replace(/\\/g, '/')
+      const refs = await readGitRefsFs({
+        repoRoot: meta.repoRoot,
+        gitDir: effectiveGitDir,
+        commonDir: meta.commonDir ?? undefined
+      })
+      fallbackBranch = refs.branch
+      fallbackIsDetached = refs.isDetached
+      fallbackBranchOid = refs.branchOid ?? undefined
+    } catch {
+      // Pure-FS refs read is best-effort on the error path.
+    }
+    const dubiousFallback = isDubiousOwnershipError(error) || isWorkerDubiousOwnershipRepo(meta.repoRoot)
+    const timedOut = isWorkerGitTimeoutError(error)
+    const timeoutBackoff = timedOut && isRemoteRepo
+      ? recordRemoteStatusTimeoutBackoff(meta.repoRoot, Date.now())
+      : null
     log('warn', 'git status failed; emitting unknown state', {
       cwd,
-      error: error instanceof Error ? error.message : String(error)
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(timeoutBackoff ? { backoffMs: timeoutBackoff.backoffMs, consecutiveTimeouts: timeoutBackoff.consecutiveTimeouts } : {}),
+      error: formatGitExecError(error, EXEC_TIMEOUT_MS) || String(error)
     })
     return {
       skipped: false,
@@ -838,8 +1314,12 @@ async function computeMirrorState(
         cwd,
         repoRoot: meta.repoRoot,
         repoName,
-        branch: null,
+        branch: fallbackBranch,
+        ...(fallbackIsDetached !== undefined ? { isDetached: fallbackIsDetached } : {}),
+        branchOid: fallbackBranchOid,
+        dubiousOwnershipReadOnly: dubiousFallback || undefined,
         status: 'unknown',
+        statusLoading: false,
         files: [],
         capturedAt,
         changeFingerprint: 'unknown',
@@ -947,6 +1427,7 @@ async function runRecompute(
   const watcherHealth = options.watcherHealth ?? entry.watcherHealth
   try {
     computeResult = await computeMirrorState(entry.cwd, {
+      reason,
       forceMetaProbe,
       forceRefsDigest,
       statGateTrigger,
@@ -954,7 +1435,24 @@ async function runRecompute(
       forceCliStatus,
       changedPathsHint: options.changedPathsHint,
       watcherHealth,
-      priorState: entry.state
+      priorState: entry.state,
+      onFastMeta: (fastState, fastMetaDurationMs) => {
+        if (shuttingDown || entry.detachRequested || generation !== entry.recomputeGeneration) {
+          return
+        }
+        const fastDelta = computeMirrorDelta(entry.state, fastState)
+        entry.state = fastState
+        if (Object.keys(fastDelta).length <= 1) return
+        performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_FAST_META_EMITTED, {
+          cwd: entry.cwd,
+          repoRoot: fastState.repoRoot,
+          repoName: fastState.repoName,
+          branch: fastState.branch,
+          reason,
+          durationMs: fastMetaDurationMs
+        })
+        emit({ kind: 'mirror-update', cwd: entry.cwd, state: fastState, delta: fastDelta })
+      }
     })
   } catch (error) {
     log('error', 'computeMirrorState threw', {
@@ -1029,6 +1527,13 @@ async function runRecompute(
       branchOid: next.branchOid ?? null
     })
   }
+  if (
+    next.repoRoot &&
+    (delta.branchOid !== undefined || delta.refsDigest !== undefined || delta.branch !== undefined) &&
+    isRemoteNetworkPath(next.repoRoot)
+  ) {
+    void headFileBodyReader.disposeRepo(next.repoRoot)
+  }
   emit({ kind: 'mirror-update', cwd: entry.cwd, state: next, delta })
   return true
 }
@@ -1100,6 +1605,9 @@ function clearGroupProbeTimer(group: MirrorWatcherGroup): void {
 }
 
 function buildWatcherStatus(group: MirrorWatcherGroup, cwd: string): MirrorWatcherStatus {
+  const pollIntervalMs = group.pollTimer
+    ? computeMirrorWatcherDegradedPollIntervalMs({ isRemote: isRemoteNetworkPath(group.repoRoot) })
+    : null
   return {
     cwd,
     repoRoot: group.repoRoot,
@@ -1108,7 +1616,7 @@ function buildWatcherStatus(group: MirrorWatcherGroup, cwd: string): MirrorWatch
     failureKind: group.failureKind,
     failureCount: group.failureCount,
     polling: Boolean(group.pollTimer),
-    pollingIntervalMs: group.pollTimer ? MIRROR_WATCHER_DEGRADED_POLLING_INTERVAL_MS : null,
+    pollingIntervalMs: pollIntervalMs,
     nextRetryAt: group.nextRetryAt,
     updatedAt: Date.now()
   }
@@ -1183,7 +1691,8 @@ function scheduleGroupRecompute(group: MirrorWatcherGroup, paths: string[]): voi
 function scheduleWatcherRestart(group: MirrorWatcherGroup, failureKind: MirrorWatcherFailureKind): void {
   if (shuttingDown || group.entries.size === 0) return
   if (group.restartTimer) return
-  const delayMs = computeMirrorWatcherBackoffMs(group.failureCount)
+  const isRemote = isRemoteNetworkPath(group.repoRoot)
+  const delayMs = computeMirrorWatcherBackoffMs(group.failureCount, { isRemote })
   const generation = group.restartGeneration + 1
   group.restartGeneration = generation
   group.nextRetryAt = Date.now() + delayMs
@@ -1193,6 +1702,7 @@ function scheduleWatcherRestart(group: MirrorWatcherGroup, failureKind: MirrorWa
     failureKind,
     failureCount: group.failureCount,
     delayMs,
+    isRemote,
     polling: Boolean(group.pollTimer)
   })
   group.restartTimer = setTimerUnref(setTimeout(() => {
@@ -1218,14 +1728,55 @@ async function runDegradedPoll(group: MirrorWatcherGroup): Promise<void> {
   }
   group.pollInFlight = true
   const startedAt = Date.now()
+  const isRemote = isRemoteNetworkPath(group.repoRoot)
+  const remainingQuietMs = getRemainingRemoteHeadQuietBackoffMs(
+    remoteHeadQuietUntilByRepo.get(group.repoRootKey),
+    startedAt,
+    isRemote
+  )
+  if (remainingQuietMs > 0) {
+    group.pollInFlight = false
+    performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_WATCHER_POLL, {
+      repoRoot: group.repoRoot,
+      result: 'skip-remote-head-quiet-backoff',
+      remainingQuietMs,
+      isRemote,
+      polling: true
+    })
+    return
+  }
+  const remainingTimeoutBackoffMs = getRemainingRemoteStatusTimeoutBackoffMs(
+    remoteStatusTimeoutBackoffByRepo.get(group.repoRootKey)?.untilMs,
+    startedAt,
+    isRemote
+  )
+  if (remainingTimeoutBackoffMs > 0) {
+    group.pollInFlight = false
+    performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_WATCHER_POLL, {
+      repoRoot: group.repoRoot,
+      result: 'skip-remote-status-timeout-backoff',
+      remainingBackoffMs: remainingTimeoutBackoffMs,
+      isRemote,
+      polling: true
+    })
+    return
+  }
   try {
     const activeEntries = activeEntriesForGroup(group)
-    await Promise.all(activeEntries.map((entry) => runRecompute(entry, 'polling', { queueIfBusy: false })))
+    await Promise.all(
+      activeEntries.map((entry) =>
+        runRecompute(entry, 'polling', {
+          queueIfBusy: false,
+          watcherHealth: group.health
+        })
+      )
+    )
     group.consecutivePollingFailures = 0
     performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_WATCHER_POLL, {
       repoRoot: group.repoRoot,
       result: 'success',
       entryCount: activeEntries.length,
+      isRemote,
       durationMs: Date.now() - startedAt
     })
   } catch (error) {
@@ -1241,6 +1792,7 @@ async function runDegradedPoll(group: MirrorWatcherGroup): Promise<void> {
       result: 'error',
       error: message,
       failureCount: group.consecutivePollingFailures,
+      isRemote,
       durationMs: Date.now() - startedAt
     })
     if (group.consecutivePollingFailures >= MIRROR_WATCHER_POLLING_FAILURE_THRESHOLD) {
@@ -1258,16 +1810,24 @@ async function runDegradedPoll(group: MirrorWatcherGroup): Promise<void> {
 }
 
 function startDegradedPolling(group: MirrorWatcherGroup, failureKind: MirrorWatcherFailureKind, message: string): void {
+  const isRemote = isRemoteNetworkPath(group.repoRoot)
+  const intervalMs = computeMirrorWatcherDegradedPollIntervalMs({ isRemote })
+  const newlyStarted = !group.pollTimer
   if (!group.pollTimer) {
     group.pollTimer = setTimerUnref(setInterval(() => {
       void runDegradedPoll(group)
-    }, MIRROR_WATCHER_DEGRADED_POLLING_INTERVAL_MS))
+    }, intervalMs))
   }
   updateWatcherHealth(group, 'degraded-polling', {
     message,
     failureKind
   })
-  void runDegradedPoll(group)
+  // Only kick off an immediate degraded poll when transitioning INTO degraded
+  // polling (or on local repos); repeated remote resubscribe faults must not
+  // stack extra polls ahead of the 12 s remote polling interval.
+  if ((newlyStarted || !isRemote) && !group.pollInFlight) {
+    void runDegradedPoll(group)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1450,6 +2010,22 @@ function reconcileTick(): void {
       reconcileScheduler.removeTask(repoKey)
       continue
     }
+    const isRemoteGroup = isRemoteNetworkPath(group.repoRoot)
+    if (
+      (reason === 'heartbeat-focused' || reason === 'heartbeat-visible') &&
+      (getRemainingRemoteHeadQuietBackoffMs(
+        remoteHeadQuietUntilByRepo.get(repoKey),
+        now,
+        isRemoteGroup
+      ) > 0 ||
+        getRemainingRemoteStatusTimeoutBackoffMs(
+          remoteStatusTimeoutBackoffByRepo.get(repoKey)?.untilMs,
+          now,
+          isRemoteGroup
+        ) > 0)
+    ) {
+      continue
+    }
     trackOperation('reconcile', runGroupReconcile(group, reason))
   }
 }
@@ -1555,9 +2131,11 @@ async function startWatcherForGroup(group: MirrorWatcherGroup): Promise<() => Pr
   // parcel ignore globs, so those paths never produce an event in the first
   // place.
   const gitignoreGlobs = await readGitignoreWatchGlobs(group.repoRoot)
+  const crossExcludeSpecs = await getWindowsSmbRepoCrossExcludeSpecs(group.repoRoot)
+  const linkfileIgnoreGlobs = buildCrossRepoWatcherIgnoreGlobs(crossExcludeSpecs)
   performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_GITIGNORE_GLOBS, {
     repoRoot: group.repoRoot,
-    globCount: gitignoreGlobs.length
+    globCount: gitignoreGlobs.length + linkfileIgnoreGlobs.length
   })
 
   // Single parcel-watcher subscription covering both working tree and
@@ -1613,7 +2191,7 @@ async function startWatcherForGroup(group: MirrorWatcherGroup): Promise<() => Pr
       reconcileStatGate.clear(group.repoRoot)
       scheduleGroupRecompute(group, keptPaths)
     }
-  }, { ignore: [...MIRROR_WATCHER_IGNORE, ...gitignoreGlobs] }))
+  }, { ignore: [...MIRROR_WATCHER_IGNORE, ...gitignoreGlobs, ...linkfileIgnoreGlobs] }))
 
   // Subscription is live — count it for the shutdown quiesce barrier.
   activeWatcherSubscriptions += 1
@@ -1743,6 +2321,9 @@ async function detachEntryFromWatcherGroup(cwd: string): Promise<void> {
   refsDigestCache.deleteMatchingRepoRoot(group.repoRoot)
   reconcileStatGate.clear(group.repoRoot)
   fastStatusEngine.disposeRepo(group.repoRoot)
+  remoteHeadQuietUntilByRepo.delete(groupKey)
+  remoteStatusTimeoutBackoffByRepo.delete(groupKey)
+  lastRemoteStatusTierByRepo.delete(groupKey)
   await headFileBodyReader.disposeRepo(group.repoRoot)
   watcherGroups.delete(groupKey)
 }
@@ -1894,6 +2475,13 @@ async function handleFocusResync(cwd: string | null): Promise<void> {
   if (!entry) return
   if (entry.watcherGroupKey) {
     reconcileScheduler.resetIdleDecay(entry.watcherGroupKey)
+    remoteHeadQuietUntilByRepo.delete(entry.watcherGroupKey)
+    remoteStatusTimeoutBackoffByRepo.delete(entry.watcherGroupKey)
+  }
+  if (entry.state?.repoRoot) {
+    const repoKey = normaliseMirrorRepoRootKey(entry.state.repoRoot)
+    remoteHeadQuietUntilByRepo.delete(repoKey)
+    remoteStatusTimeoutBackoffByRepo.delete(repoKey)
   }
   clearStatGateForEntry(entry)
   // Event-driven nudge — user focused this terminal OR clicked Refresh
@@ -1928,6 +2516,13 @@ async function handleRevalidate(cwd: string, source: string): Promise<void> {
   if (!entry) return
   if (entry.watcherGroupKey) {
     reconcileScheduler.resetIdleDecay(entry.watcherGroupKey)
+    remoteHeadQuietUntilByRepo.delete(entry.watcherGroupKey)
+    remoteStatusTimeoutBackoffByRepo.delete(entry.watcherGroupKey)
+  }
+  if (entry.state?.repoRoot) {
+    const repoKey = normaliseMirrorRepoRootKey(entry.state.repoRoot)
+    remoteHeadQuietUntilByRepo.delete(repoKey)
+    remoteStatusTimeoutBackoffByRepo.delete(repoKey)
   }
   clearStatGateForEntry(entry)
   performanceTrace.record(PERF_TRACE_EVENT.WORKER_GIT_STATE_MIRROR_REVALIDATE, {
@@ -2033,11 +2628,15 @@ async function shutdownWorker(): Promise<void> {
   entries.clear()
   watcherGroups.clear()
   entryToGroupKey.clear()
+  remoteHeadQuietUntilByRepo.clear()
+  remoteStatusTimeoutBackoffByRepo.clear()
+  lastRemoteStatusTierByRepo.clear()
   bodyCache.clear()
   mirrorGenerations.clear()
   repoMetaCache.clear()
   refsDigestCache.clear()
   reconcileStatGate.clearAll()
+  repoStatusCoalescer.clear()
   // Phase 2 teardown: dispose Layer 4A fast-status state (and any optional
   // Phase 4B sidecar) and await bounded exit of all persistent `git cat-file
   // --batch` children so zero zombies survive exit.

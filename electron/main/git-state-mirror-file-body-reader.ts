@@ -40,11 +40,22 @@ import {
   type SpawnOptionsWithStdioTuple
 } from 'child_process'
 import { posix, resolve as resolvePath, win32 } from 'path'
+import {
+  buildHardenedReadOnlyGitArgs,
+  extractDubiousOwnershipPath,
+  isDubiousOwnershipError
+} from '../shared/git-safe-directory.ts'
+import { isRemoteNetworkPath, resolveWindowsSmbUncPath } from './git-smb-compat.ts'
 
 export const DEFAULT_MAX_FILE_BODY_BYTES = 16 * 1024 * 1024
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
 export const DEFAULT_DISPOSE_TIMEOUT_MS = 150
 export const MAX_BATCH_HEADER_LINE_BYTES = 64 * 1024
+/**
+ * Idle auto-dispose TTL (ms) for persistent `git cat-file --batch` daemons on
+ * remote network filesystems (SMB/UNC/NFS/SSHFS/DRIVE_REMOTE).
+ */
+export const REMOTE_BATCH_IDLE_TTL_MS = 90_000
 
 const LF = 0x0a
 
@@ -117,6 +128,13 @@ export interface GitStateMirrorFileBodyReaderOptions {
   requestTimeoutMs?: number
   /** Bounded grace wait in ms for child exit during dispose. Defaults to 150 ms. */
   disposeTimeoutMs?: number
+  /** Idle auto-dispose TTL in ms for remote network paths. Defaults to 90,000 ms (`<= 0` disables). */
+  remoteIdleTtlMs?: number
+  /** Override remote network filesystem detection (for deterministic unit tests). */
+  isRemotePath?: (repoRoot: string) => boolean
+  /** Injectable timers for deterministic idle-TTL unit tests. */
+  setTimeoutFn?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>
+  clearTimeoutFn?: (timer: ReturnType<typeof setTimeout>) => void
   /** Git binary resolver (async or sync). Defaults to `'git'`. */
   resolveGitExecutable?: () => Promise<string | null> | string | null
   /** Env factory for spawned git processes. Always hardened with read-only flags. */
@@ -204,7 +222,9 @@ export function normalizeFileBodyRepoKey(
   if (platform === 'win32' || isWindowsDrivePath(trimmed) || isWindowsUncPath(trimmed)) {
     return normalizeWindowsSlashPath(trimmed).toLowerCase()
   }
-  const resolved = resolvePath(trimmed).replace(/\\/g, '/')
+  const resolved = trimmed.startsWith('/')
+    ? posix.normalize(trimmed)
+    : resolvePath(trimmed).replace(/\\/g, '/')
   return stripTrailingSlashes(resolved)
 }
 
@@ -236,10 +256,18 @@ export function normalizeHeadRelativePath(
       isWindowsUncPath(repoRoot)
     const normRoot = winSemantics
       ? normalizeWindowsSlashPath(repoRoot.trim())
-      : stripTrailingSlashes(resolvePath(repoRoot).replace(/\\/g, '/'))
+      : stripTrailingSlashes(
+          repoRoot.trim().startsWith('/')
+            ? posix.normalize(repoRoot.trim())
+            : resolvePath(repoRoot).replace(/\\/g, '/')
+        )
     const normFile = winSemantics
       ? normalizeWindowsSlashPath(filePath)
-      : stripTrailingSlashes(resolvePath(slashPath).replace(/\\/g, '/'))
+      : stripTrailingSlashes(
+          slashPath.startsWith('/')
+            ? posix.normalize(slashPath)
+            : resolvePath(slashPath).replace(/\\/g, '/')
+        )
     const rootCompare = winSemantics ? normRoot.toLowerCase() : normRoot
     const fileCompare = winSemantics ? normFile.toLowerCase() : normFile
     const prefix = rootCompare.endsWith('/') ? rootCompare : `${rootCompare}/`
@@ -443,6 +471,13 @@ class BatchDisposedError extends Error {
   }
 }
 
+class BatchDubiousOwnershipRetryError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'BatchDubiousOwnershipRetryError'
+  }
+}
+
 type BatchReadOutcome =
   | { status: 'ok'; content: Buffer; sizeBytes: number }
   | { status: 'missing'; content: null; sizeBytes: null }
@@ -460,11 +495,19 @@ interface PendingBatchRequest {
 interface RepoProcessCallbacks {
   spawnFn: SpawnBatchFn
   getEnv: () => NodeJS.ProcessEnv
+  platform: NodeJS.Platform
   disposeTimeoutMs: number
+  isRemote: boolean
+  remoteIdleTtlMs: number
+  setTimeoutFn: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>
+  clearTimeoutFn: (timer: ReturnType<typeof setTimeout>) => void
   onSpawned: (repoRoot: string, pid: number | null) => void
   onExited: (repoRoot: string, reason: string, code?: number | null, signal?: string | null) => void
   onOversizeAborted: (repoRoot: string, sizeBytes: number, maxBytes: number) => void
+  onIdleEvict: () => void
 }
+
+const STDIN_ERROR_CLOSE_GRACE_MS = 50
 
 class RepoHeadBatchProcess {
   readonly repoRoot: string
@@ -476,14 +519,65 @@ class RepoHeadBatchProcess {
   private readonly dyingProcs = new Set<Promise<void>>()
   private readonly detachListeners = new WeakMap<ChildProcessWithoutNullStreams, () => void>()
   private epoch = 0
+  private stderrTail = ''
+  private stdinError: Error | null = null
+  private stdinErrorGraceTimer: ReturnType<typeof setTimeout> | null = null
+  private useHardenedSafeDirectory = false
+  private hardenedTargetRoot: string | null = null
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private inFlightReads = 0
+  private disposed = false
 
   constructor(repoRoot: string, callbacks: RepoProcessCallbacks) {
     this.repoRoot = repoRoot
     this.callbacks = callbacks
   }
 
-  get activePid(): number | null {
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      this.callbacks.clearTimeoutFn(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
+
+  private armIdleTimerIfNeeded(): void {
+    this.clearIdleTimer()
+    if (this.disposed) return
+    if (!this.callbacks.isRemote) return
+    if (!(this.callbacks.remoteIdleTtlMs > 0)) return
+    if (this.inFlightReads > 0) return
     if (!this.proc || this.proc.killed || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+      return
+    }
+    this.idleTimer = this.callbacks.setTimeoutFn(() => {
+      this.idleTimer = null
+      if (this.disposed || this.inFlightReads > 0) return
+      const proc = this.proc
+      if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) return
+      this.disposed = true
+      this.epoch += 1
+      this.clearStdinErrorState()
+      this.proc = null
+      this.queue.clear()
+      this.terminateProcess(proc)
+      this.callbacks.onExited(this.repoRoot, 'idle-ttl', null, null)
+      this.callbacks.onIdleEvict()
+    }, this.callbacks.remoteIdleTtlMs)
+    this.idleTimer?.unref?.()
+  }
+
+  recycleForStaleHead(): void {
+    if (this.disposed) return
+    this.clearIdleTimer()
+    const hadProc = Boolean(this.proc)
+    this.recycleCurrentProc()
+    if (hadProc) {
+      this.callbacks.onExited(this.repoRoot, 'head-missing-recycle', null, null)
+    }
+  }
+
+  get activePid(): number | null {
+    if (this.disposed || !this.proc || this.proc.killed || this.proc.exitCode !== null || this.proc.signalCode !== null) {
       return null
     }
     return typeof this.proc.pid === 'number' ? this.proc.pid : null
@@ -495,10 +589,15 @@ class RepoHeadBatchProcess {
     maxBytes: number,
     requestTimeoutMs: number
   ): Promise<BatchReadOutcome> {
+    if (this.disposed) {
+      return Promise.reject(new BatchDisposedError())
+    }
+    this.clearIdleTimer()
+    this.inFlightReads += 1
     const startEpoch = this.epoch
     const run = (): Promise<BatchReadOutcome> =>
       new Promise<BatchReadOutcome>((resolvePromise, rejectPromise) => {
-        if (this.epoch !== startEpoch) {
+        if (this.disposed || this.epoch !== startEpoch) {
           rejectPromise(new BatchDisposedError())
           return
         }
@@ -544,13 +643,21 @@ class RepoHeadBatchProcess {
         }
       })
 
-    const result = this.tail.then(run, run)
+    const result = this.tail.then(run, run).finally(() => {
+      this.inFlightReads = Math.max(0, this.inFlightReads - 1)
+      if (!this.disposed && this.inFlightReads === 0) {
+        this.armIdleTimerIfNeeded()
+      }
+    })
     this.tail = result.then(noop, noop)
     return result
   }
 
   dispose(): Promise<void> {
+    this.disposed = true
     this.epoch += 1
+    this.clearIdleTimer()
+    this.clearStdinErrorState()
     const active = this.pending
     this.pending = null
     if (active) {
@@ -569,14 +676,40 @@ class RepoHeadBatchProcess {
     return Promise.all(Array.from(this.dyingProcs)).then(noop, noop)
   }
 
+  private clearStdinErrorState(): void {
+    this.stdinError = null
+    if (this.stdinErrorGraceTimer) {
+      clearTimeout(this.stdinErrorGraceTimer)
+      this.stdinErrorGraceTimer = null
+    }
+  }
+
   private ensureProc(gitExecutable: string): ChildProcessWithoutNullStreams {
+    if (this.disposed) {
+      throw new BatchDisposedError()
+    }
     if (this.proc && !this.proc.killed && this.proc.exitCode === null && this.proc.signalCode === null) {
       return this.proc
     }
 
+    const baseArgs = ['-c', 'core.quotepath=false', 'cat-file', '--batch']
+    let spawnArgs = baseArgs
+    if (this.useHardenedSafeDirectory) {
+      try {
+        spawnArgs = buildHardenedReadOnlyGitArgs(
+          this.hardenedTargetRoot || this.repoRoot,
+          baseArgs,
+          this.callbacks.platform
+        )
+      } catch {
+        spawnArgs = baseArgs
+      }
+    }
+    this.stderrTail = ''
+    this.clearStdinErrorState()
     const proc = this.callbacks.spawnFn(
       gitExecutable,
-      ['-c', 'core.quotepath=false', 'cat-file', '--batch'],
+      spawnArgs,
       {
         cwd: this.repoRoot,
         env: hardenBatchGitEnv(this.callbacks.getEnv()),
@@ -597,16 +730,63 @@ class RepoHeadBatchProcess {
       if (this.proc !== proc) return
       this.handleProcFailure(proc, 'stdout-error', new BatchTransportError(`stdout error: ${String(error)}`))
     }
+    // P0-2 fix: absorb rapid exit-128 stdin EPIPE without uncaught errors AND
+    // allow `'close'` a brief grace window to finish draining stderr before
+    // falling back, so dubious-ownership recovery still triggers cleanly.
     const onStdinError = (error: Error): void => {
       if (this.proc !== proc) return
-      this.handleProcFailure(proc, 'stdin-error', new BatchTransportError(`stdin error: ${String(error)}`))
+      this.stdinError = error
+      if (!this.stdinErrorGraceTimer) {
+        this.stdinErrorGraceTimer = setTimeout(() => {
+          this.stdinErrorGraceTimer = null
+          if (this.proc !== proc) return
+          const recorded = this.stdinError ?? error
+          this.handleProcFailure(proc, 'stdin-error', new BatchTransportError(`stdin error: ${String(recorded)}`))
+        }, STDIN_ERROR_CLOSE_GRACE_MS)
+        this.stdinErrorGraceTimer.unref?.()
+      }
     }
-    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+    const onStderrData = (chunk: Buffer): void => {
       if (this.proc !== proc) return
+      const next = this.stderrTail + chunk.toString('utf8')
+      this.stderrTail = next.length > 2048 ? next.slice(-2048) : next
+    }
+    // P0-2 fix: listen to `'close'` instead of `'exit'` so stdout/stderr pipes
+    // finish draining before checking `isDubiousOwnershipError(this.stderrTail)`.
+    const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (this.proc !== proc) return
+      const stderr = this.stderrTail
+      const recordedStdinErr = this.stdinError
+      this.clearStdinErrorState()
+      if (!this.useHardenedSafeDirectory && isDubiousOwnershipError(stderr)) {
+        this.useHardenedSafeDirectory = true
+        this.hardenedTargetRoot =
+          extractDubiousOwnershipPath(stderr) ||
+          resolveWindowsSmbUncPath(this.repoRoot, { platform: this.callbacks.platform }) ||
+          this.repoRoot
+        this.handleProcFailure(
+          proc,
+          'dubious-ownership',
+          new BatchDubiousOwnershipRetryError(stderr),
+          code,
+          signal
+        )
+        return
+      }
+      if (recordedStdinErr) {
+        this.handleProcFailure(
+          proc,
+          'stdin-error',
+          new BatchTransportError(`stdin error: ${String(recordedStdinErr)}`),
+          code,
+          signal
+        )
+        return
+      }
       this.handleProcFailure(
         proc,
-        'exit',
-        new BatchTransportError(`cat-file --batch exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`),
+        'close',
+        new BatchTransportError(`cat-file --batch closed (code=${code ?? 'null'}, signal=${signal ?? 'null'})`),
         code,
         signal
       )
@@ -618,19 +798,19 @@ class RepoHeadBatchProcess {
 
     proc.stdout.on('data', onStdoutData)
     proc.stdout.on('error', onStdoutError)
-    // Drain stderr continuously so warnings cannot fill the pipe buffer and deadlock git.
-    proc.stderr.on('data', noop)
+    // Drain stderr continuously while retaining a bounded tail for dubious-ownership detection.
+    proc.stderr.on('data', onStderrData)
     proc.stderr.on('error', noop)
     proc.stdin.on('error', onStdinError)
-    proc.on('exit', onExit)
+    proc.on('close', onClose)
     proc.on('error', onError)
 
     this.detachListeners.set(proc, () => {
       proc.stdout.off('data', onStdoutData)
       proc.stdout.off('error', onStdoutError)
-      proc.stderr.off('data', noop)
+      proc.stderr.off('data', onStderrData)
       proc.stdin.off('error', onStdinError)
-      proc.off('exit', onExit)
+      proc.off('close', onClose)
       proc.off('error', onError)
     })
 
@@ -728,6 +908,8 @@ class RepoHeadBatchProcess {
   }
 
   private recycleCurrentProc(): void {
+    this.clearIdleTimer()
+    this.clearStdinErrorState()
     const proc = this.proc
     this.proc = null
     this.queue.clear()
@@ -739,11 +921,13 @@ class RepoHeadBatchProcess {
   private handleProcFailure(
     proc: ChildProcessWithoutNullStreams,
     reason: string,
-    error: BatchTransportError,
+    error: Error,
     code?: number | null,
     signal?: string | null
   ): void {
     if (this.proc === proc) {
+      this.clearIdleTimer()
+      this.clearStdinErrorState()
       this.proc = null
       this.queue.clear()
       this.terminateProcess(proc)
@@ -773,6 +957,12 @@ class RepoHeadBatchProcess {
     proc.on('error', noop)
 
     const alreadyExited = proc.exitCode !== null || proc.signalCode !== null
+    const hasOpenStdin = Boolean(proc.stdin && !proc.stdin.destroyed)
+    // On Windows, `cmd\git.exe` is a wrapper shim around `mingw64\bin\git.exe`.
+    // Closing stdin first lets `mingw64\bin\git.exe` exit cleanly on EOF and
+    // release the Windows `cwd` directory handle BEFORE `cmd\git.exe` exits;
+    // `forceKillTimer` escalates to `proc.kill('SIGKILL')` only if still alive.
+    const useWindowsEofGrace = !alreadyExited && this.callbacks.platform === 'win32' && hasOpenStdin
     const exitPromise = alreadyExited
       ? Promise.resolve()
       : new Promise<void>((resolveExit) => {
@@ -803,12 +993,11 @@ class RepoHeadBatchProcess {
         })
 
     try { proc.stdin.end() } catch { /* ignore */ }
+    try { proc.stdin.destroy() } catch { /* ignore */ }
     try { proc.stdout.destroy() } catch { /* ignore */ }
     try { proc.stderr.destroy() } catch { /* ignore */ }
-    if (!alreadyExited) {
+    if (!alreadyExited && !useWindowsEofGrace) {
       try { proc.kill() } catch { /* ignore */ }
-    } else {
-      try { proc.stdin.destroy() } catch { /* ignore */ }
     }
 
     this.dyingProcs.add(exitPromise)
@@ -828,6 +1017,10 @@ export class GitStateMirrorFileBodyReader {
   private readonly defaultMaxBytes: number
   private readonly defaultRequestTimeoutMs: number
   private readonly disposeTimeoutMs: number
+  private readonly remoteIdleTtlMs: number
+  private readonly isRemotePathFn: (repoRoot: string) => boolean
+  private readonly setTimeoutFn: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>
+  private readonly clearTimeoutFn: (timer: ReturnType<typeof setTimeout>) => void
   private readonly resolveGitExecutableFn: () => Promise<string | null> | string | null
   private readonly getEnvFn: () => NodeJS.ProcessEnv
   private readonly platform: NodeJS.Platform
@@ -848,9 +1041,18 @@ export class GitStateMirrorFileBodyReader {
     this.defaultMaxBytes = options.maxBytes ?? DEFAULT_MAX_FILE_BODY_BYTES
     this.defaultRequestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.disposeTimeoutMs = options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS
+    const requestedIdleTtl = options.remoteIdleTtlMs ?? REMOTE_BATCH_IDLE_TTL_MS
+    this.remoteIdleTtlMs =
+      typeof requestedIdleTtl === 'number' && Number.isFinite(requestedIdleTtl) && requestedIdleTtl > 0
+        ? Math.floor(requestedIdleTtl)
+        : 0
+    this.platform = options.platform ?? process.platform
+    this.isRemotePathFn =
+      options.isRemotePath ?? ((root: string) => isRemoteNetworkPath(root, { platform: this.platform }))
+    this.setTimeoutFn = options.setTimeoutFn ?? setTimeout
+    this.clearTimeoutFn = options.clearTimeoutFn ?? clearTimeout
     this.resolveGitExecutableFn = options.resolveGitExecutable ?? (() => 'git')
     this.getEnvFn = options.getEnv ?? (() => process.env)
-    this.platform = options.platform ?? process.platform
     this.onEvent = options.onEvent
     this.spawnFn = options.spawnFn ?? spawn
     this.execFileFn = options.execFileFn ?? defaultExecFileBuffer
@@ -921,7 +1123,24 @@ export class GitStateMirrorFileBodyReader {
     if (isBatchSafeRef(ref)) {
       const entry = this.getOrCreateRepo(repoKey, repoRoot)
       try {
-        const outcome = await entry.read(ref, gitExecutable, maxBytes, requestTimeoutMs)
+        let outcome: BatchReadOutcome
+        try {
+          outcome = await entry.read(ref, gitExecutable, maxBytes, requestTimeoutMs)
+        } catch (firstError) {
+          if (firstError instanceof BatchDubiousOwnershipRetryError && !this.wasDisposedSince(repoKey, startGlobalEpoch, startRepoEpoch)) {
+            outcome = await entry.read(ref, gitExecutable, maxBytes, requestTimeoutMs)
+          } else {
+            throw firstError
+          }
+        }
+        if (
+          outcome.status === 'missing' &&
+          this.isRemotePathFn(repoRoot) &&
+          !this.wasDisposedSince(repoKey, startGlobalEpoch, startRepoEpoch)
+        ) {
+          entry.recycleForStaleHead()
+          outcome = await entry.read(ref, gitExecutable, maxBytes, requestTimeoutMs)
+        }
         this.batchReads += 1
         return {
           status: outcome.status,
@@ -1033,10 +1252,15 @@ export class GitStateMirrorFileBodyReader {
   private getOrCreateRepo(repoKey: string, repoRoot: string): RepoHeadBatchProcess {
     let entry = this.byRepo.get(repoKey)
     if (!entry) {
-      entry = new RepoHeadBatchProcess(repoRoot, {
+      const created = new RepoHeadBatchProcess(repoRoot, {
         spawnFn: this.spawnFn,
         getEnv: this.getEnvFn,
+        platform: this.platform,
         disposeTimeoutMs: this.disposeTimeoutMs,
+        isRemote: this.isRemotePathFn(repoRoot),
+        remoteIdleTtlMs: this.remoteIdleTtlMs,
+        setTimeoutFn: this.setTimeoutFn,
+        clearTimeoutFn: this.clearTimeoutFn,
         onSpawned: (root, pid) => {
           this.batchSpawns += 1
           this.onEvent?.({ kind: 'batch-spawned', repoRoot: root, pid })
@@ -1047,8 +1271,14 @@ export class GitStateMirrorFileBodyReader {
         onOversizeAborted: (root, sizeBytes, maxBytes) => {
           this.oversizeAborts += 1
           this.onEvent?.({ kind: 'oversize-aborted', repoRoot: root, sizeBytes, maxBytes })
+        },
+        onIdleEvict: () => {
+          if (this.byRepo.get(repoKey) === created) {
+            this.byRepo.delete(repoKey)
+          }
         }
       })
+      entry = created
       this.byRepo.set(repoKey, entry)
     }
     return entry
@@ -1064,19 +1294,31 @@ export class GitStateMirrorFileBodyReader {
   ): Promise<ReadHeadFileResult> {
     this.cliFallbacks += 1
     this.onEvent?.({ kind: 'cli-fallback', repoRoot, reason })
+    const execOpts: ExecFileOptionsWithBufferEncoding = {
+      cwd: repoRoot,
+      env: hardenBatchGitEnv(this.getEnvFn()),
+      timeout: requestTimeoutMs,
+      maxBuffer: maxBytes,
+      encoding: 'buffer',
+      windowsHide: true
+    }
+    const baseShowArgs = ['-c', 'core.quotepath=false', 'show', ref]
     try {
-      const { stdout } = await this.execFileFn(
-        gitExecutable,
-        ['-c', 'core.quotepath=false', 'show', ref],
-        {
-          cwd: repoRoot,
-          env: hardenBatchGitEnv(this.getEnvFn()),
-          timeout: requestTimeoutMs,
-          maxBuffer: maxBytes,
-          encoding: 'buffer',
-          windowsHide: true
+      let stdout: Buffer
+      try {
+        ;({ stdout } = await this.execFileFn(gitExecutable, baseShowArgs, execOpts))
+      } catch (firstError) {
+        if (isDubiousOwnershipError(firstError)) {
+          const targetRoot =
+            extractDubiousOwnershipPath(firstError) ||
+            resolveWindowsSmbUncPath(repoRoot, { platform: this.platform }) ||
+            repoRoot
+          const hardenedArgs = buildHardenedReadOnlyGitArgs(targetRoot, baseShowArgs, this.platform)
+          ;({ stdout } = await this.execFileFn(gitExecutable, hardenedArgs, execOpts))
+        } else {
+          throw firstError
         }
-      )
+      }
       if (stdout.length > maxBytes) {
         return {
           status: 'too-large',

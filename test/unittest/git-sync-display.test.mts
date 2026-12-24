@@ -308,6 +308,7 @@ test('failure copy: every class maps to its own key; unknown degrades to "other"
   assert.equal(syncFailureMessageKey('network'), 'terminalGrid.syncFailed.network')
   assert.equal(syncFailureMessageKey('auth'), 'terminalGrid.syncFailed.auth')
   assert.equal(syncFailureMessageKey('no-remote'), 'terminalGrid.syncFailed.noRemote')
+  assert.equal(syncFailureMessageKey('dubious-ownership'), 'terminalGrid.syncFailed.dubiousOwnership')
   assert.equal(syncFailureMessageKey('other'), 'terminalGrid.syncFailed.other')
   assert.equal(syncFailureMessageKey('something-new'), 'terminalGrid.syncFailed.other')
   assert.equal(syncFailureMessageKey(null), 'terminalGrid.syncFailed.other')
@@ -317,7 +318,7 @@ test('failure copy: every class maps to its own key; unknown degrades to "other"
 test('failure copy: every key exists in BOTH en and zh-CN dictionaries', () => {
   const dictPath = fileURLToPath(new URL('../../src/i18n/core.ts', import.meta.url))
   const source = readFileSync(dictPath, 'utf8')
-  assert.equal(SYNC_FAILURE_MESSAGE_KEY_LIST.length, 5)
+  assert.equal(SYNC_FAILURE_MESSAGE_KEY_LIST.length, 6)
   for (const key of SYNC_FAILURE_MESSAGE_KEY_LIST) {
     const occurrences = source.split(`'${key}':`).length - 1
     assert.equal(occurrences, 2, `${key} must be defined once per locale (en + zh-CN)`)
