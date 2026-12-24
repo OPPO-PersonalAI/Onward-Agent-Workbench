@@ -29,6 +29,7 @@ import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
 import { performanceTrace } from '../../utils/performance-trace'
 import { resolveDefaultSelectedFile, resolveSelectionAfterReload } from './defaultFileSelection'
 import { DiffEmptyState } from '../common/DiffEmptyState'
+import { GitSafeDirectoryBanner } from '../common/GitSafeDirectoryBanner'
 import type { ProjectEditorOpenEventDetail, SubpageId, SubpageNavigateEventDetail } from '../../types/subpage'
 import { SubpagePanelButton, SubpagePanelShell, SubpageSwitcher, type SubpagePanelShellState } from '../SubpageSwitcher'
 import {
@@ -2040,7 +2041,30 @@ export function GitHistoryViewer({
         </div>
       )
     }
-    if (!historyResult.success || commits.length === 0) {
+    if (!historyResult.success) {
+      return (
+        <div className="git-history-warning git-history-warning--error" data-testid="git-history-load-error">
+          <div className="git-history-warning-title">{t('gitHistory.warning.loadError.title')}</div>
+          <div className="git-history-warning-text">{historyResult.error || t('gitHistory.warning.loadError.message')}</div>
+          {historyResult.dubiousOwnership && (
+            <GitSafeDirectoryBanner
+              info={historyResult.dubiousOwnership}
+              onTrusted={() => { void loadHistory(true) }}
+              variant="card"
+            />
+          )}
+          <button
+            type="button"
+            className="git-history-warning-retry"
+            disabled={loading}
+            onClick={() => { void loadHistory(true) }}
+          >
+            {t('gitHistory.warning.loadError.retry')}
+          </button>
+        </div>
+      )
+    }
+    if (commits.length === 0) {
       return (
         <div className="git-history-warning">
           <div className="git-history-warning-title">{t('gitHistory.warning.noHistory.title')}</div>
@@ -2521,6 +2545,12 @@ export function GitHistoryViewer({
   )
   const historyBody = (
     <>
+      {historyResult?.success && historyResult.dubiousOwnership && (
+        <GitSafeDirectoryBanner
+          info={historyResult.dubiousOwnership}
+          onTrusted={() => { void loadHistory(true) }}
+        />
+      )}
       {showSuperprojectHint && (
         <div
           className="git-history-superproject-hint"

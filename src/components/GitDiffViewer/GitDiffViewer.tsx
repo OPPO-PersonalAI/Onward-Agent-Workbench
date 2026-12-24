@@ -13,6 +13,7 @@ import type * as monacoTypes from 'monaco-editor'
 import type {
   GitDiffContentCacheMissReason,
   GitDiffResult,
+  GitDubiousOwnershipInfo,
   GitFileStatus,
   GitFileContentResult,
   GitFileActionResult,
@@ -27,6 +28,7 @@ import { useI18n } from '../../i18n/useI18n'
 import { useAppState } from '../../hooks/useAppState'
 import { trackFeatureUse } from '../../telemetry/track-feature-use'
 import { DiffEmptyState } from '../common/DiffEmptyState'
+import { GitSafeDirectoryBanner } from '../common/GitSafeDirectoryBanner'
 import type { ProjectEditorOpenEventDetail, SubpageId, SubpageNavigateEventDetail } from '../../types/subpage'
 import { SubpagePanelButton, SubpagePanelShell, SubpageSwitcher, type SubpagePanelShellState } from '../SubpageSwitcher'
 import {
@@ -62,6 +64,10 @@ import {
 } from './clickLatencyTracker'
 import { buildClickPhaseTraceRecords } from './clickLatencyTraceEmitter'
 import {
+  normalizeComparableGitPath as normalizeComparableGitPathForPlatform,
+  normalizeInvalidationPath as normalizeInvalidationPathForPlatform
+} from './gitDiffPathNormalize'
+import {
   buildGitDiffBaseIdentity,
   buildGitDiffContentSignature,
   buildGitDiffFileKey,
@@ -93,7 +99,7 @@ import { GitDiffDebugPanel } from './GitDiffDebugPanel'
 import { LargeFileConfirmDialog } from '../LargeFileConfirmDialog/LargeFileConfirmDialog'
 import { buildSetiThemeFromAppColors, sanitizeSetiSvgOnce } from '../ProjectEditor/setiFileIconTheme'
 import { perfTrace, perfTraceDiagnostic } from '../../utils/perf-trace'
-import { buildOpenSkeletonEntries } from './openSkeletonEntries'
+import { resolveOpenSkeletonForScope } from './openSkeletonEntries'
 import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
 import { raceWithTimeout } from '../../utils/race-with-timeout'
 import { isWatchdogTimeoutError, makeWatchdogTimeoutError } from './watchdogTimeoutError'
@@ -542,10 +548,7 @@ function retainDirtyDrafts(contents: Record<string, FileContentState>): Record<s
 }
 
 function normalizeInvalidationPath(value: string): string {
-  let normalized = value.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
-  if (normalized.startsWith('/private/')) normalized = normalized.slice('/private'.length)
-  if (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1)
-  return normalized
+  return normalizeInvalidationPathForPlatform(value, window.electronAPI.platform)
 }
 
 function normalizeDiffDisplayPath(value: string): string {
@@ -553,8 +556,7 @@ function normalizeDiffDisplayPath(value: string): string {
 }
 
 function normalizeComparableGitPath(value: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-  return window.electronAPI.platform === 'win32' ? normalized.toLowerCase() : normalized
+  return normalizeComparableGitPathForPlatform(value, window.electronAPI.platform)
 }
 
 function joinGitPath(root: string | null | undefined, relativePath: string): string {
@@ -1423,6 +1425,7 @@ export function GitDiffViewer({
   const loadIdleWaitersRef = useRef<Array<() => void>>([])
   const lastDiffRef = useRef<{ cwd: string; originalCwd: string; at: number; result: GitDiffResult } | null>(null)
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const [actionDubiousOwnership, setActionDubiousOwnership] = useState<GitDubiousOwnershipInfo | null>(null)
   const [lineMessage, setLineMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [actionState, setActionState] = useState<{ type: 'keep' | 'deny'; fileKey: string } | null>(null)
   const [selectedLineRange, setSelectedLineRangeState] = useState<SelectedLineRange | null>(null)
@@ -1618,26 +1621,39 @@ export function GitDiffViewer({
   // Keep the Mirror subscription alive for the last diff cwd even while the
   // panel is closed. Closed-window mutations must still invalidate renderer
   // body caches before a same-cwd re-entry.
-  const { snapshot: mirrorSnapshot } = useGitStateMirror(activeCwd || null)
-  // G4 diagnostic: record (once per open) that the loading shell painted
-  // REAL file rows from the mirror snapshot while getDiff was still
-  // running — the "user is not staring at an anonymous spinner" proof a
-  // slow-open bug report needs. Reset when the real list lands.
-  const openSkeletonTracedRef = useRef(false)
+  const { snapshot: mirrorSnapshot, snapshotCwd: mirrorSnapshotCwd } = useGitStateMirror(activeCwd || null)
+  // Scope the open-skeleton rows and raw count strictly to `activeCwd` so a
+  // repo switch in the dropdown immediately drops the previous repo's count
+  // instead of painting/tracing stale counts while the new diff loads.
+  const openSkeletonState = useMemo(
+    () => resolveOpenSkeletonForScope({
+      targetCwd: activeCwd,
+      mirrorSnapshot,
+      mirrorSnapshotCwd
+    }),
+    [activeCwd, mirrorSnapshot, mirrorSnapshotCwd]
+  )
+  // G4 diagnostic: record (once per open / repo scope) that the loading shell
+  // painted REAL file rows from the target repo's mirror snapshot while
+  // getDiff was still running — the "user is not staring at an anonymous
+  // spinner" proof a slow-open bug report needs. Reset when the real list
+  // lands or when switching repos.
+  const openSkeletonTracedScopeRef = useRef<string | null>(null)
   useEffect(() => {
-    if (diffResult) {
-      openSkeletonTracedRef.current = false
+    if (!isOpen || diffResult) {
+      openSkeletonTracedScopeRef.current = null
       return
     }
-    if (openSkeletonTracedRef.current) return
-    const count = mirrorSnapshot?.files?.length ?? 0
-    if (count === 0) return
-    openSkeletonTracedRef.current = true
+    if (!openSkeletonState.matched || !openSkeletonState.scopeKey || openSkeletonState.rawFileCount === 0) {
+      return
+    }
+    if (openSkeletonTracedScopeRef.current === openSkeletonState.scopeKey) return
+    openSkeletonTracedScopeRef.current = openSkeletonState.scopeKey
     perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_GIT_DIFF_OPEN_SKELETON_RENDERED, {
       cwd: activeCwd || '',
-      fileCount: count
+      fileCount: openSkeletonState.rawFileCount
     })
-  }, [diffResult, mirrorSnapshot, activeCwd])
+  }, [isOpen, diffResult, openSkeletonState, activeCwd])
   const getFileKey = useCallback((file: GitFileStatus, repoRoot = activeCwd || '') => {
     return buildGitDiffFileKey(file.repoRoot || repoRoot, file)
   }, [activeCwd])
@@ -4661,7 +4677,11 @@ export function GitDiffViewer({
               }),
               loading: false,
               refreshing: false,
-              error: result.error || t('gitDiff.error.readFile'),
+              error: result.staleHeadSplitBrain
+                ? t('gitDiff.error.staleHeadSplitBrain')
+                : result.unreachableAlternatesPath
+                  ? t('gitDiff.warning.unreachableAlternates', { path: result.unreachableAlternatesPath })
+                  : result.error || t('gitDiff.error.readFile'),
               originalContent: '',
               modifiedContent: '',
               draftContent: prev[fileKey]?.draftContent,
@@ -6254,8 +6274,10 @@ export function GitDiffViewer({
     try {
       const result: GitFileActionResult = await window.electronAPI.git.stageFile(activeCwd, selectedFile.filename, selectedFile.repoRoot)
       if (!result.success) {
+        if (result.dubiousOwnership) setActionDubiousOwnership(result.dubiousOwnership)
         setActionMessage({ type: 'error', text: result.error || t('gitDiff.error.stageFailed') })
       } else {
+        setActionDubiousOwnership(null)
         const message = selectedFile.changeType === 'staged' ? t('gitDiff.action.keepStaged') : t('gitDiff.action.staged')
         setActionMessage({ type: 'success', text: message })
         await applyLocalPatchOrReload(selectedFile, 'stage')
@@ -6286,8 +6308,10 @@ export function GitDiffViewer({
         isSubmoduleEntry: selectedFile.isSubmoduleEntry
       }, selectedFile.repoRoot)
       if (!result.success) {
+        if (result.dubiousOwnership) setActionDubiousOwnership(result.dubiousOwnership)
         setActionMessage({ type: 'error', text: result.error || t('gitDiff.error.discardFailed') })
       } else {
+        setActionDubiousOwnership(null)
         const message = selectedFile.changeType === 'staged' ? t('gitDiff.action.unstaged') : t('gitDiff.action.discarded')
         setActionMessage({ type: 'success', text: message })
         await applyLocalPatchOrReload(selectedFile, 'discard')
@@ -6598,9 +6622,11 @@ export function GitDiffViewer({
 
       const updateResult = await window.electronAPI.git.updateIndexContent(activeCwd, selectedFile.filename, nextContent)
       if (!updateResult.success) {
+        if (updateResult.dubiousOwnership) setActionDubiousOwnership(updateResult.dubiousOwnership)
         setLineMessage({ type: 'error', text: updateResult.error || t('gitDiff.line.error.updateIndexFailed') })
         return false
       }
+      setActionDubiousOwnership(null)
 
       const message = selectedFile.changeType === 'staged'
         ? t('gitDiff.line.action.unstagedSelection')
@@ -6684,9 +6710,11 @@ export function GitDiffViewer({
         const nextContent = buildContentWithChangeRange(diff, range, applySelected, baseContent, newContent)
         const updateResult = await window.electronAPI.git.updateIndexContent(activeCwd, file.filename, nextContent)
         if (!updateResult.success) {
+          if (updateResult.dubiousOwnership) setActionDubiousOwnership(updateResult.dubiousOwnership)
           setLineMessage({ type: 'error', text: updateResult.error || t('gitDiff.line.error.updateIndexFailed') })
           return false
         }
+        setActionDubiousOwnership(null)
         setLineMessage({
           type: 'success',
           text: applySelected ? t('gitDiff.hunk.action.staged') : t('gitDiff.hunk.action.unstaged')
@@ -7766,6 +7794,54 @@ export function GitDiffViewer({
     </div>
   )
 
+  useEffect(() => {
+    setActionDubiousOwnership(null)
+  }, [activeCwd])
+
+  const handleSafeDirectoryTrusted = useCallback(async () => {
+    setActionDubiousOwnership(null)
+    await refreshChanges()
+  }, [refreshChanges])
+
+  // Render an explicit load error instead of misreporting "No changes".
+  const renderLoadError = () => (
+    <div className="git-diff-not-installed" data-testid="git-diff-load-error">
+      <div className="git-diff-warning-icon">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none">
+          <path
+            d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"
+            stroke="#f48771"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </div>
+      <h3 className="git-diff-warning-title">{t('gitDiff.warning.loadError.title')}</h3>
+      <p className="git-diff-warning-text">{diffResult?.error || t('gitDiff.warning.loadError.message')}</p>
+      <p className="git-diff-cwd">{diffResult?.cwd}</p>
+      {diffResult?.dubiousOwnership && (
+        <GitSafeDirectoryBanner
+          info={diffResult.dubiousOwnership}
+          onTrusted={handleSafeDirectoryTrusted}
+          variant="card"
+        />
+      )}
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button
+          className="git-diff-close-btn"
+          disabled={isRefreshingChanges}
+          onClick={() => { void refreshChanges() }}
+        >
+          {t('gitDiff.warning.loadError.retry')}
+        </button>
+        <button className="git-diff-close-btn" onClick={requestClose}>
+          {t('gitDiff.returnToTerminal')}
+        </button>
+      </div>
+    </div>
+  )
+
   // Rendering without change prompt
   const renderNoChanges = () => (
     <div className="git-diff-not-installed">
@@ -8089,12 +8165,12 @@ export function GitDiffViewer({
       .filter((repo) => repo.isSubmodule || repo.loading)
       .sort(sortRepoContexts)
 
-    // G4: paint REAL file rows from the mirror snapshot while getDiff runs.
-    // The snapshot already carries every changed path + status; only the
-    // +/- counts are unknown (they keep the shimmer bar). Empty when the
-    // mirror has no data yet (cold subscribe) — the anonymous shimmer rows
-    // below cover that case exactly as before.
-    const skeletonEntries = buildOpenSkeletonEntries(mirrorSnapshot?.files)
+    // G4: paint REAL file rows from the target repo's mirror snapshot while
+    // getDiff runs. The snapshot already carries every changed path + status;
+    // only the +/- counts are unknown (they keep the shimmer bar). Empty when
+    // switching repos or when the mirror has no data yet (cold subscribe) —
+    // the anonymous shimmer rows below cover that case cleanly.
+    const skeletonEntries = openSkeletonState.entries
     const headerCount = skeletonEntries.length
 
     return (
@@ -8186,7 +8262,11 @@ export function GitDiffViewer({
       return renderLoadingShell(t('gitDiff.loadingSubmodules'), diffResult.repos)
     }
 
-    if (!diffResult.success || diffResult.files.length === 0) {
+    if (!diffResult.success) {
+      return renderLoadError()
+    }
+
+    if (diffResult.files.length === 0) {
       return renderNoChanges()
     }
 
@@ -8770,6 +8850,13 @@ export function GitDiffViewer({
               onToggleCollapsed={handleDebugPanelToggle}
             />
           ) : null
+          const activeDubiousOwnership = diffResult?.dubiousOwnership ?? actionDubiousOwnership
+          const safeDirectoryBanner = diffResult?.success && activeDubiousOwnership ? (
+            <GitSafeDirectoryBanner
+              info={activeDubiousOwnership}
+              onTrusted={handleSafeDirectoryTrusted}
+            />
+          ) : null
           return useSharedPanelHeader ? (
             <SubpagePanelShell
               current="diff"
@@ -8784,6 +8871,7 @@ export function GitDiffViewer({
               metaExtra={renderCwdBarActions()}
             >
               {debugPanel}
+              {safeDirectoryBanner}
               <div className="git-diff-body">
                 {renderContent()}
               </div>
@@ -8791,6 +8879,7 @@ export function GitDiffViewer({
           ) : panelShellMode === 'external' && isPanel ? (
             <>
               {debugPanel}
+              {safeDirectoryBanner}
               <div className="git-diff-body">
                 {renderContent()}
               </div>
@@ -8835,6 +8924,7 @@ export function GitDiffViewer({
 
             {/* Performance diagnostics panel (global opt-in setting) */}
             {debugPanel}
+            {safeDirectoryBanner}
 
             {/* Body */}
             <div className="git-diff-body">
