@@ -5,9 +5,15 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { OutlineItem } from './types'
-import { parseOutlineSymbols } from './outlineParser'
+import { parseOutlineSymbolsWithMeta } from './outlineParser'
 import { resolveOutlineParseSource } from './outlineParseSource'
 import { truncateOutlineSymbols, type OutlineTruncation } from './outlineTruncation'
+import {
+  findDeepestContainingOutlineItem,
+  findNearestOutlineItemForLine,
+  resolveOutlineActiveItemAfterReparse,
+  shouldAcceptScrollOutlineSync
+} from './outlineActiveTracking'
 import { perfTrace } from '../../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../../utils/perf-trace-names'
 
@@ -30,32 +36,6 @@ export interface UseOutlineSymbolsResult {
   truncation: OutlineTruncation
 }
 
-function findDeepestContaining(items: OutlineItem[], line: number): OutlineItem | null {
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i]
-    if (line >= item.startLine && line <= item.endLine) {
-      const childMatch = findDeepestContaining(item.children, line)
-      return childMatch ?? item
-    }
-  }
-  return null
-}
-
-function findNearestSymbolForLine(items: OutlineItem[], line: number): OutlineItem | null {
-  let best: OutlineItem | null = null
-  for (const item of items) {
-    if (item.startLine <= line) {
-      best = item
-    }
-  }
-  if (!best) return null
-  if (best.children.length > 0) {
-    const childMatch = findNearestSymbolForLine(best.children, line)
-    if (childMatch) return childMatch
-  }
-  return best
-}
-
 export function useOutlineSymbols({
   editor,
   filePath,
@@ -72,6 +52,7 @@ export function useOutlineSymbols({
   const timerRef = useRef<number | null>(null)
   const symbolsRef = useRef<OutlineItem[]>([])
   const lastFilePathRef = useRef<string | null>(null)
+  const lastCursorChangeAtRef = useRef<number>(0)
 
   // Parse symbols with debounce
   const triggerParse = useCallback(() => {
@@ -114,17 +95,20 @@ export function useOutlineSymbols({
         return
       }
 
-      void parseOutlineSymbols(
+      void parseOutlineSymbolsWithMeta(
         source.content,
         filePath,
         source.model as import('monaco-editor').editor.ITextModel | null
-      ).then((result) => {
+      ).then((parsed) => {
         if (currentToken !== tokenRef.current) return
-        const capped = truncateOutlineSymbols(result)
-        if (capped.truncated) {
+        if (parsed.superseded) return
+        const capped = truncateOutlineSymbols(parsed.items)
+        const effectiveTotal = Math.max(capped.totalCount, parsed.totalCount ?? capped.totalCount)
+        const effectiveTruncated = capped.truncated || Boolean(parsed.truncated)
+        if (effectiveTruncated) {
           perfTrace(PERF_TRACE_EVENT.RENDERER_PROJECT_EDITOR_OUTLINE_TRUNCATED, {
             ph: 'i',
-            totalCount: capped.totalCount,
+            totalCount: effectiveTotal,
             keptCount: capped.keptCount,
             filePath: filePath.slice(-128)
           })
@@ -135,11 +119,11 @@ export function useOutlineSymbols({
         // debounced reparse would re-render every truncation consumer on
         // every keystroke settle even though nothing changed.
         setTruncation((previous) =>
-          previous.totalCount === capped.totalCount &&
+          previous.totalCount === effectiveTotal &&
           previous.keptCount === capped.keptCount &&
-          previous.truncated === capped.truncated
+          previous.truncated === effectiveTruncated
             ? previous
-            : { totalCount: capped.totalCount, keptCount: capped.keptCount, truncated: capped.truncated }
+            : { totalCount: effectiveTotal, keptCount: capped.keptCount, truncated: effectiveTruncated }
         )
         setIsLoading(false)
       })
@@ -187,6 +171,7 @@ export function useOutlineSymbols({
     symbolsRef.current = []
     setActiveItem(null)
     setTruncation(EMPTY_TRUNCATION)
+    lastCursorChangeAtRef.current = 0
   }, [filePath])
 
   useEffect(() => {
@@ -200,40 +185,50 @@ export function useOutlineSymbols({
     if (!editor || !isVisible) return
 
     const disposable = editor.onDidChangeCursorPosition((e) => {
+      lastCursorChangeAtRef.current = performance.now()
       const line = e.position.lineNumber
-      const match = findDeepestContaining(symbolsRef.current, line)
+      const match = findDeepestContainingOutlineItem(symbolsRef.current, line)
       setActiveItem(match)
     })
 
-    // Initial sync
+    // Refresh active item after reparsing: prefer the symbol containing the
+    // live cursor so editing/jumping inside a body is not overwritten by the
+    // viewport top line, falling back to the top visible symbol otherwise.
     const pos = editor.getPosition()
-    if (pos) {
-      const match = findDeepestContaining(symbolsRef.current, pos.lineNumber)
-      setActiveItem(match)
-    }
+    const ranges = editor.getVisibleRanges()
+    const topLine = ranges.length > 0 ? ranges[0].startLineNumber : null
+    const match = resolveOutlineActiveItemAfterReparse({
+      items: symbolsRef.current,
+      cursorLine: pos?.lineNumber ?? null,
+      topVisibleLine: topLine,
+      nowMs: performance.now(),
+      lastCursorChangeAtMs: lastCursorChangeAtRef.current
+    })
+    setActiveItem(match)
 
     return () => disposable.dispose()
   }, [editor, isVisible, symbols])
 
-  // Refresh the active item after reparsing to avoid stale references.
-  useEffect(() => {
-    if (!editor || !isVisible || symbolsRef.current.length === 0) return
-    const ranges = editor.getVisibleRanges()
-    if (ranges.length === 0) return
-    const topLine = ranges[0].startLineNumber
-    const match = findNearestSymbolForLine(symbolsRef.current, topLine)
-    setActiveItem(match)
-  }, [editor, isVisible, symbols])
-
-  // Scroll tracking keeps the outline aligned with the visible code region.
+  // Scroll tracking keeps the outline aligned with the visible code region
+  // during user scrolling, while yielding briefly to cursor-driven jumps
+  // (e.g. setPosition + revealLineInCenter) so centering the target line does
+  // not overwrite the active symbol with whatever sits at the viewport top.
   useEffect(() => {
     if (!editor || !isVisible) return
 
     const disposable = editor.onDidScrollChange(() => {
+      if (
+        !shouldAcceptScrollOutlineSync({
+          nowMs: performance.now(),
+          lastCursorChangeAtMs: lastCursorChangeAtRef.current
+        })
+      ) {
+        return
+      }
       const ranges = editor.getVisibleRanges()
       if (ranges.length === 0) return
       const topLine = ranges[0].startLineNumber
-      const match = findNearestSymbolForLine(symbolsRef.current, topLine)
+      const match = findNearestOutlineItemForLine(symbolsRef.current, topLine)
       setActiveItem(match)
     })
 

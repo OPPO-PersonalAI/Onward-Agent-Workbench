@@ -35,11 +35,36 @@ function safeDecodeUriComponent(value: string): string {
 }
 
 export function normalizeOutlinePathForCompare(value: string): string {
-  let normalized = safeDecodeUriComponent(value)
-    .replace(/\\/g, '/')
-    .replace(/^file:\/+/i, '/')
+  let normalized = safeDecodeUriComponent(value).replace(/\\/g, '/')
+
+  if (/^file:\/\/localhost\//i.test(normalized)) {
+    normalized = normalized.slice('file://localhost'.length)
+  } else if (/^file:\/\/\/\/[^/]/i.test(normalized)) {
+    // RFC 8089 4-slash UNC URI: file:////server/share/... -> //server/share/...
+    normalized = `//${normalized.replace(/^file:\/+/i, '')}`
+  } else if (/^file:\/\/[^/]+\//i.test(normalized)) {
+    // RFC 8089 UNC URI: file://server/share/... -> //server/share/...
+    normalized = `//${normalized.slice('file://'.length)}`
+  } else {
+    normalized = normalized.replace(/^file:\/+/i, '/')
+  }
+
+  // Strip Windows extended-length prefixes (//?/UNC/server/share/... and //?/C:/...)
+  if (/^\/\/\?\/UNC\//i.test(normalized)) {
+    normalized = `//${normalized.slice('//?/UNC/'.length)}`
+  } else if (/^\/\/\?\/[A-Za-z]:(?:\/|$)/.test(normalized)) {
+    normalized = normalized.slice('//?/'.length)
+  }
+
+  const isUnc = /^\/\/(?!\/)/.test(normalized)
+  normalized = normalized
     .replace(/^\/([A-Za-z]:\/)/, '$1')
     .replace(/\/+/g, '/')
+
+  if (isUnc) {
+    // Preserve leading '//' for UNC paths so they don't collapse to POSIX/relative paths.
+    return `/${normalized}`.toLowerCase()
+  }
 
   while (normalized.startsWith('./')) {
     normalized = normalized.slice(2)

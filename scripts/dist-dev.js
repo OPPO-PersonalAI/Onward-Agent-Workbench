@@ -128,6 +128,7 @@ run('node', [join(__dirname, 'ensure-node-pty-spawn-helper.js')])
 run('node', [join(__dirname, 'ensure-windows-process-tree.js')])
 run('node', [join(__dirname, 'ensure-windows-updater.js')])
 run('electron-vite', ['build'])
+run('node', [join(__dirname, 'ensure-tree-sitter-wasms.js')])
 // On Windows with shell: true, arguments containing spaces must be quoted
 const q = process.platform === 'win32' ? '"' : ''
 run('electron-builder', [

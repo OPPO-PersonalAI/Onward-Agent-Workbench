@@ -7,8 +7,15 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
 
+const rootCauseDiagBuildDefine = JSON.stringify(process.env.ONWARD_ROOT_CAUSE_DIAG_BUILD === '1')
+const includeAutotestBuildDefine = JSON.stringify(process.env.ONWARD_INCLUDE_AUTOTEST !== '0')
+
 export default defineConfig({
   main: {
+    define: {
+      __ONWARD_ROOT_CAUSE_DIAG__: rootCauseDiagBuildDefine,
+      __ONWARD_INCLUDE_AUTOTEST__: includeAutotestBuildDefine
+    },
     plugins: [externalizeDepsPlugin()],
     build: {
       lib: {
@@ -24,6 +31,7 @@ export default defineConfig({
           'theme-import-worker-entry': resolve(__dirname, 'electron/main/theme-import-worker-entry.ts'),
           'theme-export-worker-entry': resolve(__dirname, 'electron/main/theme-export-worker-entry.ts'),
           'ripgrep-search-worker-entry': resolve(__dirname, 'electron/main/ripgrep-search-worker-entry.ts'),
+          'outline-worker-entry': resolve(__dirname, 'electron/main/outline-worker-entry.ts'),
           'windows-update-stage-worker-entry': resolve(__dirname, 'electron/main/windows-update-stage-worker-entry.ts')
         },
         formats: ['cjs']
@@ -37,6 +45,10 @@ export default defineConfig({
     }
   },
   preload: {
+    define: {
+      __ONWARD_ROOT_CAUSE_DIAG__: rootCauseDiagBuildDefine,
+      __ONWARD_INCLUDE_AUTOTEST__: includeAutotestBuildDefine
+    },
     plugins: [externalizeDepsPlugin()],
     build: {
       lib: {
@@ -45,6 +57,10 @@ export default defineConfig({
     }
   },
   renderer: {
+    define: {
+      __ONWARD_ROOT_CAUSE_DIAG__: rootCauseDiagBuildDefine,
+      __ONWARD_INCLUDE_AUTOTEST__: includeAutotestBuildDefine
+    },
     root: '.',
     build: {
       target: 'es2022',

@@ -54,7 +54,7 @@ export function outlineItemKey(item: OutlineItem, parentKey: string): string {
     ? item.target.kind === 'pdf-page'
       ? `pdf:${item.target.page}`
       : `epub:${item.target.href}`
-    : `ln:${item.startLine}`
+    : `ln:${item.startLine}:c${item.startColumn}:k${item.kind}`
   return `${parentKey}/${item.name}:${targetKey}`
 }
 

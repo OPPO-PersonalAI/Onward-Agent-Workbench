@@ -32,8 +32,11 @@ if (-not $ResultFile) {
 }
 New-Item -ItemType Directory -Force (Split-Path -Parent $LogFile) | Out-Null
 New-Item -ItemType Directory -Force (Split-Path -Parent $ResultFile) | Out-Null
-if (Test-Path $LogFile) { Remove-Item $LogFile -Force }
-if (Test-Path $ResultFile) { Remove-Item $ResultFile -Force }
+$AppLogFile = "$LogFile.app"
+$AppErrFile = "$LogFile.err"
+foreach ($pathToClean in @($LogFile, $AppLogFile, $AppErrFile, $ResultFile)) {
+  if (Test-Path $pathToClean) { Remove-Item $pathToClean -Force -ErrorAction SilentlyContinue }
+}
 
 $CdpPort = if ($env:CDP_PORT) { $env:CDP_PORT } else { "9343" }
 $FixtureRoot = Join-Path $env:TEMP ("onward-subpage-outline-cpu-" + [guid]::NewGuid().ToString())
@@ -41,14 +44,16 @@ $UserDataDir = Join-Path $env:TEMP ("onward-subpage-outline-cpu-userdata-" + [gu
 New-Item -ItemType Directory -Force -Path $FixtureRoot, $UserDataDir | Out-Null
 
 $AppProcess = $null
+$TestExit = 1
 try {
   node (Join-Path $RootDir "test/autotest/create-subpage-outline-cpu-fixture.mjs") (Join-Path $FixtureRoot "repo")
-  if ($LASTEXITCODE -ne 0) { throw "fixture builder failed" }
+  if ($LASTEXITCODE -ne 0) { throw "fixture builder failed (exit=$LASTEXITCODE)" }
 
   Write-Host "Starting subpage outline CPU autotest..."
   Write-Host "  Binary:   $AppBin"
   Write-Host "  Fixture:  $FixtureRoot\repo"
   Write-Host "  CDP port: $CdpPort"
+  Write-Host "  Log:      $LogFile"
 
   # Exact-name kill only; never wildcard (process-management safety rule).
   taskkill /IM "$AppName.exe" /F 2>$null | Out-Null
@@ -61,31 +66,74 @@ try {
   $env:ONWARD_AUTOTEST_CWD = (Join-Path $FixtureRoot "repo")
   $env:ONWARD_AUTOTEST_SKIP_CONSENT = "1"
 
+  # Redirect app stdout/stderr to separate files so the CDP test driver can
+  # write directly to $LogFile without hitting a Windows exclusive file lock.
   $AppProcess = Start-Process -FilePath $AppBin -ArgumentList "--remote-debugging-port=$CdpPort" `
-    -RedirectStandardOutput $LogFile -RedirectStandardError "$LogFile.err" -PassThru
+    -RedirectStandardOutput $AppLogFile -RedirectStandardError $AppErrFile -PassThru -NoNewWindow
 
   $env:APP_NAME = $AppName
   $env:APP_MAIN_PID = "$($AppProcess.Id)"
   $env:CDP_PORT = $CdpPort
   $env:RESULT_PATH = $ResultFile
-  node (Join-Path $RootDir "test/autotest/test-subpage-outline-cpu-cdp.mjs") 2>&1 | Tee-Object -FilePath $LogFile -Append
+  node (Join-Path $RootDir "test/autotest/test-subpage-outline-cpu-cdp.mjs") 2>&1 | Tee-Object -FilePath $LogFile
   $TestExit = $LASTEXITCODE
 
   if (Test-Path $ResultFile) {
     Write-Host "=== Result JSON ==="
     Get-Content $ResultFile
   }
-
-  if ($TestExit -ne 0) {
-    Write-Error "Subpage outline CPU autotest FAILED. Log: $LogFile"
-    exit $TestExit
-  }
-  Write-Host "Subpage outline CPU autotest passed"
 } finally {
   if ($AppProcess -and -not $AppProcess.HasExited) {
     Stop-Process -Id $AppProcess.Id -Force -ErrorAction SilentlyContinue
   }
+  if ($AppProcess) {
+    try { $AppProcess.WaitForExit(5000) | Out-Null } catch {}
+    try { $AppProcess.Dispose() } catch {}
+  }
+
+  # Merge app stdout/stderr into $LogFile once the child process releases handles.
+  foreach ($extraLog in @($AppLogFile, $AppErrFile)) {
+    if (Test-Path $extraLog) {
+      for ($attempt = 0; $attempt -lt 25; $attempt++) {
+        try {
+          $lines = Get-Content $extraLog -ErrorAction Stop
+          if ($lines) {
+            Add-Content -Path $LogFile -Value "`n=== $(Split-Path -Leaf $extraLog) ===" -ErrorAction Stop
+            $lines | Add-Content -Path $LogFile -ErrorAction Stop
+          }
+          break
+        } catch {
+          Start-Sleep -Milliseconds 100
+        }
+      }
+      Remove-Item $extraLog -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  Remove-Item Env:\ONWARD_REPO_ROOT -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_USER_DATA_DIR -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_CWD -ErrorAction SilentlyContinue
+  Remove-Item Env:\ONWARD_AUTOTEST_SKIP_CONSENT -ErrorAction SilentlyContinue
+  Remove-Item Env:\APP_NAME -ErrorAction SilentlyContinue
+  Remove-Item Env:\APP_MAIN_PID -ErrorAction SilentlyContinue
+  Remove-Item Env:\CDP_PORT -ErrorAction SilentlyContinue
+  Remove-Item Env:\RESULT_PATH -ErrorAction SilentlyContinue
+
   Remove-Item -Recurse -Force $FixtureRoot, $UserDataDir -ErrorAction SilentlyContinue
   Get-ChildItem -Path $RootDir -Filter "__autotest_*" -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+if (-not (Test-Path $ResultFile)) {
+  Write-Host "Subpage outline CPU autotest FAILED: missing result JSON ($ResultFile). Log: $LogFile" -ForegroundColor Red
+  exit 1
+}
+
+if ($TestExit -ne 0) {
+  Write-Host "Subpage outline CPU autotest FAILED (exit=$TestExit). Log: $LogFile" -ForegroundColor Red
+  exit $TestExit
+}
+
+Write-Host "Subpage outline CPU autotest passed" -ForegroundColor Green

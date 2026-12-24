@@ -4,12 +4,15 @@
  */
 
 import { OutlineItem, OutlineSymbolKind } from './types'
+import type { OutlineSymbolNode } from '../../../types/electron'
 // Markdown heading parsing lives in a pure, monaco-free module so it can be
 // unit-tested in plain Node (CRLF-safety regression coverage).
 import { parseMarkdownOutline } from './outlineMarkdownHeadings'
+import { perfTrace } from '../../../utils/perf-trace'
+import { PERF_TRACE_EVENT } from '../../../utils/perf-trace-names'
 
 // Monaco internal imports for document symbol access (Monaco 0.32+)
-// These are undocumented but stable across 0.32–0.52+.
+// These are undocumented but stable across 0.32–0.55+.
 // @ts-expect-error — internal Monaco module
 import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js'
 // @ts-expect-error — internal Monaco module
@@ -21,8 +24,12 @@ import { OutlineModel } from 'monaco-editor/esm/vs/editor/contrib/documentSymbol
 // Strategy 2: Monaco OutlineModel (language-agnostic, provider-based)
 // ---------------------------------------------------------------------------
 
-function monacoSymbolKindToOutline(kind: number): OutlineSymbolKind {
-  // monaco.languages.SymbolKind mapping
+function monacoSymbolKindToOutline(kind: number, symbolName?: string): OutlineSymbolKind {
+  // Monaco's TypeScript OutlineAdapter does not map Kind.constructorImplementation
+  // in its outlineTypeTable, so constructors fall back to SymbolKind.Variable (12).
+  if (kind === 12 && symbolName === 'constructor') {
+    return OutlineSymbolKind.Constructor
+  }
   const map: Record<number, OutlineSymbolKind> = {
     0: OutlineSymbolKind.File,
     1: OutlineSymbolKind.Module,
@@ -61,7 +68,7 @@ function convertMonacoSymbols(
   return symbols.map((sym) => ({
     name: sym.name,
     detail: sym.detail || undefined,
-    kind: monacoSymbolKindToOutline(sym.kind),
+    kind: monacoSymbolKindToOutline(sym.kind, sym.name),
     startLine: sym.range.startLineNumber,
     startColumn: sym.range.startColumn,
     endLine: sym.range.endLineNumber,
@@ -101,7 +108,85 @@ async function parseViaMonaco(
 }
 
 // ---------------------------------------------------------------------------
-// Strategy 3: Regex fallback for languages without Monaco providers
+// Strategy 3: Tree-sitter WASM in Electron main-process worker_threads
+// ---------------------------------------------------------------------------
+
+const TREE_SITTER_EXTENSIONS = new Set<string>([
+  'cpp', 'cc', 'cxx', 'hpp', 'hh', 'hxx', 'h', 'inl', 'tpp', 'ipp',
+  'c',
+  'py', 'pyw', 'pyi',
+  'rs',
+  'go',
+  'java',
+  'sh', 'bash', 'zsh'
+])
+
+export interface OutlineParseWithMetaResult {
+  items: OutlineItem[]
+  /** Present when the backend worker already capped the symbol tree. */
+  totalCount?: number
+  truncated?: boolean
+  superseded?: boolean
+}
+
+function convertWorkerNodes(nodes: OutlineSymbolNode[]): OutlineItem[] {
+  return nodes.map((node) => ({
+    name: node.name,
+    detail: node.detail,
+    kind: node.kind as OutlineSymbolKind,
+    startLine: node.startLine,
+    startColumn: node.startColumn,
+    endLine: node.endLine,
+    endColumn: node.endColumn,
+    children: node.children.length > 0 ? convertWorkerNodes(node.children) : [],
+    depth: node.depth,
+  }))
+}
+
+async function parseViaTreeSitterWorker(
+  content: string,
+  filePath: string,
+  ext: string
+): Promise<OutlineParseWithMetaResult | null> {
+  if (!TREE_SITTER_EXTENSIONS.has(ext)) return null
+  const parseSymbols = window.electronAPI?.outline?.parseSymbols
+  if (typeof parseSymbols !== 'function') {
+    perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_PARSE_FALLBACK, {
+      ext,
+      reason: 'ipc-unavailable'
+    })
+    return null
+  }
+
+  try {
+    const result = await parseSymbols(filePath, content)
+    if (!result || !result.supported) return null
+    if (result.superseded) {
+      return { items: [], superseded: true }
+    }
+    if (result.error) {
+      perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_PARSE_FALLBACK, {
+        ext,
+        reason: result.error.slice(0, 160)
+      })
+      return null
+    }
+    return {
+      items: convertWorkerNodes(result.items),
+      totalCount: result.totalCount,
+      truncated: result.truncated
+    }
+  } catch (error) {
+    perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_PARSE_FALLBACK, {
+      ext,
+      reason: (error instanceof Error ? error.message : String(error)).slice(0, 160)
+    })
+    return null
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strategy 4: Regex fallback for unbundled languages or worker failure
 // ---------------------------------------------------------------------------
 
 interface RegexPattern {
@@ -131,19 +216,20 @@ const LANGUAGE_PATTERNS: Record<string, RegexPattern[]> = {
     { pattern: /^\s*impl(?:<[^>]*>)?\s+(\w+)/, kind: OutlineSymbolKind.Class, nameGroup: 1 },
   ],
   c: [
-    { pattern: /^\s*(?:class|struct)\s+(\w+)/, kind: OutlineSymbolKind.Class, nameGroup: 1 },
+    { pattern: /^\s*struct\s+(\w+)/, kind: OutlineSymbolKind.Struct, nameGroup: 1 },
     { pattern: /^(?:[\w*]+\s+)+(\w+)\s*\([^)]*\)\s*\{?\s*$/, kind: OutlineSymbolKind.Function, nameGroup: 1 },
   ],
   cpp: [
-    { pattern: /^\s*(?:class|struct)\s+(\w+)/, kind: OutlineSymbolKind.Class, nameGroup: 1 },
-    { pattern: /^\s*namespace\s+(\w+)/, kind: OutlineSymbolKind.Namespace, nameGroup: 1 },
+    { pattern: /^\s*class\s+(\w+)/, kind: OutlineSymbolKind.Class, nameGroup: 1 },
+    { pattern: /^\s*struct\s+(\w+)/, kind: OutlineSymbolKind.Struct, nameGroup: 1 },
+    { pattern: /^\s*namespace\s+([\w:]+)/, kind: OutlineSymbolKind.Namespace, nameGroup: 1 },
     { pattern: /^(?:[\w*:&]+\s+)+(\w+)\s*\([^)]*\)\s*(?:const\s*)?\{?\s*$/, kind: OutlineSymbolKind.Function, nameGroup: 1 },
   ],
   java: [
     { pattern: /^\s*(?:public|private|protected)?\s*(?:static\s+)?class\s+(\w+)/, kind: OutlineSymbolKind.Class, nameGroup: 1 },
     { pattern: /^\s*(?:public|private|protected)?\s*interface\s+(\w+)/, kind: OutlineSymbolKind.Interface, nameGroup: 1 },
     { pattern: /^\s*(?:public|private|protected)?\s*enum\s+(\w+)/, kind: OutlineSymbolKind.Enum, nameGroup: 1 },
-    { pattern: /^\s*(?:public|private|protected)\s+(?:static\s+)?(?:[\w<>\[\]]+)\s+(\w+)\s*\(/, kind: OutlineSymbolKind.Method, nameGroup: 1 },
+    { pattern: /^\s*(?:public|private|protected)\s+(?:static\s+)?(?:[\w<>[\]]+)\s+(\w+)\s*\(/, kind: OutlineSymbolKind.Method, nameGroup: 1 },
   ],
   shell: [
     { pattern: /^\s*function\s+(\w+)/, kind: OutlineSymbolKind.Function, nameGroup: 1 },
@@ -167,15 +253,20 @@ const LANGUAGE_PATTERNS: Record<string, RegexPattern[]> = {
 const EXTENSION_TO_REGEX_LANG: Record<string, string> = {
   py: 'python',
   pyw: 'python',
+  pyi: 'python',
   go: 'go',
   rs: 'rust',
   c: 'c',
-  h: 'c',
+  h: 'cpp',
   cpp: 'cpp',
   cc: 'cpp',
   cxx: 'cpp',
   hpp: 'cpp',
+  hh: 'cpp',
   hxx: 'cpp',
+  inl: 'cpp',
+  tpp: 'cpp',
+  ipp: 'cpp',
   java: 'java',
   sh: 'shell',
   bash: 'shell',
@@ -234,7 +325,6 @@ function parseViaRegex(lines: string[], path: string): OutlineItem[] | null {
 function buildPythonHierarchy(items: OutlineItem[], lines: string[]): OutlineItem[] {
   if (items.length === 0) return []
 
-  // Calculate indentation for each item
   const indents = items.map((item) => {
     const line = lines[item.startLine - 1]
     const leadingSpaces = line.match(/^(\s*)/)?.[1].length ?? 0
@@ -272,37 +362,49 @@ function buildPythonHierarchy(items: OutlineItem[], lines: string[]): OutlineIte
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown', 'mdx'])
 const MAX_LINES = 100_000
 
+export async function parseOutlineSymbolsWithMeta(
+  content: string,
+  filePath: string,
+  model: import('monaco-editor').editor.ITextModel | null,
+): Promise<OutlineParseWithMetaResult> {
+  const ext = getExtension(filePath)
+
+  // Strategy 1: Markdown
+  if (MARKDOWN_EXTENSIONS.has(ext)) {
+    const lines = content.split(/\r\n|\r|\n/)
+    if (lines.length > MAX_LINES) return { items: [] }
+    return { items: parseMarkdownOutline(content) }
+  }
+
+  // Strategy 2: Monaco OutlineModel — works for any language with a registered provider
+  // (TS, JS, JSON, CSS, HTML, etc.)
+  if (model) {
+    const monacoResult = await parseViaMonaco(model)
+    if (monacoResult && monacoResult.length > 0) return { items: monacoResult }
+  }
+
+  // Strategy 3: Tree-sitter WASM in main-process worker_threads
+  const treeSitterResult = await parseViaTreeSitterWorker(content, filePath, ext)
+  if (treeSitterResult !== null) {
+    return treeSitterResult
+  }
+
+  // Strategy 4: Regex fallback for unbundled extensions or worker failure
+  const lines = content.split(/\r\n|\r|\n/)
+  if (lines.length > MAX_LINES) return { items: [] }
+  const regexResult = parseViaRegex(lines, filePath)
+  if (regexResult) return { items: regexResult }
+
+  return { items: [] }
+}
+
 export async function parseOutlineSymbols(
   content: string,
   filePath: string,
   model: import('monaco-editor').editor.ITextModel | null,
 ): Promise<OutlineItem[]> {
-  // Split on all line-ending styles (\r\n, \r, \n) so a CRLF-checked-out file
-  // (the Windows default with core.autocrlf=true) does not leave a trailing '\r'
-  // on every line, which would break the line-anchored regex fallbacks below.
-  // The markdown strategy does its own CRLF-safe split inside parseMarkdownOutline.
-  const lines = content.split(/\r\n|\r|\n/)
-  if (lines.length > MAX_LINES) return []
-
-  const ext = getExtension(filePath)
-
-  // Strategy 1: Markdown
-  if (MARKDOWN_EXTENSIONS.has(ext)) {
-    return parseMarkdownOutline(content)
-  }
-
-  // Strategy 2: Monaco OutlineModel — works for any language with a registered provider
-  // (TS, JS, JSON, CSS, HTML, etc.) No hardcoded language whitelist needed.
-  if (model) {
-    const monacoResult = await parseViaMonaco(model)
-    if (monacoResult && monacoResult.length > 0) return monacoResult
-  }
-
-  // Strategy 3: Regex fallback for languages without Monaco providers
-  const regexResult = parseViaRegex(lines, filePath)
-  if (regexResult) return regexResult
-
-  return []
+  const result = await parseOutlineSymbolsWithMeta(content, filePath, model)
+  return result.items
 }
 
 export function countSymbols(items: OutlineItem[]): number {

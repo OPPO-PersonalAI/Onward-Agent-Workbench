@@ -13,10 +13,11 @@ const { spawnSync } = require('child_process')
 const { readFileSync } = require('fs')
 const { join } = require('path')
 
-function run(command, args) {
+function run(command, args, extraEnv) {
   const result = spawnSync(command, args, {
     stdio: 'inherit',
-    shell: process.platform === 'win32'
+    shell: process.platform === 'win32',
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
   })
   if (result.error) {
     throw result.error
@@ -174,7 +175,8 @@ run('pnpm', ['generate-notices'])
 run('node', [join(__dirname, 'ensure-node-pty-spawn-helper.js')])
 run('node', [join(__dirname, 'ensure-windows-process-tree.js')])
 run('node', [join(__dirname, 'ensure-windows-updater.js')])
-run('electron-vite', ['build'])
+run('electron-vite', ['build'], { ONWARD_INCLUDE_AUTOTEST: '0' })
+run('node', [join(__dirname, 'ensure-tree-sitter-wasms.js')])
 
 // On Windows with shell: true, arguments containing spaces must be quoted
 const q = process.platform === 'win32' ? '"' : ''

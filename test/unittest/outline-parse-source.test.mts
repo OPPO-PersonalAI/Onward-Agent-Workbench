@@ -83,3 +83,38 @@ test('OPS-U-05 Windows-style model path matches repo-relative file path', () => 
     true
   )
 })
+
+test('OPS-U-06 UNC paths preserve leading // across backslash, forward-slash, extended UNC, and file:// URIs', () => {
+  const expected = '//fileserver/share/repo/docs/notes.md'
+  assert.equal(normalizeOutlinePathForCompare('\\\\fileserver\\share\\repo\\docs\\notes.md'), expected)
+  assert.equal(normalizeOutlinePathForCompare('//fileserver/share//repo/docs/notes.md'), expected)
+  assert.equal(normalizeOutlinePathForCompare('\\\\?\\UNC\\FILESERVER\\Share\\repo\\docs\\notes.md'), expected)
+  assert.equal(normalizeOutlinePathForCompare('file://fileserver/share/repo/docs/notes.md'), expected)
+  assert.equal(normalizeOutlinePathForCompare('file:////fileserver/share/repo/docs/notes.md'), expected)
+  // UNC path must not collapse into a POSIX single-slash path.
+  assert.notEqual(
+    normalizeOutlinePathForCompare('\\\\fileserver\\share\\repo\\docs\\notes.md'),
+    normalizeOutlinePathForCompare('/fileserver/share/repo/docs/notes.md')
+  )
+  // Local file://localhost/... stays local (not treated as a UNC host).
+  assert.equal(
+    normalizeOutlinePathForCompare('file://localhost/Users/dev/repo/docs/notes.md'),
+    'users/dev/repo/docs/notes.md'
+  )
+})
+
+test('OPS-U-07 Monaco UNC model matches both repo-relative and absolute UNC file paths', () => {
+  const uncModel = {
+    uri: {
+      path: '/share/repo/docs/notes.md',
+      fsPath: '\\\\fileserver\\share\\repo\\docs\\notes.md',
+      toString: () => 'file://fileserver/share/repo/docs/notes.md'
+    },
+    getValue: () => '# Live UNC edit'
+  }
+
+  assert.equal(doesModelUriMatchFilePath(uncModel, 'docs/notes.md'), true)
+  assert.equal(doesModelUriMatchFilePath(uncModel, '//fileserver/share/repo/docs/notes.md'), true)
+  assert.equal(doesModelUriMatchFilePath(uncModel, '\\\\?\\UNC\\fileserver\\share\\repo\\docs\\notes.md'), true)
+  assert.equal(doesModelUriMatchFilePath(uncModel, '\\\\other-server\\share\\repo\\docs\\notes.md'), false)
+})

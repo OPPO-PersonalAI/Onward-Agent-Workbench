@@ -28,8 +28,8 @@
     "compile:changelog": "node scripts/compile-changelog.js",
     "generate:changelog": "node scripts/generate-changelog.js",
     "generate:icons": "node scripts/generate-icons.js",
-    "pack": "node scripts/ensure-node-pty-spawn-helper.js && node scripts/ensure-windows-process-tree.js && node scripts/ensure-windows-updater.js && electron-vite build && electron-builder --dir",
-    "dist": "node scripts/ensure-node-pty-spawn-helper.js && node scripts/ensure-windows-process-tree.js && node scripts/ensure-windows-updater.js && electron-vite build && electron-builder",
+    "pack": "node scripts/ensure-node-pty-spawn-helper.js && node scripts/ensure-windows-process-tree.js && node scripts/ensure-windows-updater.js && electron-vite build && node scripts/ensure-tree-sitter-wasms.js && electron-builder --dir",
+    "dist": "node scripts/ensure-node-pty-spawn-helper.js && node scripts/ensure-windows-process-tree.js && node scripts/ensure-windows-updater.js && electron-vite build && node scripts/ensure-tree-sitter-wasms.js && electron-builder",
     "dist:dev": "node scripts/dist-dev.js",
     "dist:release": "node scripts/dist-release.js",
     "generate-notices": "license-checker-rseidelsohn --production --plainVertical --out ThirdPartyNotices.txt && node scripts/normalize-notices.js",
@@ -45,7 +45,10 @@
       "output": "release"
     },
     "files": [
-      "out/**/*"
+      "out/**/*",
+      "!out/tree-sitter/**",
+      "!node_modules/node-pty/third_party/conpty/**",
+      "!node_modules/node-pty/prebuilds/win32-*/conpty/**"
     ],
     "asarUnpack": [
       "node_modules/@parcel/watcher/**",
@@ -58,7 +61,15 @@
     "extraResources": [
       {
         "from": "resources",
-        "to": "resources"
+        "to": "resources",
+        "filter": [
+          "**/*",
+          "!test-preview.png"
+        ]
+      },
+      {
+        "from": "out/tree-sitter",
+        "to": "tree-sitter"
       },
       {
         "from": "NOTICE.txt",
@@ -129,6 +140,7 @@
     "panzoom": "^9.4.4",
     "posthog-node": "^5.45.2",
     "seti-icons": "0.0.4",
+    "web-tree-sitter": "0.25.10",
     "yauzl": "^3.3.0",
     "yazl": "^3.3.1"
   },
@@ -198,6 +210,7 @@
     "playwright-core": "^1.63.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "tree-sitter-wasms": "0.1.13",
     "typescript": "^5.3.0",
     "vite": "^6.4.2"
   },

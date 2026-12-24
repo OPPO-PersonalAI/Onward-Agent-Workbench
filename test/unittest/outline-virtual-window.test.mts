@@ -73,7 +73,7 @@ test('OVW-U-03: flat keys match the recursive renderItem key format', () => {
   const rootKey = outlineItemKey(root, '')
   assert.equal(rows[0].key, rootKey)
   assert.equal(rows[1].key, outlineItemKey(child, rootKey))
-  assert.equal(rootKey, `/root:ln:${root.startLine}`)
+  assert.equal(rootKey, `/root:ln:${root.startLine}:c${root.startColumn}:k${root.kind}`)
 })
 
 test('OVW-U-04: window covers the viewport plus overscan on both edges', () => {

@@ -30,6 +30,8 @@ export enum OutlineSymbolKind {
   Event,
   Operator,
   TypeParameter,
+  Macro = 26,
+  TypeAlias = 27,
   // Markdown headings
   Heading1 = 100,
   Heading2,
@@ -38,6 +40,10 @@ export enum OutlineSymbolKind {
   Heading5,
   Heading6,
 }
+
+export type OutlineFilterCategory = 'all' | 'types' | 'functions' | 'variables' | 'macros'
+
+export type OutlineSortMode = 'position' | 'name' | 'kind'
 
 export type OutlineNavigationTarget =
   | {

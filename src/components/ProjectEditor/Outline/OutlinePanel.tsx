@@ -6,9 +6,16 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../i18n/useI18n'
 import { trackFeatureUse } from '../../../telemetry/track-feature-use'
-import type { OutlineItem } from './types'
+import type { OutlineFilterCategory, OutlineItem, OutlineSortMode } from './types'
 import { OutlineSymbolKind } from './types'
 import { countSymbols } from './outlineParser'
+import {
+  OUTLINE_FILTER_CATEGORIES,
+  collectExpandableOutlineKeys,
+  filterAndSortOutlineItems,
+  hasCodeOutlineSymbols,
+  nextOutlineSortMode
+} from './outlineFilterSort'
 import { alignElementCenter } from '../utils/scrollCenter'
 import type { OutlineTruncation } from './outlineTruncation'
 import {
@@ -78,17 +85,19 @@ function getIconInfo(kind: OutlineSymbolKind): { label: string; className: strin
     case OutlineSymbolKind.Interface:
       return { label: 'I', className: 'kind-interface' }
     case OutlineSymbolKind.Function:
-      return { label: 'f', className: 'kind-function' }
+      return { label: 'ƒ', className: 'kind-function' }
     case OutlineSymbolKind.Method:
       return { label: 'm', className: 'kind-method' }
     case OutlineSymbolKind.Constructor:
       return { label: 'c', className: 'kind-constructor' }
+    case OutlineSymbolKind.Operator:
+      return { label: '±', className: 'kind-operator' }
     case OutlineSymbolKind.Variable:
       return { label: 'v', className: 'kind-variable' }
     case OutlineSymbolKind.Property:
       return { label: 'p', className: 'kind-property' }
     case OutlineSymbolKind.Field:
-      return { label: 'f', className: 'kind-field' }
+      return { label: 'F', className: 'kind-field' }
     case OutlineSymbolKind.Constant:
       return { label: 'K', className: 'kind-constant' }
     case OutlineSymbolKind.Enum:
@@ -103,8 +112,16 @@ function getIconInfo(kind: OutlineSymbolKind): { label: string; className: strin
       return { label: 'M', className: 'kind-module' }
     case OutlineSymbolKind.Package:
       return { label: 'P', className: 'kind-package' }
+    case OutlineSymbolKind.Macro:
+      return { label: '#', className: 'kind-macro' }
+    case OutlineSymbolKind.TypeAlias:
+      return { label: 'T', className: 'kind-type-alias' }
+    case OutlineSymbolKind.TypeParameter:
+      return { label: '<>', className: 'kind-type-param' }
+    case OutlineSymbolKind.Event:
+      return { label: '!', className: 'kind-event' }
     case OutlineSymbolKind.Key:
-      return { label: 'K', className: 'kind-key' }
+      return { label: 'k', className: 'kind-key' }
     case OutlineSymbolKind.Object:
       return { label: 'O', className: 'kind-object' }
     case OutlineSymbolKind.Heading1:
@@ -129,21 +146,6 @@ function matchesByTarget(a: OutlineItem, b: OutlineItem): boolean {
     return a.target.href === b.target.href
   }
   return false
-}
-
-function matchesFilter(item: OutlineItem, query: string): boolean {
-  if (item.name.toLowerCase().includes(query)) return true
-  return item.children.some((child) => matchesFilter(child, query))
-}
-
-function filterItems(items: OutlineItem[], query: string): OutlineItem[] {
-  if (!query) return items
-  return items
-    .filter((item) => matchesFilter(item, query))
-    .map((item) => ({
-      ...item,
-      children: filterItems(item.children, query),
-    }))
 }
 
 function collectHeadings(items: OutlineItem[]): OutlineItem[] {
@@ -236,6 +238,8 @@ function OutlinePanelImpl({
 }: OutlinePanelProps) {
   const { t } = useI18n()
   const [filter, setFilter] = useState('')
+  const [category, setCategory] = useState<OutlineFilterCategory>('all')
+  const [sortMode, setSortMode] = useState<OutlineSortMode>('position')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const filterInputRef = useRef<HTMLInputElement>(null)
   const activeRef = useRef<HTMLDivElement>(null)
@@ -255,11 +259,29 @@ function OutlinePanelImpl({
 
   const totalCount = useMemo(() => countSymbols(symbols), [symbols])
   const showFilter = totalCount > FILTER_THRESHOLD
+  const showCodeControls = useMemo(
+    () => !isMarkdown && !onItemNavigate && hasCodeOutlineSymbols(symbols),
+    [isMarkdown, onItemNavigate, symbols]
+  )
 
   const normalizedFilter = filter.trim().toLowerCase()
+  const activeCategory: OutlineFilterCategory = showCodeControls ? category : 'all'
+  const activeSortMode: OutlineSortMode = showCodeControls ? sortMode : 'position'
   const filteredSymbols = useMemo(
-    () => filterItems(symbols, normalizedFilter),
-    [symbols, normalizedFilter]
+    () => filterAndSortOutlineItems(symbols, {
+      query: normalizedFilter,
+      category: activeCategory,
+      sortMode: activeSortMode
+    }),
+    [symbols, normalizedFilter, activeCategory, activeSortMode]
+  )
+  const expandableKeys = useMemo(
+    () => collectExpandableOutlineKeys(filteredSymbols, outlineItemKey),
+    [filteredSymbols]
+  )
+  const allCollapsed = useMemo(
+    () => expandableKeys.length > 0 && expandableKeys.every((key) => collapsed.has(key)),
+    [expandableKeys, collapsed]
   )
 
   // Variable-height windowed rendering for large outlines (e.g. JSON, HTML,
@@ -561,6 +583,8 @@ function OutlinePanelImpl({
     if (item.target) return matchesByTarget(effectiveActiveItem, item)
     return (
       effectiveActiveItem.startLine === item.startLine &&
+      effectiveActiveItem.startColumn === item.startColumn &&
+      effectiveActiveItem.kind === item.kind &&
       effectiveActiveItem.name === item.name
     )
   }, [effectiveActiveItem])
@@ -574,9 +598,11 @@ function OutlinePanelImpl({
   const flatRowCountRef = useRef(flatRows.length)
   flatRowCountRef.current = flatRows.length
 
-  // Reset filter, collapsed state, and measured height cache on file switch
+  // Reset filter, category, sort mode, collapsed state, and measured height cache on file switch
   useEffect(() => {
     setFilter('')
+    setCategory('all')
+    setSortMode('position')
     setCollapsed(new Set())
     measuredHeightsRef.current.clear()
     setVirtualScrollTop(0)
@@ -587,17 +613,21 @@ function OutlinePanelImpl({
   // when the highlighted heading / symbol changes. Pauses while the user is
   // interacting with the outline themselves (3 s after the last user scroll).
   useEffect(() => {
-    const diag = ((window as unknown) as { __onwardOutlineAutoCenterDiag?: {
-      effectFires: number; skippedInitial: number; skippedSuppress: number;
-      skippedUserScroll: number; skippedNoActive: number; scrolled: number;
-      lastTriggerName: string | null; lastSkipReason: string | null
-    } }).__onwardOutlineAutoCenterDiag ??= {
-      effectFires: 0, skippedInitial: 0, skippedSuppress: 0,
-      skippedUserScroll: 0, skippedNoActive: 0, scrolled: 0,
-      lastTriggerName: null, lastSkipReason: null
+    const diag = window.electronAPI?.debug?.autotest
+      ? (((window as unknown) as { __onwardOutlineAutoCenterDiag?: {
+          effectFires: number; skippedInitial: number; skippedSuppress: number;
+          skippedUserScroll: number; skippedNoActive: number; scrolled: number;
+          lastTriggerName: string | null; lastSkipReason: string | null
+        } }).__onwardOutlineAutoCenterDiag ??= {
+          effectFires: 0, skippedInitial: 0, skippedSuppress: 0,
+          skippedUserScroll: 0, skippedNoActive: 0, scrolled: 0,
+          lastTriggerName: null, lastSkipReason: null
+        })
+      : null
+    if (diag) {
+      diag.effectFires += 1
+      diag.lastTriggerName = effectiveActiveItem?.name ?? null
     }
-    diag.effectFires += 1
-    diag.lastTriggerName = effectiveActiveItem?.name ?? null
     const initial = initialScrollTargetRef.current
     // A pending initial-scroll restore must win over active-item centering.
     // The snapshot ref alone is not enough: the saved scrollTop can arrive
@@ -611,32 +641,42 @@ function OutlinePanelImpl({
       !initialScrollAppliedRef.current &&
       ((typeof initial === 'number' && initial > 0) || pendingInitialFromProp)
     ) {
-      diag.skippedInitial += 1
-      diag.lastSkipReason = 'initial'
+      if (diag) {
+        diag.skippedInitial += 1
+        diag.lastSkipReason = 'initial'
+      }
       return
     }
     const tree = treeRef.current
     const active = activeRef.current
     const virtualized = isVirtualizedRef.current
     if (!tree || (!virtualized && !active) || (virtualized && activeFlatIndexRef.current < 0)) {
-      diag.skippedNoActive += 1
-      diag.lastSkipReason = 'no-active-ref'
+      if (diag) {
+        diag.skippedNoActive += 1
+        diag.lastSkipReason = 'no-active-ref'
+      }
       return
     }
     const now = performance.now()
     if (now < suppressActiveRevealUntilRef.current) {
-      diag.skippedSuppress += 1
-      diag.lastSkipReason = 'suppress-window'
+      if (diag) {
+        diag.skippedSuppress += 1
+        diag.lastSkipReason = 'suppress-window'
+      }
       return
     }
     if (now - lastUserScrollAtRef.current < USER_SCROLL_PAUSE_MS) {
-      diag.skippedUserScroll += 1
-      diag.lastSkipReason = 'user-scroll-pause'
+      if (diag) {
+        diag.skippedUserScroll += 1
+        diag.lastSkipReason = 'user-scroll-pause'
+      }
       return
     }
     programmaticScrollUntilRef.current = now + PROGRAMMATIC_SCROLL_SETTLE_MS
-    diag.scrolled += 1
-    diag.lastSkipReason = null
+    if (diag) {
+      diag.scrolled += 1
+      diag.lastSkipReason = null
+    }
     if (virtualized) {
       // The active row may be outside the rendered window; center it via
       // variable-height prefix-sum offsets instead of an unmounted DOM node.
@@ -802,6 +842,38 @@ function OutlinePanelImpl({
     [isOutlineTargetLocked, onOutlineTargetChange]
   )
 
+  const handleToggleCollapseAll = useCallback(() => {
+    if (expandableKeys.length === 0) return
+    const nextCollapseAll = !allCollapsed
+    setCollapsed(nextCollapseAll ? new Set(expandableKeys) : new Set())
+    perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_CONTROL_ACTION, {
+      ph: 'i',
+      action: nextCollapseAll ? 'collapse-all' : 'expand-all',
+      value: expandableKeys.length
+    })
+  }, [allCollapsed, expandableKeys])
+
+  const handleCycleSortMode = useCallback(() => {
+    setSortMode((prev) => {
+      const next = nextOutlineSortMode(prev)
+      perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_CONTROL_ACTION, {
+        ph: 'i',
+        action: 'sort',
+        value: next
+      })
+      return next
+    })
+  }, [])
+
+  const handleSelectCategory = useCallback((next: OutlineFilterCategory) => {
+    setCategory(next)
+    perfTrace(PERF_TRACE_EVENT.RENDERER_OUTLINE_CONTROL_ACTION, {
+      ph: 'i',
+      action: 'category',
+      value: next
+    })
+  }, [])
+
   const toggleCollapse = useCallback((key: string, e: React.MouseEvent) => {
     e.stopPropagation()
     setCollapsed((prev) => {
@@ -840,6 +912,9 @@ function OutlinePanelImpl({
         <div
           ref={isActive ? activeRef : undefined}
           className={`outline-panel-item ${isActive ? 'active' : ''}`}
+          data-outline-item-name={item.name}
+          data-outline-item-kind={item.kind}
+          data-outline-item-depth={item.depth}
           style={{ paddingLeft: OUTLINE_BASE_PADDING_LEFT + indent }}
           title={fullTitle}
           onClick={() => handleItemClick(item)}
@@ -902,22 +977,80 @@ function OutlinePanelImpl({
     <div className="outline-panel">
       <div className="outline-panel-header">
         <span className="outline-panel-title">{t('outlinePanel.title')}</span>
-        {isLoading && <span className="outline-panel-loading">{t('outlinePanel.loading')}</span>}
-        {truncation?.truncated && (
-          <span
-            className="outline-panel-truncated"
-            title={t('outlinePanel.truncated.tooltip', {
-              kept: String(truncation.keptCount),
-              total: String(truncation.totalCount)
-            })}
-          >
-            {t('outlinePanel.truncated', {
-              kept: String(truncation.keptCount),
-              total: String(truncation.totalCount)
-            })}
-          </span>
-        )}
+        <div className="outline-panel-header-actions">
+          {isLoading && <span className="outline-panel-loading">{t('outlinePanel.loading')}</span>}
+          {truncation?.truncated && (
+            <span
+              className="outline-panel-truncated"
+              title={t('outlinePanel.truncated.tooltip', {
+                kept: String(truncation.keptCount),
+                total: String(truncation.totalCount)
+              })}
+            >
+              {t('outlinePanel.truncated', {
+                kept: String(truncation.keptCount),
+                total: String(truncation.totalCount)
+              })}
+            </span>
+          )}
+          {showCodeControls && (
+            <>
+              <button
+                type="button"
+                className="outline-panel-action-btn"
+                data-outline-action="cycle-sort"
+                data-outline-sort={activeSortMode}
+                title={t('outlinePanel.sort.tooltip', {
+                  mode: t(`outlinePanel.sort.${activeSortMode}`)
+                })}
+                onClick={handleCycleSortMode}
+              >
+                {t(`outlinePanel.sort.${activeSortMode}`)}
+              </button>
+              {expandableKeys.length > 0 && (
+                <button
+                  type="button"
+                  className="outline-panel-action-btn outline-panel-action-icon-btn"
+                  data-outline-action="toggle-collapse-all"
+                  data-outline-collapsed-all={allCollapsed ? 'true' : 'false'}
+                  title={allCollapsed ? t('outlinePanel.action.expandAll') : t('outlinePanel.action.collapseAll')}
+                  aria-label={allCollapsed ? t('outlinePanel.action.expandAll') : t('outlinePanel.action.collapseAll')}
+                  onClick={handleToggleCollapseAll}
+                >
+                  {allCollapsed ? (
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 6l4-3 4 3" />
+                      <path d="M4 10l4 3 4-3" />
+                    </svg>
+                  ) : (
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 3l4 3 4-3" />
+                      <path d="M4 13l4-3 4 3" />
+                    </svg>
+                  )}
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
+      {showCodeControls && (
+        <div className="outline-panel-kind-bar" role="toolbar" aria-label={t('outlinePanel.title')}>
+          {OUTLINE_FILTER_CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              className={`outline-panel-kind-pill${activeCategory === cat ? ' active' : ''}`}
+              data-outline-category={cat}
+              aria-pressed={activeCategory === cat}
+              title={t(`outlinePanel.category.${cat}.tooltip`)}
+              onClick={() => handleSelectCategory(cat)}
+            >
+              {t(`outlinePanel.category.${cat}`)}
+            </button>
+          ))}
+        </div>
+      )}
       {isMarkdown && onOutlineTargetChange && (
         <div className="outline-panel-target-bar">
           <span className="outline-panel-target-label">{t('outlinePanel.target.label')}</span>
@@ -960,7 +1093,9 @@ function OutlinePanelImpl({
         <div className="outline-panel-font-probe" ref={fontProbeRef} aria-hidden="true" />
         {!isLoading && filteredSymbols.length === 0 ? (
           <div className="outline-panel-empty">
-            {normalizedFilter ? t('outlinePanel.empty.noMatch') : t('outlinePanel.empty.noSymbols')}
+            {normalizedFilter || activeCategory !== 'all'
+              ? t('outlinePanel.empty.noMatch')
+              : t('outlinePanel.empty.noSymbols')}
           </div>
         ) : isVirtualized ? (
           <div
