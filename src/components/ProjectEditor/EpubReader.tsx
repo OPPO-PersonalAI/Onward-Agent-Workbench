@@ -173,6 +173,7 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const bookRef = useRef<Book | null>(null)
+  const progressStateRef = useRef<EpubReaderProgress | null>(null)
   const renditionRef = useRef<Rendition | null>(null)
   const sessionStateRef = useRef<EpubReaderSessionState | null>(null)
   const themeSessionHashRef = useRef('')
@@ -283,6 +284,7 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
     let pendingRelocation: { start?: { cfi?: string; href?: string } } | null = null
     let recoveryTimer: number | null = null
     const coordinator = createSerialEpubTaskCoordinator()
+    const isAutotest = Boolean(window.electronAPI?.debug?.autotest)
     const progressHost = window as unknown as { __onwardEpubReaderProgress?: EpubReaderProgress }
     const progressState: EpubReaderProgress = {
       sessionId,
@@ -302,7 +304,10 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
       lastLocationCfi: null,
       appliedFontPct: null
     }
-    progressHost.__onwardEpubReaderProgress = progressState
+    progressStateRef.current = progressState
+    if (isAutotest) {
+      progressHost.__onwardEpubReaderProgress = progressState
+    }
 
     const isCurrentSession = () => Boolean(
       !disposed
@@ -310,7 +315,7 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
       && renditionRef.current === rendition
       && sessionStateRef.current
       && isCurrentEpubSessionEvent(sessionStateRef.current, sessionId)
-      && progressHost.__onwardEpubReaderProgress === progressState
+      && progressStateRef.current === progressState
     )
     const publishSessionState = (nextState: EpubReaderSessionState) => {
       sessionState = nextState
@@ -635,7 +640,10 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
       if (renditionRef.current === rendition) renditionRef.current = null
       try { book?.destroy() } catch { /* ignore */ }
       if (bookRef.current === book) bookRef.current = null
-      if (progressHost.__onwardEpubReaderProgress === progressState) {
+      if (progressStateRef.current === progressState) {
+        progressStateRef.current = null
+      }
+      if (isAutotest && progressHost.__onwardEpubReaderProgress === progressState) {
         delete progressHost.__onwardEpubReaderProgress
       }
     }
@@ -670,9 +678,7 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
       fontRenderInitializedRef.current = true
       return
     }
-    const progress = (window as unknown as {
-      __onwardEpubReaderProgress?: EpubReaderProgress
-    }).__onwardEpubReaderProgress
+    const progress = progressStateRef.current
     const anchor = progress?.lastLocationCfi || progress?.lastLocationHref || undefined
     void requestNavigationRef.current?.({ kind: 'font', target: anchor, fontPct, reason: 'font' })
   }, [fontPct])
@@ -807,7 +813,9 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
     setSearching(true)
     try {
       const { hits, trace } = await runSearch(searchQuery)
-      ;(window as unknown as { __onwardEpubSearchTrace?: Record<string, unknown> }).__onwardEpubSearchTrace = trace
+      if (window.electronAPI?.debug?.autotest) {
+        ;(window as unknown as { __onwardEpubSearchTrace?: Record<string, unknown> }).__onwardEpubSearchTrace = trace
+      }
       setSearchHits(hits)
       setSearchHitsOpen(hits.length > 0)
     } finally {
@@ -818,6 +826,7 @@ export const EpubReader = forwardRef<EpubReaderHandle, EpubReaderProps>(function
   // Expose debug hook for autotests — so a test can invoke search directly
   // and read the trace without relying on UI click events.
   useEffect(() => {
+    if (!window.electronAPI?.debug?.autotest) return
     const hook = {
       runSearch: async (query: string) => {
         const result = await runSearch(query)

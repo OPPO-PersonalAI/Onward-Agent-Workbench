@@ -36,7 +36,6 @@ import {
   shouldSyncPreviewScrollFromEditor,
   type ExternalFileConflictBannerState
 } from './utils/markdownPreviewSync'
-import { runAllTests } from '../../autotest/autotest-runner'
 import type { AutotestContext, CpuSummary, ProjectEditorDebugApi, TestResult } from '../../autotest/types'
 import 'katex/dist/katex.min.css'
 import {
@@ -1139,6 +1138,8 @@ function resolveMonacoLanguage(filePath: string | null): string {
     bash: 'shell',
     zsh: 'shell',
     py: 'python',
+    pyw: 'python',
+    pyi: 'python',
     java: 'java',
     go: 'go',
     rs: 'rust',
@@ -1148,6 +1149,11 @@ function resolveMonacoLanguage(filePath: string | null): string {
     c: 'c',
     h: 'cpp',
     hpp: 'cpp',
+    hh: 'cpp',
+    hxx: 'cpp',
+    inl: 'cpp',
+    tpp: 'cpp',
+    ipp: 'cpp',
     cs: 'csharp',
     php: 'php',
     rb: 'ruby',
@@ -7752,36 +7758,46 @@ export function ProjectEditor({
   // Pin, Recent, ...) and by the "Locate current file" header button.
   const revealFileInBrowser = useCallback(
     async (filePath: string | null, opts: { force?: boolean } = {}) => {
-      const diag = ((window as unknown) as { __onwardFileBrowserRevealDiag?: {
-        calls: number; skippedNoPath: number; skippedPaused: number;
-        skippedNoContainer: number; skippedNoRow: number; scrolled: number;
-        lastPath: string | null; lastReason: string | null;
-        lastForce: boolean; lastAncestorCount: number
-      } }).__onwardFileBrowserRevealDiag ??= {
-        calls: 0, skippedNoPath: 0, skippedPaused: 0,
-        skippedNoContainer: 0, skippedNoRow: 0, scrolled: 0,
-        lastPath: null, lastReason: null,
-        lastForce: false, lastAncestorCount: 0
+      const diag = window.electronAPI?.debug?.autotest
+        ? (((window as unknown) as { __onwardFileBrowserRevealDiag?: {
+            calls: number; skippedNoPath: number; skippedPaused: number;
+            skippedNoContainer: number; skippedNoRow: number; scrolled: number;
+            lastPath: string | null; lastReason: string | null;
+            lastForce: boolean; lastAncestorCount: number
+          } }).__onwardFileBrowserRevealDiag ??= {
+            calls: 0, skippedNoPath: 0, skippedPaused: 0,
+            skippedNoContainer: 0, skippedNoRow: 0, scrolled: 0,
+            lastPath: null, lastReason: null,
+            lastForce: false, lastAncestorCount: 0
+          })
+        : null
+      if (diag) {
+        diag.calls += 1
+        diag.lastPath = filePath
+        diag.lastForce = Boolean(opts.force)
       }
-      diag.calls += 1
-      diag.lastPath = filePath
-      diag.lastForce = Boolean(opts.force)
       if (!filePath) {
-        diag.skippedNoPath += 1
-        diag.lastReason = 'no-path'
+        if (diag) {
+          diag.skippedNoPath += 1
+          diag.lastReason = 'no-path'
+        }
         return
       }
       const now = performance.now()
       if (!opts.force && now - fileTreeUserScrollAtRef.current < FILE_BROWSER_USER_SCROLL_PAUSE_MS) {
-        diag.skippedPaused += 1
-        diag.lastReason = 'user-scroll-pause'
+        if (diag) {
+          diag.skippedPaused += 1
+          diag.lastReason = 'user-scroll-pause'
+        }
         return
       }
       // If the tree is unmounted (sidebarMode === 'search'), defer the reveal
       // so we can replay once the user returns to Files mode.
       if (!fileTreeContainerRef.current) {
-        diag.skippedNoContainer += 1
-        diag.lastReason = 'no-container-deferred'
+        if (diag) {
+          diag.skippedNoContainer += 1
+          diag.lastReason = 'no-container-deferred'
+        }
         pendingRevealPathRef.current = filePath
         return
       }
@@ -7790,7 +7806,7 @@ export function ProjectEditor({
       // our eventual scrollTo and leave the tree at a stale position.
       fileTreeProgrammaticScrollUntilRef.current = performance.now() + 3000
       const ancestors = collectAncestorDirPaths(filePath)
-      diag.lastAncestorCount = ancestors.length
+      if (diag) diag.lastAncestorCount = ancestors.length
       if (ancestors.length > 0) {
         await applyExpandedDirectories(ancestors, restoreTokenRef.current)
       }
@@ -7798,7 +7814,7 @@ export function ProjectEditor({
       // this guard the stale reveal would highlight and scroll to a row the
       // user has already navigated away from.
       if (activeFilePathRef.current !== filePath) {
-        diag.lastReason = 'stale-active'
+        if (diag) diag.lastReason = 'stale-active'
         return
       }
       // Select the file so the revealed row also gets the visual highlight.
@@ -7807,7 +7823,7 @@ export function ProjectEditor({
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
       if (activeFilePathRef.current !== filePath) {
-        diag.lastReason = 'stale-active'
+        if (diag) diag.lastReason = 'stale-active'
         return
       }
       const scopeKey = getScrollScopeKey(lastEditorScopeRef.current)
@@ -7846,12 +7862,16 @@ export function ProjectEditor({
       }
       const firstOk = applyReveal('first')
       if (!firstOk) {
-        diag.skippedNoRow += 1
-        diag.lastReason = 'no-row'
+        if (diag) {
+          diag.skippedNoRow += 1
+          diag.lastReason = 'no-row'
+        }
         return
       }
-      diag.scrolled += 1
-      diag.lastReason = null
+      if (diag) {
+        diag.scrolled += 1
+        diag.lastReason = null
+      }
       // Re-apply a few frames later so late setTree commits (lazy child
       // loading) that shift the row's offset can't leave the reveal stale.
       // The settle window was set up front, so these retries and their
@@ -11101,6 +11121,11 @@ export function ProjectEditor({
 
     const run = async () => {
       try {
+        if (typeof __ONWARD_INCLUDE_AUTOTEST__ !== 'undefined' && !__ONWARD_INCLUDE_AUTOTEST__) {
+          log('autotest-excluded-in-release-build')
+          return
+        }
+        const { runAllTests } = await import('../../autotest/autotest-runner')
         await runAllTests(ctx)
 
         log('cpu-summary', stopCpuSampler())

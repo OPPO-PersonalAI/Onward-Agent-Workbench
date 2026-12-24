@@ -205,6 +205,11 @@
   font-size: 12px;
 }
 
+.global-search-error {
+  color: var(--error, #ef4444);
+  word-break: break-word;
+}
+
 .global-search-file-header {
   display: flex;
   align-items: center;

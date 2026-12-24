@@ -88,6 +88,8 @@ export function SearchPanel({
     totalFileCount,
     durationMs,
     limitReached,
+    searchError,
+    timedOut,
     updateQuery: updateContentQuery,
     toggleOption,
     updateGlob,
@@ -244,6 +246,10 @@ export function SearchPanel({
   const contentStatusText = useMemo(() => {
     if (isSearching) return t('projectEditor.globalSearchSearching')
     if (!contentQuery.trim()) return null
+    if (timedOut) return t('projectEditor.globalSearchTimedOut')
+    if (searchError && totalMatchCount === 0) {
+      return t('projectEditor.globalSearchError', { error: searchError })
+    }
     if (totalMatchCount === 0 && durationMs !== null) return t('projectEditor.globalSearchNoMatches')
     if (durationMs !== null) {
       const duration = durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`
@@ -260,7 +266,7 @@ export function SearchPanel({
       })
     }
     return null
-  }, [contentQuery, durationMs, isSearching, t, totalFileCount, totalMatchCount])
+  }, [contentQuery, durationMs, isSearching, searchError, t, timedOut, totalFileCount, totalMatchCount])
 
   const filenameStatusText = useMemo(() => {
     if (isIndexing) return t('projectEditor.globalSearchIndexing')
@@ -391,7 +397,13 @@ export function SearchPanel({
             )}
 
             {contentQuery.trim() && !isSearching && fileGroups.length === 0 && durationMs !== null && (
-              <div className="global-search-empty">{t('projectEditor.globalSearchNoMatches')}</div>
+              <div className={searchError || timedOut ? 'global-search-empty global-search-error' : 'global-search-empty'}>
+                {timedOut
+                  ? t('projectEditor.globalSearchTimedOut')
+                  : searchError
+                    ? t('projectEditor.globalSearchError', { error: searchError })
+                    : t('projectEditor.globalSearchNoMatches')}
+              </div>
             )}
 
             {fileGroups.map((group, groupIndex) => {
@@ -436,6 +448,16 @@ export function SearchPanel({
 
             {limitReached && (
               <div className="global-search-limit-warning">{t('projectEditor.globalSearchLimitReached')}</div>
+            )}
+
+            {timedOut && fileGroups.length > 0 && (
+              <div className="global-search-limit-warning">{t('projectEditor.globalSearchTimedOut')}</div>
+            )}
+
+            {!timedOut && searchError && fileGroups.length > 0 && (
+              <div className="global-search-limit-warning">
+                {t('projectEditor.globalSearchError', { error: searchError })}
+              </div>
             )}
           </>
         )}

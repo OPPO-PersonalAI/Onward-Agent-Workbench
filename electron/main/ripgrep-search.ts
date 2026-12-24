@@ -23,6 +23,7 @@ export interface RipgrepSearchOptions {
   includeGlob?: string
   excludeGlob?: string
   maxResults?: number
+  timeoutMs?: number
 }
 
 export interface RipgrepMatch {
@@ -39,6 +40,8 @@ export interface RipgrepSearchStats {
   fileCount: number
   durationMs: number
   cancelled: boolean
+  timedOut?: boolean
+  error?: string
 }
 
 type WorkerMethod = 'start' | 'cancel'
@@ -190,7 +193,8 @@ export class RipgrepSearchManager {
           matchCount: 0,
           fileCount: 0,
           durationMs: 0,
-          cancelled: false
+          cancelled: false,
+          error: error instanceof Error ? error.message : String(error)
         } satisfies RipgrepSearchStats)
       })
     })

@@ -29,6 +29,13 @@ describe('project-tree-watch-manager isIgnoredRel', () => {
     assert.equal(isIgnoredRel('.git'), true)
   })
 
+  it('drops .repo metadata directory and subtree', () => {
+    assert.equal(isIgnoredRel('.repo'), true)
+    assert.equal(isIgnoredRel('.repo/manifest.xml'), true)
+    assert.equal(isIgnoredRel('.repo/projects/kernel/msm.git/HEAD'), true)
+    assert.equal(getIgnoredRelReason('.repo/manifest.xml'), 'git')
+  })
+
   it('drops node_modules subtree', () => {
     assert.equal(isIgnoredRel('node_modules'), true)
     assert.equal(isIgnoredRel('node_modules/react/index.js'), true)

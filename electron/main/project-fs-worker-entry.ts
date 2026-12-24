@@ -7,6 +7,7 @@ import { readdir } from 'fs/promises'
 import { relative, resolve, sep } from 'path'
 import { parentPort } from 'worker_threads'
 import { resolveInRoot } from './path-containment'
+import { buildFileIndexDetailed, type BuildFileIndexResult } from './project-fs-index-core'
 
 type ProjectEntry = {
   name: string
@@ -29,7 +30,20 @@ type WorkerResponse = {
   error?: string
 }
 
-const fileIndexCache = new Map<string, string[]>()
+interface CachedFileIndex {
+  files: string[]
+  truncated: boolean
+}
+
+const fileIndexCache = new Map<string, CachedFileIndex>()
+const fileIndexGenerations = new Map<string, number>()
+const inFlightFileIndexBuilds = new Map<string, Promise<BuildFileIndexResult>>()
+
+function bumpFileIndexGeneration(rootPath: string): number {
+  const next = (fileIndexGenerations.get(rootPath) ?? 0) + 1
+  fileIndexGenerations.set(rootPath, next)
+  return next
+}
 
 
 function toRelativePath(root: string, fullPath: string): string {
@@ -79,24 +93,32 @@ async function listDirectory(root: string, path: string) {
 
 async function buildFileIndex(root: string): Promise<string[]> {
   const rootPath = resolve(root)
-  const files: string[] = []
-  const queue: string[] = ['']
-
-  while (queue.length > 0) {
-    const current = queue.shift() ?? ''
-    const result = await listDirectory(rootPath, current)
-    if (!result.success) continue
-    for (const entry of result.entries) {
-      if (entry.type === 'dir') {
-        queue.push(entry.path)
-      } else {
-        files.push(entry.path)
-      }
-    }
+  const active = inFlightFileIndexBuilds.get(rootPath)
+  if (active) {
+    const joined = await active
+    return joined.files
   }
 
-  fileIndexCache.set(rootPath, files)
-  return files
+  const generation = bumpFileIndexGeneration(rootPath)
+  const buildPromise = buildFileIndexDetailed(rootPath, {
+    isCancelled: () => fileIndexGenerations.get(rootPath) !== generation
+  })
+  inFlightFileIndexBuilds.set(rootPath, buildPromise)
+
+  try {
+    const result = await buildPromise
+    if (!result.cancelled && fileIndexGenerations.get(rootPath) === generation) {
+      fileIndexCache.set(rootPath, {
+        files: result.files,
+        truncated: result.truncated
+      })
+    }
+    return result.files
+  } finally {
+    if (inFlightFileIndexBuilds.get(rootPath) === buildPromise) {
+      inFlightFileIndexBuilds.delete(rootPath)
+    }
+  }
 }
 
 function getBaseName(path: string): string {
@@ -127,7 +149,7 @@ function fuzzyScore(query: string, target: string): number | null {
 
 async function searchFilenames(root: string, query: string, limit: number): Promise<string[]> {
   const rootPath = resolve(root)
-  const files = fileIndexCache.get(rootPath) ?? await buildFileIndex(rootPath)
+  const files = fileIndexCache.get(rootPath)?.files ?? await buildFileIndex(rootPath)
   const normalized = query.trim().toLowerCase()
   if (!normalized) return files.slice(0, limit)
 
@@ -159,9 +181,13 @@ async function dispatch(method: WorkerMethod, payload: Record<string, unknown>):
       return buildFileIndex(root)
     case 'searchFilenames':
       return searchFilenames(root, typeof payload.query === 'string' ? payload.query : '', Number(payload.limit) || 80)
-    case 'invalidateFileIndex':
-      fileIndexCache.delete(resolve(root))
+    case 'invalidateFileIndex': {
+      const rootPath = resolve(root)
+      bumpFileIndexGeneration(rootPath)
+      fileIndexCache.delete(rootPath)
+      inFlightFileIndexBuilds.delete(rootPath)
       return { success: true }
+    }
     default:
       throw new Error(`Unknown Project FS worker method: ${method}`)
   }

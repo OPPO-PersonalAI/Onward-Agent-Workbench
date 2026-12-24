@@ -231,3 +231,125 @@ test('HPP-U-14 absolute file:// links resolve against the project root', () => {
   })
 })
 
+test('HPP-U-15 Windows UNC paths survive protocol URL round-trips across all UNC spellings', () => {
+  const uncRoots = [
+    '\\\\fileserver\\share\\site',
+    '//fileserver/share/site',
+    '\\\\?\\UNC\\fileserver\\share\\site'
+  ]
+  const uncFiles = [
+    '\\\\fileserver\\share\\site\\页面\\index file.html',
+    '//fileserver/share/site/页面/index file.html',
+    '\\\\?\\UNC\\fileserver\\share\\site\\页面\\index file.html'
+  ]
+  const expectedFile = '\\\\fileserver\\share\\site\\页面\\index file.html'
+
+  for (const rootPath of uncRoots) {
+    for (const filePath of uncFiles) {
+      const url = buildHtmlPreviewUrl('unc-session', filePath, 5, 'win32')
+      assert.ok(
+        url.startsWith('onward-html-preview://unc-session//fileserver/share/site/'),
+        `UNC preview URL must preserve leading // without extra slash: ${url}`
+      )
+      const resolved = resolveHtmlPreviewRequest(url, {
+        sessionId: 'unc-session',
+        rootPath,
+        platform: 'win32'
+      })
+      assert.deepEqual(resolved, { success: true, filePath: expectedFile })
+    }
+  }
+})
+
+test('HPP-U-16 Windows UNC containment blocks cross-host, cross-share, prefix-sibling, and traversal escapes', () => {
+  const options = {
+    sessionId: 'unc-session',
+    rootPath: '\\\\fileserver\\share\\site',
+    platform: 'win32' as const
+  }
+
+  const escapeUrls = [
+    buildHtmlPreviewUrl('unc-session', '\\\\other-server\\share\\site\\index.html', 0, 'win32'),
+    buildHtmlPreviewUrl('unc-session', '\\\\fileserver\\other-share\\site\\index.html', 0, 'win32'),
+    buildHtmlPreviewUrl('unc-session', '\\\\fileserver\\share\\site-copy\\secret.html', 0, 'win32'),
+    buildHtmlPreviewUrl('unc-session', '\\\\fileserver\\share\\secret.html', 0, 'win32'),
+    buildHtmlPreviewUrl('unc-session', 'C:\\work\\secret.html', 0, 'win32'),
+    'onward-html-preview://unc-session//fileserver/share/site/../secret.html',
+    'onward-html-preview://unc-session//fileserver/share/site/../../other/secret.html'
+  ]
+
+  for (const url of escapeUrls) {
+    const resolved = resolveHtmlPreviewRequest(url, options)
+    assert.equal(resolved.success, false, `must reject escape URL: ${url}`)
+    assert.deepEqual(classifyHtmlPreviewLink(url, options), { kind: 'outside-root' }, `must classify outside-root: ${url}`)
+  }
+})
+
+test('HPP-U-17 Windows UNC file:// links allow same-host in-root targets and reject cross-host or outside-root targets', () => {
+  const uncOptions = {
+    sessionId: 'unc-session',
+    rootPath: '\\\\fileserver\\share\\site',
+    platform: 'win32' as const
+  }
+
+  // Same-host in-root non-HTML file:// UNC link dispatches to project viewer.
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://fileserver/share/site/docs/notes.md', uncOptions),
+    {
+      kind: 'project-file',
+      filePath: '\\\\fileserver\\share\\site\\docs\\notes.md',
+      relativePath: 'docs/notes.md'
+    }
+  )
+
+  // Same-host in-root HTML file:// UNC link stays in-frame with fragment preserved.
+  const inFrameHtml = classifyHtmlPreviewLink('file://FILESERVER/Share/site/sub/page.html#sec-2', uncOptions)
+  assert.equal(inFrameHtml.kind, 'in-frame')
+  if (inFrameHtml.kind === 'in-frame') {
+    assert.equal(inFrameHtml.filePath, '\\\\fileserver\\Share\\site\\sub\\page.html')
+    assert.ok(inFrameHtml.url.startsWith('onward-html-preview://unc-session//fileserver/'))
+    assert.ok(inFrameHtml.url.endsWith('#sec-2'))
+  }
+
+  // Extended UNC root matches standard file://server/share/... link.
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://fileserver/share/site/docs/notes.md', {
+      sessionId: 'unc-session',
+      rootPath: '\\\\?\\UNC\\fileserver\\share\\site',
+      platform: 'win32'
+    }),
+    {
+      kind: 'project-file',
+      filePath: '\\\\fileserver\\share\\site\\docs\\notes.md',
+      relativePath: 'docs/notes.md'
+    }
+  )
+
+  // Cross-host, different-share, parent-dir, and local-root mismatches stay blocked.
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://other-server/share/site/docs/notes.md', uncOptions),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://fileserver/other-share/site/docs/notes.md', uncOptions),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://fileserver/share/secret.md', uncOptions),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file:///C:/proj/docs/notes.md', uncOptions),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyHtmlPreviewLink('file://fileserver/share/site/docs/notes.md', {
+      sessionId: 'win-session',
+      rootPath: 'C:\\proj',
+      platform: 'win32'
+    }),
+    { kind: 'outside-root' }
+  )
+})
+
+

@@ -12,7 +12,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { classifyMarkdownPreviewHref } from '../../src/utils/preview-link-dispatch.ts'
+import {
+  buildCollapsedMarkdownPath,
+  classifyMarkdownPreviewHref,
+  toMarkdownFileUrl
+} from '../../src/utils/preview-link-dispatch.ts'
 
 const POSIX = { rootPath: '/tmp/project', platform: 'darwin' as const }
 const WIN = { rootPath: 'C:\\work tree\\site', platform: 'win32' as const }
@@ -116,15 +120,134 @@ test('PLD-U-07 duplicate separators in the root do not break containment', () =>
     }),
     { kind: 'project-file', relativePath: 'docs/notes.md' }
   )
-  // A UNC-style Windows root keeps its leading double slash: file://server/...
-  // parses 'server' as the URL host, so the pathname lacks the UNC prefix —
-  // containment must refuse (not crash, not false-match).
-  assert.equal(
+  // Same-host UNC file URL on Windows reconstructs `//server/share/...` so
+  // Markdown links inside UNC workspaces open inside the project editor.
+  assert.deepEqual(
     classifyMarkdownPreviewHref({
       href: 'file://server/share/proj/docs/notes.md',
       rootPath: '\\\\server\\share\\proj',
       platform: 'win32'
-    }).kind,
-    'outside-root'
+    }),
+    { kind: 'project-file', relativePath: 'docs/notes.md' }
+  )
+})
+
+test('PLD-U-08 Markdown worker UNC path collapse and RFC 8089 file:// URL emission', () => {
+  // UNC paths keep leading `//server/share` across backslash, forward-slash, and \\?\UNC\ inputs.
+  assert.equal(
+    buildCollapsedMarkdownPath('\\\\fileserver\\share\\proj/docs/../guide/intro.md'),
+    '//fileserver/share/proj/guide/intro.md'
+  )
+  assert.equal(
+    buildCollapsedMarkdownPath('//fileserver/share//proj/./docs/notes.md'),
+    '//fileserver/share/proj/docs/notes.md'
+  )
+  assert.equal(
+    buildCollapsedMarkdownPath('\\\\?\\UNC\\fileserver\\share\\proj/docs/notes.md'),
+    '//fileserver/share/proj/docs/notes.md'
+  )
+  // `..` never pops past the `//server/share` UNC root.
+  assert.equal(
+    buildCollapsedMarkdownPath('//fileserver/share/proj/../../../escape.md'),
+    '//fileserver/share/escape.md'
+  )
+
+  // RFC 8089 UNC URL uses `file://server/share/...` (never `file:///server/...` or `file:////server/...`).
+  assert.equal(
+    toMarkdownFileUrl('//fileserver/share/proj/docs/notes.md'),
+    'file://fileserver/share/proj/docs/notes.md'
+  )
+  assert.equal(
+    toMarkdownFileUrl('\\\\?\\UNC\\fileserver\\share\\my proj\\说明.md'),
+    encodeURI('file://fileserver/share/my proj/说明.md')
+  )
+  // Local Windows drives and POSIX paths keep their existing `file:///` form.
+  assert.equal(
+    toMarkdownFileUrl('C:/work tree/site/docs/notes.md'),
+    encodeURI('file:///C:/work tree/site/docs/notes.md')
+  )
+  assert.equal(
+    toMarkdownFileUrl('/tmp/project/docs/notes.md'),
+    'file:///tmp/project/docs/notes.md'
+  )
+
+  // On POSIX platforms, leading `//` collapses to `/` instead of being misclassified as a UNC host.
+  assert.equal(
+    buildCollapsedMarkdownPath('//tmp/project/docs/notes.md', 'darwin'),
+    '/tmp/project/docs/notes.md'
+  )
+  assert.equal(
+    toMarkdownFileUrl('//tmp/project/docs/notes.md', 'linux'),
+    'file:///tmp/project/docs/notes.md'
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: toMarkdownFileUrl(buildCollapsedMarkdownPath('//tmp/project/docs/notes.md', 'darwin'), 'darwin'),
+      rootPath: '//tmp/project',
+      platform: 'darwin'
+    }),
+    { kind: 'project-file', relativePath: 'docs/notes.md' }
+  )
+})
+
+test('PLD-U-09 Windows UNC Markdown links round-trip and enforce strict host/share/root boundaries', () => {
+  const uncRoot = '\\\\FILESERVER\\Share\\Work Tree'
+  const builtHref = toMarkdownFileUrl(buildCollapsedMarkdownPath(`${uncRoot}/Docs/图 片/Readme.MD`))
+  assert.equal(
+    builtHref,
+    encodeURI('file://FILESERVER/Share/Work Tree/Docs/图 片/Readme.MD')
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({ href: builtHref, rootPath: uncRoot, platform: 'win32' }),
+    { kind: 'project-file', relativePath: 'Docs/图 片/Readme.MD' }
+  )
+  // Extended-length UNC rootPath matches standard RFC 8089 UNC href.
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: builtHref,
+      rootPath: '\\\\?\\UNC\\fileserver\\share\\work tree',
+      platform: 'win32'
+    }),
+    { kind: 'project-file', relativePath: 'Docs/图 片/Readme.MD' }
+  )
+  // Cross-host, different-share, prefix-sibling, encoded traversal, and POSIX host URLs stay blocked.
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: 'file://other-server/Share/Work%20Tree/Docs/Readme.MD',
+      rootPath: uncRoot,
+      platform: 'win32'
+    }),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: 'file://fileserver/OtherShare/Work%20Tree/Docs/Readme.MD',
+      rootPath: uncRoot,
+      platform: 'win32'
+    }),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: 'file://fileserver/Share/Work%20Tree-copy/Docs/Readme.MD',
+      rootPath: uncRoot,
+      platform: 'win32'
+    }),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: 'file://fileserver/Share/Work%20Tree/..%2Fsecret.md',
+      rootPath: uncRoot,
+      platform: 'win32'
+    }),
+    { kind: 'outside-root' }
+  )
+  assert.deepEqual(
+    classifyMarkdownPreviewHref({
+      href: 'file://fileserver/tmp/project/docs/notes.md',
+      ...POSIX
+    }),
+    { kind: 'outside-root' }
   )
 })

@@ -18,6 +18,7 @@ export type ProjectTreeWatchIgnoreReason =
 // the debounce queue.
 const IGNORED_PREFIXES: ReadonlyArray<{ prefix: string; reason: ProjectTreeWatchIgnoreReason }> = [
   { prefix: '.git/', reason: 'git' },
+  { prefix: '.repo/', reason: 'git' },
   { prefix: 'node_modules/', reason: 'nodeModules' },
   { prefix: '.cache/', reason: 'cache' },
   { prefix: '.next/', reason: 'cache' },
@@ -29,6 +30,7 @@ const IGNORED_PREFIXES: ReadonlyArray<{ prefix: string; reason: ProjectTreeWatch
 const IGNORED_BASENAMES: ReadonlyMap<string, ProjectTreeWatchIgnoreReason> = new Map([
   ['.DS_Store', 'dsStore'],
   ['.git', 'git'],
+  ['.repo', 'git'],
   ['node_modules', 'nodeModules']
 ])
 
@@ -37,6 +39,7 @@ export function getIgnoredRelReason(rel: string): ProjectTreeWatchIgnoreReason |
   for (const { prefix, reason } of IGNORED_PREFIXES) {
     if (rel === prefix.slice(0, -1) || rel.startsWith(prefix)) return reason
   }
+  if (rel.includes('/.repo/')) return 'git'
   const lastSlash = rel.lastIndexOf('/')
   const basename = lastSlash >= 0 ? rel.slice(lastSlash + 1) : rel
   return IGNORED_BASENAMES.get(basename) ?? null

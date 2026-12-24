@@ -3,8 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { realpath as fsRealpathCallback } from 'fs'
 import { realpath } from 'fs/promises'
-import { normalize, resolve } from 'path'
+import { normalize, posix, resolve } from 'path'
+import { promisify } from 'util'
+
+const realpathCallbackAsync = promisify(fsRealpathCallback)
 import type { WatchCallback, WatchEvent, WatchSubscription } from './watcher-rpc.ts'
 import { isCurrentWatchSubscription, WatcherConnectionError } from './watcher-rpc.ts'
 import { normalizeComparableFsPath } from '../../src/components/ProjectEditor/utils/markdownPreviewSync.ts'
@@ -71,8 +75,17 @@ export interface ProjectRootWatcherHubOptions {
 export const PROJECT_ROOT_WATCHER_IGNORE: readonly string[] = [
   '.git',
   '.git/**',
+  '.repo',
+  '.repo/**',
+  '**/.repo/**',
   'node_modules',
   'node_modules/**',
+  'tmp',
+  'tmp/**',
+  '**/tmp/**',
+  'out',
+  'out/**',
+  '**/out/**',
   '.cache',
   '.cache/**',
   '.next',
@@ -88,7 +101,10 @@ export const PROJECT_ROOT_WATCHER_IGNORE: readonly string[] = [
 
 const IGNORED_ROOT_PREFIXES = [
   '.git/',
+  '.repo/',
   'node_modules/',
+  'tmp/',
+  'out/',
   '.cache/',
   '.next/',
   'dist/.cache/',
@@ -98,7 +114,10 @@ const IGNORED_ROOT_PREFIXES = [
 
 const IGNORED_ROOT_EXACT = new Set([
   '.git',
+  '.repo',
   'node_modules',
+  'tmp',
+  'out',
   '.cache',
   '.next',
   'dist/.cache',
@@ -121,7 +140,17 @@ export function isRelativePathIgnoredByRootWatcher(relPath: string): boolean {
   }
   const lastSlash = normalized.lastIndexOf('/')
   const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized
-  return base === '.DS_Store' || normalized.includes('/.git/') || normalized.includes('/node_modules/')
+  return (
+    base === '.DS_Store' ||
+    base === '.repo' ||
+    base === 'tmp' ||
+    base === 'out' ||
+    normalized.includes('/.git/') ||
+    normalized.includes('/.repo/') ||
+    normalized.includes('/node_modules/') ||
+    normalized.includes('/tmp/') ||
+    normalized.includes('/out/')
+  )
 }
 
 /**
@@ -153,14 +182,19 @@ export class ProjectRootWatcherHub {
 
   constructor(backend: ProjectRootWatchBackend, options: ProjectRootWatcherHubOptions = {}) {
     this.backend = backend
-    this.realpathFn = options.realpathFn ?? ((targetPath) => realpath(targetPath))
     this.platform = options.platform ?? process.platform
+    this.realpathFn = options.realpathFn ?? ((targetPath) =>
+      this.platform === 'win32' ? realpathCallbackAsync(targetPath) : realpath(targetPath)
+    )
     this.now = options.now ?? (() => performance.now())
     this.ignore = options.ignore ?? PROJECT_ROOT_WATCHER_IGNORE
   }
 
   subscribe(rootPath: string, listener: ProjectRootWatchListener): ProjectRootWatchHandle {
-    const fullPath = normalize(resolve(rootPath))
+    const fullPath =
+      this.platform !== 'win32' && rootPath.startsWith('/')
+        ? posix.normalize(rootPath)
+        : normalize(resolve(rootPath))
     const key = normalizeComparableFsPath(fullPath, this.platform)
     const listenerId = ++this.nextListenerId
 

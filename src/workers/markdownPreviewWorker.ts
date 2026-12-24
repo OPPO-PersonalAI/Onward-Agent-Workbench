@@ -5,6 +5,7 @@
 
 /// <reference lib="webworker" />
 import { marked, type Tokens } from 'marked'
+import { buildCollapsedMarkdownPath, toMarkdownFileUrl } from '../utils/preview-link-dispatch'
 import katex, { type KatexOptions } from 'katex'
 import markedKatex from 'marked-katex-extension'
 import hljs from 'highlight.js/lib/core'
@@ -223,36 +224,13 @@ function normalizePath(value: string): string {
   return value.replace(/\\/g, '/')
 }
 
+const WORKER_PLATFORM: 'win32' | 'posix' =
+  typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent)
+    ? 'win32'
+    : 'posix'
+
 function buildCollapsedPath(value: string): string {
-  const normalized = normalizePath(value)
-  const hasDrive = /^[A-Za-z]:/.test(normalized)
-  const isAbsolute = normalized.startsWith('/') || hasDrive
-  const rawParts = normalized.split('/')
-  let prefix = ''
-
-  if (hasDrive) {
-    prefix = rawParts.shift() || ''
-  } else if (rawParts[0] === '') {
-    rawParts.shift()
-  }
-
-  const parts: string[] = []
-  rawParts.forEach((part) => {
-    if (!part || part === '.') return
-    if (part === '..') {
-      if (parts.length > 0) {
-        parts.pop()
-      }
-      return
-    }
-    parts.push(part)
-  })
-
-  if (prefix) {
-    return `${prefix}/${parts.join('/')}`
-  }
-
-  return isAbsolute ? `/${parts.join('/')}` : parts.join('/')
+  return buildCollapsedMarkdownPath(value, WORKER_PLATFORM)
 }
 
 function resolveRelativeToRoot(baseDir: string, inputPath: string): string | null {
@@ -279,11 +257,7 @@ function resolveRelativeToRoot(baseDir: string, inputPath: string): string | nul
 }
 
 function toFileUrl(path: string): string {
-  const normalized = normalizePath(path)
-  const withLeadingSlash = /^[A-Za-z]:/.test(normalized)
-    ? `/${normalized}`
-    : normalized
-  return encodeURI(`file://${withLeadingSlash}`)
+  return toMarkdownFileUrl(path, WORKER_PLATFORM)
 }
 
 function splitUrlParts(value: string): { path: string; suffix: string } {

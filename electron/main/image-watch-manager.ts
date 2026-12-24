@@ -7,7 +7,8 @@ import { watch, stat } from 'fs'
 import type { FSWatcher, Stats } from 'fs'
 import { resolve, normalize } from 'path'
 import type { BrowserWindow } from 'electron'
-import { IPC } from '../shared/ipc-channels'
+import { IPC } from '../shared/ipc-channels.ts'
+import { decideImageWatchRebuild } from './image-watch-policy.ts'
 
 interface ImageWatchEntry {
   watcher: FSWatcher | null
@@ -16,19 +17,39 @@ interface ImageWatchEntry {
   lastMtimeMs: number
   lastSize: number
   relativePath: string
+  errorRetryCount: number
   disposed: boolean
 }
 
+export interface ImageWatchManagerDeps {
+  watchFn?: typeof watch
+  statFn?: typeof stat
+  setTimeoutFn?: typeof setTimeout
+  clearTimeoutFn?: typeof clearTimeout
+}
+
 const DEBOUNCE_MS = 400
-const REBUILD_DELAY_MS = 500
-const REBUILD_MAX_RETRIES = 5
 const MAX_IMAGE_WATCHERS = 50
 
 export class ImageWatchManager {
   private entries = new Map<string, ImageWatchEntry>()
   private root = ''
+  private readonly mainWindow: Pick<BrowserWindow, 'isDestroyed' | 'webContents'>
+  private readonly watchFn: typeof watch
+  private readonly statFn: typeof stat
+  private readonly setTimeoutFn: typeof setTimeout
+  private readonly clearTimeoutFn: typeof clearTimeout
 
-  constructor(private readonly mainWindow: BrowserWindow) {}
+  constructor(
+    mainWindow: Pick<BrowserWindow, 'isDestroyed' | 'webContents'>,
+    deps: ImageWatchManagerDeps = {}
+  ) {
+    this.mainWindow = mainWindow
+    this.watchFn = deps.watchFn ?? watch
+    this.statFn = deps.statFn ?? stat
+    this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout
+  }
 
   watchImages(root: string, relativePaths: string[]): void {
     this.root = root
@@ -44,11 +65,12 @@ export class ImageWatchManager {
         lastMtimeMs: 0,
         lastSize: -1,
         relativePath: relPath,
+        errorRetryCount: 0,
         disposed: false
       }
       this.entries.set(fullPath, entry)
 
-      stat(fullPath, (error, stats) => {
+      this.statFn(fullPath, (error, stats) => {
         if (entry.disposed) return
         if (!error) {
           entry.lastMtimeMs = stats.mtimeMs
@@ -85,13 +107,15 @@ export class ImageWatchManager {
   private createWatcher(fullPath: string, entry: ImageWatchEntry, retryCount: number): void {
     if (entry.disposed) return
 
+    entry.errorRetryCount = retryCount
+
     if (entry.watcher) {
       try { entry.watcher.close() } catch { /* ignore */ }
       entry.watcher = null
     }
 
     try {
-      entry.watcher = watch(fullPath, { persistent: false }, (eventType) => {
+      entry.watcher = this.watchFn(fullPath, { persistent: false }, (eventType) => {
         if (eventType === 'rename') {
           this.scheduleRebuild(fullPath, entry, 0)
           return
@@ -100,12 +124,10 @@ export class ImageWatchManager {
       })
 
       entry.watcher.on('error', () => {
-        this.scheduleRebuild(fullPath, entry, 0)
+        this.scheduleRebuild(fullPath, entry, entry.errorRetryCount + 1)
       })
     } catch {
-      if (retryCount < REBUILD_MAX_RETRIES) {
-        this.scheduleRebuild(fullPath, entry, retryCount)
-      }
+      this.scheduleRebuild(fullPath, entry, entry.errorRetryCount + 1)
     }
   }
 
@@ -118,47 +140,53 @@ export class ImageWatchManager {
     }
 
     if (entry.rebuildTimer) {
-      clearTimeout(entry.rebuildTimer)
+      this.clearTimeoutFn(entry.rebuildTimer)
+      entry.rebuildTimer = null
     }
 
-    entry.rebuildTimer = setTimeout(() => {
+    const decision = decideImageWatchRebuild(retryCount)
+    if (!decision.shouldRetry) {
+      entry.errorRetryCount = retryCount
+      return
+    }
+
+    entry.rebuildTimer = this.setTimeoutFn(() => {
       entry.rebuildTimer = null
       if (entry.disposed) return
 
-      stat(fullPath, (error, stats) => {
+      this.statFn(fullPath, (error, stats) => {
         if (entry.disposed) return
 
         if (error) {
           this.emitChange(entry.relativePath)
-          if (retryCount < REBUILD_MAX_RETRIES) {
-            this.scheduleRebuild(fullPath, entry, retryCount + 1)
-          }
+          this.scheduleRebuild(fullPath, entry, retryCount + 1)
           return
         }
 
-        this.createWatcher(fullPath, entry, retryCount + 1)
+        this.createWatcher(fullPath, entry, retryCount)
         this.checkAndEmit(entry, stats)
       })
-    }, REBUILD_DELAY_MS)
+    }, decision.delayMs)
   }
 
   private handleEvent(fullPath: string, entry: ImageWatchEntry): void {
     if (entry.disposed) return
 
     if (entry.debounceTimer) {
-      clearTimeout(entry.debounceTimer)
+      this.clearTimeoutFn(entry.debounceTimer)
     }
 
-    entry.debounceTimer = setTimeout(() => {
+    entry.debounceTimer = this.setTimeoutFn(() => {
       entry.debounceTimer = null
       if (entry.disposed) return
 
-      stat(fullPath, (error, stats) => {
+      this.statFn(fullPath, (error, stats) => {
         if (entry.disposed) return
         if (error) {
           this.emitChange(entry.relativePath)
           return
         }
+        entry.errorRetryCount = 0
         this.checkAndEmit(entry, stats)
       })
     }, DEBOUNCE_MS)
@@ -178,11 +206,11 @@ export class ImageWatchManager {
 
   private cleanupEntry(entry: ImageWatchEntry): void {
     if (entry.debounceTimer) {
-      clearTimeout(entry.debounceTimer)
+      this.clearTimeoutFn(entry.debounceTimer)
       entry.debounceTimer = null
     }
     if (entry.rebuildTimer) {
-      clearTimeout(entry.rebuildTimer)
+      this.clearTimeoutFn(entry.rebuildTimer)
       entry.rebuildTimer = null
     }
     if (entry.watcher) {

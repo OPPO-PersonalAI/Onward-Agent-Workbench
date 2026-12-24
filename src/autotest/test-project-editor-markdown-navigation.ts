@@ -13,6 +13,7 @@ const OUTLINE_SCROLL_MIN_SYMBOLS = 40
 const IMAGE_FIXTURE_PATH = 'test/autotest/fixtures/markdown-image-preview.md'
 const CODE_WRAP_FIXTURE_PATH = 'test/autotest/fixtures/markdown-code-wrap.md'
 const CODE_OUTLINE_FIXTURE_PATH = 'test/autotest/fixtures/outline-fixture.py'
+const CPP_OUTLINE_FIXTURE_PATH = 'test/autotest/fixtures/outline-fixture.hpp'
 const OUTLINE_LONG_MD_FIXTURE_PATH = 'test/autotest/fixtures/outline-long-symbols.md'
 const OUTLINE_LONG_JSON_FIXTURE_PATH = 'test/autotest/fixtures/outline-long-symbols.json'
 const OUTLINE_VIRTUALIZED_LONG_MD_FIXTURE_PATH = 'test/autotest/fixtures/outline-virtualized-long-symbols.md'
@@ -1052,6 +1053,239 @@ export async function testProjectEditorMarkdownNavigation(ctx: AutotestContext):
     }
   }
   record('PMN-49-outline-virtualized-font-size-change-recomputes-without-overlap', fontResizeOk, fontResizeDetail)
+  if (cancelled()) return results
+
+  // PMN-50..54: Tree-sitter C++ All-Symbols Outline (nested tree, false-positive
+  // guards, click jump + inside-body cursor highlight, collapse/expand all,
+  // kind filter Macros -> All, and sort mode cycle).
+  const cppFixtureRead = await window.electronAPI.project.readFile(ctx.rootPath, CPP_OUTLINE_FIXTURE_PATH)
+  if (cppFixtureRead.success) {
+    await getApi()?.openFileByPath?.(CPP_OUTLINE_FIXTURE_PATH)
+  }
+  const cppOutlineReady = Boolean(cppFixtureRead.success) && await waitFor(
+    'pmn-cpp-outline-ready',
+    () => {
+      const current = getApi()
+      if (current?.getActiveFilePath?.() !== CPP_OUTLINE_FIXTURE_PATH) return false
+      if (current?.isOutlineVisible?.() !== true) return false
+      const items = document.querySelectorAll('.outline-panel .outline-panel-item')
+      return items.length >= 16
+    },
+    12000,
+    100
+  )
+  const readVisibleOutlineItems = () =>
+    Array.from(document.querySelectorAll<HTMLElement>('.outline-panel .outline-panel-item')).map((el) => ({
+      name: el.dataset.outlineItemName ?? el.querySelector('.outline-panel-item-name')?.textContent?.trim() ?? '',
+      depth: Number(el.dataset.outlineItemDepth ?? '0'),
+      kind: Number(el.dataset.outlineItemKind ?? '-1'),
+      active: el.classList.contains('active')
+    }))
+
+  const cppItems = cppOutlineReady ? readVisibleOutlineItems() : []
+  const cppNames = new Set(cppItems.map((i) => i.name))
+  const requiredCppSymbols = [
+    'OUTLINE_MAX_FRAMES',
+    'OUTLINE_CLAMP',
+    'OutlineFrameIndex',
+    'OutlineSampleBuffer',
+    'kOutlineDefaultSampleRate',
+    'g_outline_stat_var',
+    'audio::dsp',
+    'PipelineState',
+    'Running',
+    'AudioPipeline',
+    '~AudioPipeline',
+    'processFrame',
+    'operator==',
+    'channelCount_',
+    'currentState_',
+    'freeSignalScore',
+    'audio::dsp::AudioPipeline<SampleT>::processFrame'
+  ]
+  const forbiddenCppSymbols = [
+    'FakeCommentOnlyClass',
+    'fakeCommentOnlyFunc',
+    'FakeRawLiteralClass',
+    'fakeRawFunc',
+    'OUTLINE_EXPORT',
+    'stat',
+    'if'
+  ]
+  const missingCppSymbols = requiredCppSymbols.filter((name) => !cppNames.has(name))
+  const falsePositiveCppSymbols = forbiddenCppSymbols.filter((name) => cppNames.has(name))
+  const hasNestedDepth =
+    cppItems.some((i) => i.name === 'audio::dsp' && i.depth === 0) &&
+    cppItems.some((i) => i.name === 'AudioPipeline' && i.depth === 1) &&
+    cppItems.some((i) => i.name === 'channelCount_' && i.depth === 2)
+  record(
+    'PMN-50-cpp-outline-all-symbols-nested',
+    cppOutlineReady && missingCppSymbols.length === 0 && falsePositiveCppSymbols.length === 0 && hasNestedDepth,
+    {
+      ready: cppOutlineReady,
+      visibleCount: cppItems.length,
+      missingCppSymbols,
+      falsePositiveCppSymbols,
+      hasNestedDepth
+    }
+  )
+  if (cancelled()) return results
+
+  // PMN-51: Clicking freeSignalScore jumps to its declaration and moving the cursor
+  // inside its body (line 52) keeps freeSignalScore highlighted as active.
+  let cppJumpOk = false
+  let cppBodyActiveOk = false
+  let cppCursorAfterJump: { lineNumber: number; column: number } | null = null
+  let cppActiveInBody: string | null = null
+  if (cppOutlineReady) {
+    const clicked = Boolean(getApi()?.clickOutlineItemByName?.('freeSignalScore'))
+    if (clicked) {
+      cppJumpOk = await waitFor(
+        'pmn-cpp-jump-freeSignalScore',
+        () => (getApi()?.getCursorPosition?.()?.lineNumber ?? 0) === 49,
+        4000,
+        80
+      )
+      cppCursorAfterJump = getApi()?.getCursorPosition?.() ?? null
+      getApi()?.setCursorPosition?.(52, 5)
+      cppBodyActiveOk = await waitFor(
+        'pmn-cpp-active-in-body',
+        () => getApi()?.getOutlineActiveItemName?.() === 'freeSignalScore',
+        4000,
+        80
+      )
+      cppActiveInBody = getApi()?.getOutlineActiveItemName?.() ?? null
+    }
+  }
+  record('PMN-51-cpp-outline-click-and-body-cursor-active', cppJumpOk && cppBodyActiveOk, {
+    cppJumpOk,
+    cppBodyActiveOk,
+    cppCursorAfterJump,
+    cppActiveInBody
+  })
+  if (cancelled()) return results
+
+  // PMN-52: Collapse All / Expand All button toggles nested C++ tree cleanly.
+  let collapseOk = false
+  let expandOk = false
+  let beforeCollapseCount = cppItems.length
+  let afterCollapseCount = 0
+  let afterExpandCount = 0
+  if (cppOutlineReady) {
+    const toggleBtn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-action="toggle-collapse-all"]')
+    if (toggleBtn) {
+      beforeCollapseCount = readVisibleOutlineItems().length
+      toggleBtn.click()
+      collapseOk = await waitFor(
+        'pmn-cpp-collapse-all',
+        () => {
+          const btn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-action="toggle-collapse-all"]')
+          return btn?.dataset.outlineCollapsedAll === 'true' && readVisibleOutlineItems().length < beforeCollapseCount
+        },
+        3000,
+        60
+      )
+      afterCollapseCount = readVisibleOutlineItems().length
+      toggleBtn.click()
+      expandOk = await waitFor(
+        'pmn-cpp-expand-all',
+        () => {
+          const btn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-action="toggle-collapse-all"]')
+          return btn?.dataset.outlineCollapsedAll === 'false' && readVisibleOutlineItems().length === beforeCollapseCount
+        },
+        3000,
+        60
+      )
+      afterExpandCount = readVisibleOutlineItems().length
+    }
+  }
+  record('PMN-52-cpp-outline-collapse-expand-all', collapseOk && expandOk, {
+    beforeCollapseCount,
+    afterCollapseCount,
+    afterExpandCount
+  })
+  if (cancelled()) return results
+
+  // PMN-53: Kind filter pill (Macros -> All) filters to macros only and restores full set.
+  let macrosOnlyOk = false
+  let restoreAllOk = false
+  let macroVisibleNames: string[] = []
+  let restoredCount = 0
+  if (cppOutlineReady) {
+    const macrosBtn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-category="macros"]')
+    const allBtn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-category="all"]')
+    if (macrosBtn && allBtn) {
+      macrosBtn.click()
+      macrosOnlyOk = await waitFor(
+        'pmn-cpp-filter-macros',
+        () => {
+          const items = readVisibleOutlineItems()
+          return items.length >= 2 && items.every((i) => i.kind === 26)
+        },
+        3000,
+        60
+      )
+      macroVisibleNames = readVisibleOutlineItems().map((i) => i.name)
+      allBtn.click()
+      restoreAllOk = await waitFor(
+        'pmn-cpp-filter-all',
+        () => readVisibleOutlineItems().length >= 16,
+        3000,
+        60
+      )
+      restoredCount = readVisibleOutlineItems().length
+    }
+  }
+  record('PMN-53-cpp-outline-kind-filter-macros-and-all', macrosOnlyOk && restoreAllOk, {
+    macroVisibleNames,
+    restoredCount
+  })
+  if (cancelled()) return results
+
+  // PMN-54: Sort toggle cycles position -> name -> kind -> position and reorders visible symbols.
+  let sortNameOk = false
+  let sortKindOk = false
+  let sortResetOk = false
+  let topNamesByName: string[] = []
+  if (cppOutlineReady) {
+    const sortBtn = document.querySelector<HTMLButtonElement>('.outline-panel [data-outline-action="cycle-sort"]')
+    if (sortBtn) {
+      sortBtn.click()
+      sortNameOk = await waitFor(
+        'pmn-cpp-sort-name',
+        () => {
+          if (sortBtn.dataset.outlineSort !== 'name') return false
+          const top = readVisibleOutlineItems().filter((i) => i.depth === 0).map((i) => i.name)
+          const idxNs = top.indexOf('audio::dsp')
+          const idxMacro = top.indexOf('OUTLINE_MAX_FRAMES')
+          return idxNs >= 0 && idxMacro >= 0 && idxNs < idxMacro
+        },
+        3000,
+        60
+      )
+      topNamesByName = readVisibleOutlineItems().filter((i) => i.depth === 0).map((i) => i.name)
+      sortBtn.click()
+      sortKindOk = await waitFor(
+        'pmn-cpp-sort-kind',
+        () => sortBtn.dataset.outlineSort === 'kind',
+        3000,
+        60
+      )
+      sortBtn.click()
+      sortResetOk = await waitFor(
+        'pmn-cpp-sort-position',
+        () => sortBtn.dataset.outlineSort === 'position',
+        3000,
+        60
+      )
+    }
+  }
+  record('PMN-54-cpp-outline-sort-cycle', sortNameOk && sortKindOk && sortResetOk, {
+    sortNameOk,
+    sortKindOk,
+    sortResetOk,
+    topNamesByName: topNamesByName.slice(0, 6)
+  })
   if (cancelled()) return results
 
   await getApi()?.openFileByPath?.(SAMPLE_MARKDOWN_PATH)

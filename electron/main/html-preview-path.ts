@@ -27,10 +27,32 @@ function normalizePlatform(platform?: HtmlPreviewPathPlatform): HtmlPreviewPathP
   return platform ?? (process.platform === 'win32' ? 'win32' : 'posix')
 }
 
+function normalizeWin32ExtendedPrefix(filePath: string): string {
+  // Extended-length UNC: \\?\UNC\server\share\... or //?/UNC/server/share/...
+  if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(filePath)) {
+    return `\\\\${filePath.replace(/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i, '')}`
+  }
+  // Extended-length drive: \\?\C:\... or //?/C:/...
+  if (/^(?:\\\\\?\\|\/\/\?\/)[A-Za-z]:(?:[\\/]|$)/.test(filePath)) {
+    return filePath.slice(4)
+  }
+  return filePath
+}
+
+function resolvePlatformPath(filePath: string, platform: HtmlPreviewPathPlatform): string {
+  if (platform === 'win32') {
+    return path.win32.resolve(normalizeWin32ExtendedPrefix(filePath))
+  }
+  return path.posix.resolve(filePath)
+}
+
 function encodeAbsolutePath(filePath: string, platform: HtmlPreviewPathPlatform): string {
   if (platform === 'win32') {
-    const normalized = path.win32.resolve(filePath).replace(/\\/g, '/')
-    return `/${normalized.split('/').map(encodeURIComponent).join('/')}`
+    const normalized = resolvePlatformPath(filePath, 'win32').replace(/\\/g, '/')
+    const encoded = normalized.split('/').map(encodeURIComponent).join('/')
+    // UNC paths already begin with `//server/share/...`; prepending another `/`
+    // would produce `///server/...`, which `path.win32.normalize` collapses to `\server\...`.
+    return encoded.startsWith('//') ? encoded : `/${encoded}`
   }
   return path.posix.resolve(filePath).split('/').map(encodeURIComponent).join('/') || '/'
 }
@@ -38,15 +60,29 @@ function encodeAbsolutePath(filePath: string, platform: HtmlPreviewPathPlatform)
 function decodeAbsolutePath(pathname: string, platform: HtmlPreviewPathPlatform): string {
   const decoded = decodeURIComponent(pathname)
   if (platform === 'win32') {
-    return path.win32.normalize(decoded.replace(/^\/(?=[A-Za-z]:\/)/, '').replace(/\//g, '\\'))
+    const cleaned = normalizeWin32ExtendedPrefix(decoded.replace(/^\/(?=[A-Za-z]:\/)/, ''))
+    return path.win32.normalize(cleaned.replace(/\//g, '\\'))
   }
   return path.posix.normalize(decoded)
 }
 
+function decodeFileUrlToPath(fileUrl: URL, platform: HtmlPreviewPathPlatform): string | null {
+  if (fileUrl.hostname && fileUrl.hostname.toLowerCase() !== 'localhost') {
+    if (platform !== 'win32') return null
+    // Reconstruct RFC 8089 UNC path `\\host\share\...` on Windows; callers still
+    // enforce `isPathInsideRoot` so cross-host or outside-root URLs stay blocked.
+    const decodedPath = decodeURIComponent(fileUrl.pathname)
+    if (!decodedPath.startsWith('/')) return null
+    const unc = normalizeWin32ExtendedPrefix(`//${fileUrl.hostname}${decodedPath}`)
+    return path.win32.normalize(unc.replace(/\//g, '\\'))
+  }
+  return decodeAbsolutePath(fileUrl.pathname, platform)
+}
+
 function isPathInsideRoot(filePath: string, rootPath: string, platform: HtmlPreviewPathPlatform): boolean {
   const api = pathApi(platform)
-  const normalizedRoot = api.resolve(rootPath)
-  const normalizedFile = api.resolve(filePath)
+  const normalizedRoot = resolvePlatformPath(rootPath, platform)
+  const normalizedFile = resolvePlatformPath(filePath, platform)
   const relative = api.relative(normalizedRoot, normalizedFile)
   return relative === '' || (!relative.startsWith(`..${api.sep}`) && relative !== '..' && !api.isAbsolute(relative))
 }
@@ -105,7 +141,10 @@ function routeInRootFile(
   if (IN_FRAME_HTML_EXTENSIONS.has(extension)) {
     return { kind: 'in-frame', filePath, url: navigableUrl }
   }
-  const relative = api.relative(api.resolve(options.rootPath), filePath)
+  const relative = api.relative(
+    resolvePlatformPath(options.rootPath, platform),
+    resolvePlatformPath(filePath, platform)
+  )
   return {
     kind: 'project-file',
     filePath,
@@ -141,17 +180,13 @@ export function classifyHtmlPreviewLink(
     } catch {
       return { kind: 'invalid', reason: 'invalid-url' }
     }
-    // A file URL with a host is a UNC form this preview never serves.
-    if (fileUrl.hostname) {
-      return { kind: 'outside-root' }
-    }
-    let filePath: string
+    let filePath: string | null
     try {
-      filePath = decodeAbsolutePath(fileUrl.pathname, platform)
+      filePath = decodeFileUrlToPath(fileUrl, platform)
     } catch {
       return { kind: 'invalid', reason: 'invalid-path-encoding' }
     }
-    if (!isPathInsideRoot(filePath, options.rootPath, platform)) {
+    if (!filePath || !isPathInsideRoot(filePath, options.rootPath, platform)) {
       return { kind: 'outside-root' }
     }
     // Rebuild the navigable preview-protocol URL for HTML targets, keeping

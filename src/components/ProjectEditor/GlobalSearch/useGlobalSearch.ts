@@ -51,6 +51,8 @@ export function useGlobalSearch({ rootPath, isActive }: UseGlobalSearchParams) {
   const [totalFileCount, setTotalFileCount] = useState(0)
   const [durationMs, setDurationMs] = useState<number | null>(null)
   const [limitReached, setLimitReached] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [timedOut, setTimedOut] = useState(false)
 
   const activeSearchIdRef = useRef<string | null>(null)
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -67,6 +69,8 @@ export function useGlobalSearch({ rootPath, isActive }: UseGlobalSearchParams) {
     setTotalFileCount(0)
     setDurationMs(null)
     setLimitReached(false)
+    setSearchError(null)
+    setTimedOut(false)
   }, [])
 
   const cancelSearch = useCallback(async () => {
@@ -221,6 +225,8 @@ export function useGlobalSearch({ rootPath, isActive }: UseGlobalSearchParams) {
       setTotalFileCount(stats.fileCount)
       setDurationMs(stats.durationMs)
       setLimitReached(stats.cancelled)
+      setTimedOut(Boolean(stats.timedOut))
+      setSearchError(stats.error ?? null)
     })
 
     return () => {
@@ -247,6 +253,8 @@ export function useGlobalSearch({ rootPath, isActive }: UseGlobalSearchParams) {
     totalFileCount,
     durationMs,
     limitReached,
+    searchError,
+    timedOut,
     updateQuery,
     toggleOption,
     updateGlob,

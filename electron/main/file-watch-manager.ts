@@ -3,8 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { realpath as fsRealpathCallback } from 'fs'
 import { readFile, realpath, stat } from 'fs/promises'
 import { dirname, extname, join, normalize, relative, resolve } from 'path'
+import { promisify } from 'util'
+
+const realpathCallbackAsync = promisify(fsRealpathCallback)
 import { IPC } from '../shared/ipc-channels.ts'
 import {
   isRelativePathIgnoredByRootWatcher,
@@ -241,7 +245,9 @@ export class FileWatchManager {
     this.trace = options.trace ?? (() => {})
     this.readFileFn = options.readFileFn ?? ((targetPath) => readFile(targetPath, 'utf-8'))
     this.statFn = options.statFn ?? defaultStatFingerprint
-    this.realpathFn = options.realpathFn ?? ((targetPath) => realpath(targetPath))
+    this.realpathFn = options.realpathFn ?? ((targetPath) =>
+      this.platform === 'win32' ? realpathCallbackAsync(targetPath) : realpath(targetPath)
+    )
 
     this.windowVisible = this.computeWindowVisible()
     this.mainWindow.on?.('show', this.onWindowShow)

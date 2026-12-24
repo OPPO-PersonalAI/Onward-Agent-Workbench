@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { existsSync } from 'fs'
-import { readdir, stat } from 'fs/promises'
+import { access, readdir, stat } from 'fs/promises'
 import { watcherService } from './watcher-service-client'
 import type { WatchEvent } from './watcher-rpc'
 import { ProjectRootWatcherHub, type ProjectRootWatchHandle } from './project-root-watcher-hub'
@@ -18,7 +17,10 @@ import type { ProjectTreeWatchIgnoreReason } from './project-tree-watch-ignore'
 import {
   BoundedKeyedTaskQueue,
   parcelEventAction,
-  shouldSkipKnownFileUpdate
+  PROJECT_TREE_WATCH_MAX_WALK_DEPTH,
+  PROJECT_TREE_WATCH_MAX_WALK_ENTRIES,
+  shouldSkipKnownFileUpdate,
+  toRelativeRendererPath
 } from './project-tree-watch-classify'
 
 interface PendingStatTask {
@@ -68,14 +70,6 @@ function toRendererCwd(fullPath: string): string {
   return fullPath.replace(/\\/g, '/')
 }
 
-function toRelativeRendererPath(cwd: string, abs: string): string | null {
-  const normalizedCwd = normalize(cwd)
-  const normalizedAbs = normalize(abs)
-  if (!normalizedAbs.startsWith(normalizedCwd)) return null
-  const rel = normalizedAbs.slice(normalizedCwd.length).replace(/^[\\/]+/, '')
-  return rel ? rel.replace(/\\/g, '/') : null
-}
-
 // Normalise a relative path supplied by an in-app mutation (project.createFile
 // etc.) into the renderer's canonical form, dropping ignored paths so that, e.g.,
 // `.git/index.lock` or `node_modules/.cache/**` writes never reach the file
@@ -102,7 +96,6 @@ export class ProjectTreeWatchManager {
   start(cwd: string): void {
     const fullPath = normalize(cwd)
     if (this.entries.has(fullPath)) return
-    if (!existsSync(fullPath)) return
 
     const entry: TreeEntry = {
       hubHandle: null,
@@ -124,6 +117,23 @@ export class ProjectTreeWatchManager {
       cwdForRenderer: toRendererCwd(cwd)
     }
     this.entries.set(fullPath, entry)
+    void this.verifyAndSubscribe(fullPath, entry)
+  }
+
+  private async verifyAndSubscribe(fullPath: string, entry: TreeEntry): Promise<void> {
+    // Async existence check avoids blocking Electron's main thread when
+    // `fullPath` sits on a slow or transiently disconnected network share.
+    try {
+      await access(fullPath)
+    } catch {
+      if (!entry.disposed && this.entries.get(fullPath) === entry) {
+        entry.disposed = true
+        entry.statTaskQueue.dispose()
+        this.entries.delete(fullPath)
+      }
+      return
+    }
+    if (entry.disposed || this.entries.get(fullPath) !== entry) return
 
     // Route the root @parcel/watcher subscription through the shared
     // ProjectRootWatcherHub so ProjectTreeWatchManager and FileWatchManager
@@ -356,26 +366,60 @@ export class ProjectTreeWatchManager {
   ): Promise<void> {
     entry.inflightWalks += 1
     try {
-      const stack: string[] = [relDir]
+      const stack: Array<{ rel: string; depth: number }> = [{ rel: relDir, depth: 0 }]
+      const visitedInodes = new Set<string>()
+      let visitedEntries = 0
+      let dirsWalked = 0
+
       while (stack.length > 0) {
         if (entry.disposed) return
-        const current = stack.pop() as string
+        if (visitedEntries >= PROJECT_TREE_WATCH_MAX_WALK_ENTRIES) {
+          entry.pendingResync = true
+          return
+        }
+        const current = stack.pop() as { rel: string; depth: number }
+        const currentAbs = join(fullPath, current.rel)
+        try {
+          const dirStat = await stat(currentAbs, { bigint: true })
+          if (!dirStat.isDirectory()) continue
+          if (dirStat.ino !== 0n) {
+            const inoKey = `${dirStat.dev}:${dirStat.ino}`
+            if (visitedInodes.has(inoKey)) continue
+            visitedInodes.add(inoKey)
+          }
+        } catch {
+          continue
+        }
+
         let children
         try {
-          children = await readdir(join(fullPath, current), { withFileTypes: true })
+          children = await readdir(currentAbs, { withFileTypes: true })
         } catch {
           // Directory vanished mid-walk or is unreadable; move on.
           continue
         }
         for (const child of children) {
-          const childRel = `${current}/${child.name}`.replace(/\\/g, '/')
+          if (entry.disposed) return
+          visitedEntries += 1
+          if (visitedEntries > PROJECT_TREE_WATCH_MAX_WALK_ENTRIES) {
+            entry.pendingResync = true
+            return
+          }
+          const childRel = `${current.rel}/${child.name}`.replace(/\\/g, '/')
           if (isIgnoredRel(childRel)) continue
           if (child.isDirectory()) {
-            stack.push(childRel)
+            if (current.depth < PROJECT_TREE_WATCH_MAX_WALK_DEPTH) {
+              stack.push({ rel: childRel, depth: current.depth + 1 })
+            }
           } else if (child.isFile() || child.isSymbolicLink()) {
             this.recordKnownFile(entry, childRel)
             if (entry.pendingAdded.size < MAX_PENDING) entry.pendingAdded.add(childRel)
           }
+        }
+
+        dirsWalked += 1
+        if (dirsWalked % 16 === 0 && stack.length > 0) {
+          await new Promise<void>((resolveYield) => setImmediate(resolveYield))
         }
       }
     } finally {

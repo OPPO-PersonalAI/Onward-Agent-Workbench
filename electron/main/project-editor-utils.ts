@@ -6,9 +6,12 @@
 import BetterSqlite3 from 'better-sqlite3'
 import { readdir, stat, readFile, writeFile, mkdir, rename, rm, unlink, access, open as openFileHandle } from 'fs/promises'
 import { resolve, relative, dirname, sep, normalize, extname, join } from 'path'
+import { pathToFileURL } from 'url'
 import { isHtmlPath } from '../../src/utils/html-file'
 import { resolveInRoot } from './path-containment'
 import { isSupportedImageFile } from './image-utils'
+import { toFileUrl } from './file-url-utils'
+import { isReadOnlySqliteStatement } from './sqlite-readonly-policy'
 import {
   classifyProjectTextRead,
   PROJECT_FILE_CHUNK_SIZE,
@@ -75,14 +78,6 @@ function isEpubExtension(fullPath: string): boolean {
   return EPUB_EXTENSIONS.has(extname(fullPath).toLowerCase())
 }
 
-function toFileUrl(fullPath: string): string {
-  // URL encode per-segment so Windows drive paths, spaces, and non-ASCII names round-trip.
-  const normalized = fullPath.split(sep).join('/')
-  const withLeadingSlash = normalized.startsWith('/') ? normalized : `/${normalized}`
-  const segments = withLeadingSlash.split('/').map(seg => encodeURIComponent(seg))
-  return `file://${segments.join('/')}`
-}
-
 async function getResourcesBasePath(): Promise<string> {
   const { app } = await import('electron')
   return app.isPackaged ? join(process.resourcesPath, 'resources') : join(app.getAppPath(), 'resources')
@@ -100,6 +95,36 @@ async function buildPdfViewerUrl(fullPath: string): Promise<string> {
 const SQLITE_MAGIC_HEADER = Buffer.from('SQLite format 3\u0000', 'utf-8')
 
 type SqliteDatabase = InstanceType<typeof BetterSqlite3>
+
+const SQLITE_WAL_READONLY_FALLBACK_CODES = new Set([
+  'SQLITE_READONLY',
+  'SQLITE_CANTOPEN',
+  'SQLITE_IOERR',
+  'SQLITE_IOERR_SHMOPEN',
+  'SQLITE_IOERR_SHMSIZE',
+  'SQLITE_IOERR_SHMLOCK',
+  'SQLITE_IOERR_SHMMAP'
+])
+
+/**
+ * Open a SQLite database strictly read-only. If opening a WAL-mode database on
+ * a read-only SMB/NFS share fails because SQLite cannot create/lock `-shm`,
+ * fall back to SQLite's immutable read-only URI (`?mode=ro&immutable=1`).
+ */
+function openReadOnlySqliteDatabase(fullPath: string): SqliteDatabase {
+  try {
+    return new BetterSqlite3(fullPath, { fileMustExist: true, readonly: true })
+  } catch (error) {
+    const code = typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code
+      : ''
+    if (!SQLITE_WAL_READONLY_FALLBACK_CODES.has(code)) {
+      throw error
+    }
+    const immutableUri = `${pathToFileURL(fullPath).href}?mode=ro&immutable=1`
+    return new BetterSqlite3(immutableUri, { fileMustExist: true, readonly: true })
+  }
+}
 
 type SqliteBlobValue = {
   type: 'blob'
@@ -874,7 +899,7 @@ export async function getProjectSqliteSchema(root: string, path: string) {
 
   let db: SqliteDatabase | null = null
   try {
-    db = new BetterSqlite3(resolvedPath.fullPath, { fileMustExist: true })
+    db = openReadOnlySqliteDatabase(resolvedPath.fullPath)
     const tableMetaList = readTableMetaList(db)
     return {
       success: true,
@@ -935,7 +960,7 @@ export async function readProjectSqliteTableRows(
   let db: SqliteDatabase | null = null
 
   try {
-    db = new BetterSqlite3(resolvedPath.fullPath, { fileMustExist: true })
+    db = openReadOnlySqliteDatabase(resolvedPath.fullPath)
     const meta = findTableMeta(db, table)
     if (!meta) {
       return {
@@ -1331,7 +1356,10 @@ export async function executeProjectSqlite(
 
   let db: SqliteDatabase | null = null
   try {
-    db = new BetterSqlite3(resolvedPath.fullPath, { fileMustExist: false })
+    const openReadOnly = isReadOnlySqliteStatement(statement)
+    db = openReadOnly
+      ? openReadOnlySqliteDatabase(resolvedPath.fullPath)
+      : new BetterSqlite3(resolvedPath.fullPath, { fileMustExist: false })
     const executeSingleStatement = () => {
       const prepared = db!.prepare(statement)
       if (prepared.reader) {

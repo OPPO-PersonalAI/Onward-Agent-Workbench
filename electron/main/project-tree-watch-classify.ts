@@ -17,6 +17,75 @@
  *     file is a no-op) and guards the case where a rapid create-then-update
  *     coalesced the 'create' away.
  */
+export const PROJECT_TREE_WATCH_MAX_WALK_DEPTH = 16
+export const PROJECT_TREE_WATCH_MAX_WALK_ENTRIES = 5000
+
+const WIN_EXT_UNC_RE = /^(?:\\\\|\/\/)\?[\\/]UNC[\\/](.+)$/i
+const WIN_EXT_DRIVE_RE = /^(?:\\\\|\/\/)\?[\\/]([A-Za-z]:(?:[\\/].*)?)$/i
+
+function normalizeWatchSlashPath(rawPath: string): string {
+  let value = rawPath.trim()
+  const extUnc = WIN_EXT_UNC_RE.exec(value)
+  if (extUnc) {
+    value = `//${extUnc[1]}`
+  } else {
+    const extDrive = WIN_EXT_DRIVE_RE.exec(value)
+    if (extDrive) {
+      value = extDrive[1]
+    }
+  }
+  value = value.replace(/\\/g, '/')
+  if (value.startsWith('//')) {
+    value = `//${value.slice(2).replace(/\/{2,}/g, '/')}`
+  } else {
+    value = value.replace(/\/{2,}/g, '/')
+  }
+  if (value === '/' || /^[A-Za-z]:\/$/.test(value)) {
+    return value
+  }
+  if (/^[A-Za-z]:$/.test(value)) {
+    return `${value}/`
+  }
+  return value.replace(/\/+$/, '') || '/'
+}
+
+/**
+ * Compute the forward-slash project-relative path from an OS watcher event
+ * path `abs` relative to the watched root `cwd`.
+ *
+ * Cross-platform guarantees (P1-2):
+ * - Strips Win32 extended-length prefixes (`\\?\UNC\...`, `\\?\X:\...`) and
+ *   normalizes UNC `\\server\share` / `//server/share` consistently.
+ * - Matches case-insensitively on `win32` (and Windows drive/UNC paths) while
+ *   preserving the original relative path casing.
+ * - Enforces a strict `/` path-boundary check so `Z:\foo` NEVER matches
+ *   sibling `Z:\foobar\a.ts`.
+ */
+export function toRelativeRendererPath(
+  cwd: string,
+  abs: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!cwd || !abs) return null
+  const normCwd = normalizeWatchSlashPath(cwd)
+  const normAbs = normalizeWatchSlashPath(abs)
+  const isWindows =
+    platform === 'win32' ||
+    /^[A-Za-z]:\//.test(normCwd) ||
+    /^\/\/[^/]+\/[^/]/.test(normCwd) ||
+    /^[A-Za-z]:\//.test(normAbs) ||
+    /^\/\/[^/]+\/[^/]/.test(normAbs)
+
+  const cmpCwd = isWindows ? normCwd.toLowerCase() : normCwd
+  const cmpAbs = isWindows ? normAbs.toLowerCase() : normAbs
+  const prefix = cmpCwd.endsWith('/') ? cmpCwd : `${cmpCwd}/`
+  if (!cmpAbs.startsWith(prefix)) return null
+
+  const sliceStart = normCwd.endsWith('/') ? normCwd.length : normCwd.length + 1
+  const rel = normAbs.slice(sliceStart).replace(/^\/+/, '')
+  return rel || null
+}
+
 export type ParcelEventType = 'create' | 'update' | 'delete'
 export type ParcelEventAction = 'remove' | 'classify'
 

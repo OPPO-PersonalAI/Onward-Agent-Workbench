@@ -7,7 +7,17 @@ import { spawn, type ChildProcess } from 'child_process'
 import { parentPort } from 'worker_threads'
 import { basename } from 'path'
 
-import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
+import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names.ts'
+import {
+  buildRipgrepArgs,
+  classifyRipgrepExitError,
+  resolveRipgrepAutoExcludeGlobs,
+  RIPGREP_DEFAULT_EXEC_TIMEOUT_MS,
+  RIPGREP_STDERR_MAX_BYTES
+} from './ripgrep-search-core.ts'
+import { warmRemoteNetworkDriveCache } from './git-smb-compat.ts'
+
+void warmRemoteNetworkDriveCache()
 
 type TracePayload = Record<string, unknown>
 
@@ -25,6 +35,7 @@ interface RipgrepSearchOptions {
   includeGlob?: string
   excludeGlob?: string
   maxResults?: number
+  timeoutMs?: number
 }
 
 interface RipgrepMatch {
@@ -62,45 +73,39 @@ type WorkerResponse = {
 
 type WorkerEvent =
   | { event: 'result'; searchId: string; matches: RipgrepMatch[] }
-  | { event: 'done'; stats: { searchId: string; matchCount: number; fileCount: number; durationMs: number; cancelled: boolean } }
+  | {
+      event: 'done'
+      stats: {
+        searchId: string
+        matchCount: number
+        fileCount: number
+        durationMs: number
+        cancelled: boolean
+        timedOut?: boolean
+        error?: string
+      }
+    }
 
 const activeProcesses = new Map<string, ChildProcess>()
+const userCancelledIds = new Set<string>()
+const pendingStartIds = new Set<string>()
 
-function buildRipgrepArgs(options: RipgrepSearchOptions): string[] {
-  const args = [
-    '--json',
-    '--no-heading',
-    '--color', 'never',
-    '--max-columns', '500',
-    '--max-columns-preview'
-  ]
-
-  if (!options.isCaseSensitive) args.push('-i')
-  if (options.isWholeWord) args.push('-w')
-
-  if (options.isRegex) {
-    args.push('-e', options.query)
-  } else {
-    args.push('-F', '-e', options.query)
+function terminateRipgrepProcess(proc: ChildProcess): void {
+  try {
+    proc.kill('SIGTERM')
+  } catch {
+    // Ignore kill failures if already exited.
   }
-
-  if (options.includeGlob) {
-    for (const glob of options.includeGlob.split(',')) {
-      const trimmed = glob.trim()
-      if (trimmed) args.push('--glob', trimmed)
+  const killTimer = setTimeout(() => {
+    try {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL')
+      }
+    } catch {
+      // Ignore escalation failures.
     }
-  }
-
-  if (options.excludeGlob) {
-    for (const glob of options.excludeGlob.split(',')) {
-      const trimmed = glob.trim()
-      if (trimmed) args.push('--glob', `!${trimmed}`)
-    }
-  }
-
-  args.push('--max-count', '200')
-  args.push('.')
-  return args
+  }, 500)
+  killTimer.unref?.()
 }
 
 function parseRipgrepLine(line: string): RipgrepMatch | null {
@@ -136,14 +141,43 @@ function postEvent(event: WorkerEvent): void {
   parentPort?.postMessage(event)
 }
 
-function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOptions): void {
+async function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOptions): Promise<void> {
   const startTime = Date.now()
   const maxResults = options.maxResults ?? 5000
-  let process: ChildProcess
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : RIPGREP_DEFAULT_EXEC_TIMEOUT_MS
+
+  pendingStartIds.add(searchId)
+  let autoExcludeGlobs: string[] = []
+  try {
+    autoExcludeGlobs = await resolveRipgrepAutoExcludeGlobs(options.rootPath)
+  } finally {
+    pendingStartIds.delete(searchId)
+  }
+
+  if (userCancelledIds.has(searchId)) {
+    userCancelledIds.delete(searchId)
+    postEvent({
+      event: 'done',
+      stats: {
+        searchId,
+        matchCount: 0,
+        fileCount: 0,
+        durationMs: Date.now() - startTime,
+        cancelled: false
+      }
+    })
+    return
+  }
+
+  const rgArgs = buildRipgrepArgs(options, autoExcludeGlobs)
+  let child: ChildProcess
   const spawnStartMs = Date.now()
 
   try {
-    process = spawn(rgPath, buildRipgrepArgs(options), {
+    child = spawn(rgPath, rgArgs, {
       cwd: options.rootPath,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
@@ -151,8 +185,10 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
     postTrace(PERF_TRACE_EVENT.WORKER_RIPGREP_PROCESS_SPAWN, {
       searchId,
       rgBinary: basename(rgPath),
-      pid: process.pid ?? null,
-      argsLen: buildRipgrepArgs(options).length,
+      pid: child.pid ?? null,
+      argsLen: rgArgs.length,
+      autoExcludeCount: autoExcludeGlobs.length,
+      timeoutMs,
       maxResults,
       durationMs: Date.now() - spawnStartMs
     })
@@ -166,20 +202,38 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
     })
     postEvent({
       event: 'done',
-      stats: { searchId, matchCount: 0, fileCount: 0, durationMs: 0, cancelled: false }
+      stats: {
+        searchId,
+        matchCount: 0,
+        fileCount: 0,
+        durationMs: Date.now() - startTime,
+        cancelled: false,
+        error: String(error)
+      }
     })
     return
   }
 
-  activeProcesses.set(searchId, process)
+  activeProcesses.set(searchId, child)
 
   let matchCount = 0
   let lineBuffer = ''
   let limitReached = false
+  let timedOut = false
   let finished = false
+  let stderrText = ''
+  let spawnErrorMsg: string | null = null
   const files = new Set<string>()
   let batch: RipgrepMatch[] = []
   let batchTimer: ReturnType<typeof setTimeout> | null = null
+  let execTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearExecTimer = () => {
+    if (execTimer) {
+      clearTimeout(execTimer)
+      execTimer = null
+    }
+  }
 
   const flushBatch = () => {
     if (batchTimer) {
@@ -198,8 +252,16 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
     }
   }
 
-  process.stdout?.on('data', (chunk: Buffer) => {
-    if (limitReached) return
+  execTimer = setTimeout(() => {
+    execTimer = null
+    if (finished) return
+    timedOut = true
+    terminateRipgrepProcess(child)
+  }, timeoutMs)
+  execTimer.unref?.()
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (limitReached || timedOut) return
     lineBuffer += chunk.toString('utf-8')
     const lines = lineBuffer.split('\n')
     lineBuffer = lines.pop() ?? ''
@@ -215,7 +277,7 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
 
       if (matchCount >= maxResults) {
         limitReached = true
-        process.kill('SIGTERM')
+        terminateRipgrepProcess(child)
         break
       }
 
@@ -227,14 +289,18 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
     }
   })
 
-  process.stderr?.on('data', () => {
-    // Ripgrep warnings are not user-actionable for the search panel.
+  child.stderr?.on('data', (chunk: Buffer) => {
+    if (stderrText.length >= RIPGREP_STDERR_MAX_BYTES) return
+    const next = chunk.toString('utf-8')
+    const remaining = RIPGREP_STDERR_MAX_BYTES - stderrText.length
+    stderrText += next.length > remaining ? next.slice(0, remaining) : next
   })
 
-  const finish = () => {
+  const finish = (code: number | null, signal: NodeJS.Signals | null) => {
     if (finished) return
     finished = true
-    if (lineBuffer.trim() && !limitReached) {
+    clearExecTimer()
+    if (lineBuffer.trim() && !limitReached && !timedOut) {
       const match = parseRipgrepLine(lineBuffer)
       if (match) {
         matchCount += 1
@@ -244,12 +310,29 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
     }
     flushBatch()
     activeProcesses.delete(searchId)
+    const userCancelled = userCancelledIds.delete(searchId)
+    const errorMessage = classifyRipgrepExitError({
+      code,
+      signal,
+      stderr: stderrText,
+      matchCount,
+      limitReached,
+      userCancelled,
+      timedOut,
+      timeoutMs,
+      spawnError: spawnErrorMsg
+    })
     postTrace(PERF_TRACE_EVENT.WORKER_RIPGREP_PROCESS_EXIT, {
       searchId,
-      pid: process.pid ?? null,
+      pid: child.pid ?? null,
+      code,
+      signal,
       matchCount,
       fileCount: files.size,
       limitReached,
+      timedOut,
+      userCancelled,
+      hasError: Boolean(errorMessage),
       durationMs: Date.now() - startTime
     })
     postEvent({
@@ -259,25 +342,35 @@ function startSearch(searchId: string, rgPath: string, options: RipgrepSearchOpt
         matchCount,
         fileCount: files.size,
         durationMs: Date.now() - startTime,
-        cancelled: limitReached
+        cancelled: limitReached,
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(errorMessage ? { error: errorMessage } : {})
       }
     })
   }
 
-  process.on('close', finish)
-  process.on('error', finish)
+  child.on('close', (code, signal) => finish(code, signal))
+  child.on('error', (error) => {
+    spawnErrorMsg = error instanceof Error ? error.message : String(error)
+    finish(null, null)
+  })
 }
 
 function cancelSearch(searchId?: string | null): void {
+  if (searchId) {
+    if (pendingStartIds.has(searchId) || activeProcesses.has(searchId)) {
+      userCancelledIds.add(searchId)
+    }
+  } else {
+    for (const id of pendingStartIds) userCancelledIds.add(id)
+    for (const id of activeProcesses.keys()) userCancelledIds.add(id)
+  }
+
   const ids = searchId ? [searchId] : [...activeProcesses.keys()]
   for (const id of ids) {
-    const process = activeProcesses.get(id)
-    if (!process) continue
-    try {
-      process.kill('SIGTERM')
-    } catch {
-      // Ignore cancellation failures.
-    }
+    const child = activeProcesses.get(id)
+    if (!child) continue
+    terminateRipgrepProcess(child)
     activeProcesses.delete(id)
   }
 }
@@ -286,7 +379,7 @@ parentPort?.on('message', (request: WorkerRequest) => {
   const response: WorkerResponse = { id: request.id, ok: true }
   try {
     if (request.method === 'start') {
-      startSearch(request.payload.searchId, request.payload.rgPath, request.payload.options)
+      void startSearch(request.payload.searchId, request.payload.rgPath, request.payload.options)
       response.result = { success: true }
     } else {
       cancelSearch(request.payload.searchId)
