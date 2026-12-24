@@ -18,9 +18,11 @@ import {
   scanSynchronizedOutputMode,
   isPureEchoFastPathCandidate,
   type TerminalDataBatchFlushEvent,
+  type TerminalDataHiddenTrimEvent,
   type TerminalDataSendMeta,
   type TerminalDataSyncTimeoutEvent
 } from '../../electron/main/terminal-data-buffer.ts'
+import { HIDDEN_TRIM_SAFE_RESET_PREFIX } from '../../electron/shared/terminal-hidden-trim.ts'
 
 function createVirtualClock() {
   let now = 1000
@@ -388,4 +390,173 @@ test('TDB-U-07 back-to-back ?2026l+?2026h chunks flush completed frame immediate
   assert.equal(deliveries.length, afterForceCount + 2)
   assert.equal(deliveries[afterForceCount + 1].meta.flushReason, 'exit')
   assert.equal(clock.pendingCount(), 0)
+})
+
+test('TDB-U-08 mode-aware hidden cap keeps normal screen at 512 KB while alt-screen retains 1.5 MB lossless', () => {
+  const clock = createVirtualClock()
+  const deliveries: Array<{ data: string; meta: TerminalDataSendMeta }> = []
+  const trims: TerminalDataHiddenTrimEvent[] = []
+
+  const buf = new TerminalDataBuffer(
+    'alt-lossless',
+    (_id, data, meta) => deliveries.push({ data, meta }),
+    {
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onHiddenTrim: (ev) => trims.push(ev)
+    }
+  )
+
+  buf.setAltScreen(true)
+  buf.setVisible(false)
+
+  const frame1 = '\x1b[?2026h\x1b[1;1HHEADER_FRAME_1\x1b[?2026l'
+  const diffFrame = '\x1b[?2026h\x1b[5;1H\x1b[38;2;255;128;64m' + 'D'.repeat(2000) + '\x1b[?2026l'
+  buf.push(frame1)
+  let totalPushed = frame1.length
+  while (totalPushed < 1536 * 1024) {
+    buf.push(diffFrame)
+    totalPushed += diffFrame.length
+  }
+
+  assert.equal(trims.length, 0, '1.5 MB alt-screen differential stream must not trim under 4 MB cap')
+  assert.equal(buf.getBufferedBytes(), totalPushed)
+
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].meta.flushReason, 'visibility')
+  assert.equal(deliveries[0].meta.trimmedWhileHidden, undefined)
+  assert.equal(deliveries[0].data.length, totalPushed)
+  assert.ok(deliveries[0].data.startsWith(frame1))
+})
+
+test('TDB-U-09 alt-screen output exceeding 4 MB trims safely at Mode 2026 boundary and flags visibility repaint', () => {
+  const clock = createVirtualClock()
+  const deliveries: Array<{ data: string; meta: TerminalDataSendMeta }> = []
+  const trims: TerminalDataHiddenTrimEvent[] = []
+
+  const buf = new TerminalDataBuffer(
+    'alt-overflow',
+    (_id, data, meta) => deliveries.push({ data, meta }),
+    {
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      altScreenHiddenMaxBytes: 64 * 1024,
+      altScreenCompactThresholdBytes: 32 * 1024,
+      onHiddenTrim: (ev) => trims.push(ev)
+    }
+  )
+
+  buf.setAltScreen(true)
+  buf.setVisible(false)
+
+  // Push > 100 KB of Mode 2026 differential frames (no full clear) with 24-bit SGR.
+  for (let i = 0; i < 60; i++) {
+    buf.push(`\x1b[?2026h\x1b[4;1H\x1b[38;2;255;128;64mFRAME_${i}_${'X'.repeat(1800)}\x1b[?2026l`)
+  }
+
+  assert.ok(trims.length > 0)
+  assert.ok(trims.every((ev) => ev.altScreen === true && ev.lossyDropped === true))
+  assert.ok(buf.getBufferedBytes() <= 64 * 1024)
+
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 1)
+  const flushed = deliveries[0]
+  assert.equal(flushed.meta.flushReason, 'visibility')
+  assert.equal(flushed.meta.trimmedWhileHidden, true)
+  assert.ok((flushed.meta.droppedBytesWhileHidden ?? 0) > 0)
+  assert.ok(flushed.data.startsWith(HIDDEN_TRIM_SAFE_RESET_PREFIX + '\x1b[?2026h'))
+  assert.ok(!flushed.data.slice(HIDDEN_TRIM_SAFE_RESET_PREFIX.length).startsWith('2;255;128;64m'))
+
+  // A subsequent hide/show without trimming must NOT carry stale trimmedWhileHidden flags.
+  buf.setVisible(false)
+  buf.push('\x1b[?2026hSMALL\x1b[?2026l')
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 2)
+  assert.equal(deliveries[1].meta.trimmedWhileHidden, undefined)
+})
+
+test('TDB-U-10 proactive full-clear compaction in alt-screen stays lossless without flagging repaint', () => {
+  const clock = createVirtualClock()
+  const deliveries: Array<{ data: string; meta: TerminalDataSendMeta }> = []
+  const trims: TerminalDataHiddenTrimEvent[] = []
+
+  const buf = new TerminalDataBuffer(
+    'alt-compact',
+    (_id, data, meta) => deliveries.push({ data, meta }),
+    {
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      altScreenHiddenMaxBytes: 128 * 1024,
+      altScreenCompactThresholdBytes: 16 * 1024,
+      onHiddenTrim: (ev) => trims.push(ev)
+    }
+  )
+
+  buf.setAltScreen(true)
+  buf.setVisible(false)
+
+  for (let i = 0; i < 12; i++) {
+    buf.push(`\x1b[?2026h\x1b[4;1HOLD_${i}_${'A'.repeat(1800)}\x1b[?2026l`)
+  }
+  const beforeClearBytes = buf.getBufferedBytes()
+  assert.ok(beforeClearBytes > 16 * 1024)
+
+  buf.push('\x1b[?2026h\x1b[2J\x1b[HFRESH_FULL_SCREEN_FRAME\x1b[?2026l')
+  assert.ok(buf.getBufferedBytes() < 256, 'full clear should proactively compact stale frames')
+  assert.equal(trims.length, 1)
+  assert.equal(trims[0].compacted, true)
+  assert.equal(trims[0].lossyDropped, false)
+  assert.equal(trims[0].cutKind, 'full-clear-compaction')
+
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].meta.trimmedWhileHidden, undefined)
+  assert.ok(deliveries[0].data.includes('FRESH_FULL_SCREEN_FRAME'))
+  assert.ok(!deliveries[0].data.includes('OLD_0_'))
+})
+
+test('TDB-U-11 external global-cap budget trimming and mode-change cap tightening work safely', () => {
+  const clock = createVirtualClock()
+  const deliveries: Array<{ data: string; meta: TerminalDataSendMeta }> = []
+  const trims: TerminalDataHiddenTrimEvent[] = []
+
+  const buf = new TerminalDataBuffer(
+    'global-cap-term',
+    (_id, data, meta) => deliveries.push({ data, meta }),
+    {
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      hiddenMaxBytes: 1024,
+      altScreenHiddenMaxBytes: 8192,
+      altScreenCompactThresholdBytes: 4096,
+      onHiddenTrim: (ev) => trims.push(ev)
+    }
+  )
+
+  buf.setAltScreen(true)
+  buf.setVisible(false)
+  for (let i = 0; i < 6; i++) {
+    buf.push(`\x1b[?2026h\x1b[38;2;10;20;30mROW_${i}_${'Z'.repeat(800)}\x1b[?2026l`)
+  }
+  assert.ok(buf.getBufferedBytes() > 4000)
+
+  // Global cap pushes budget down to 2048 B.
+  const removed = buf.trimHiddenToBudget(2048, 'global-cap')
+  assert.ok(removed > 0)
+  assert.ok(buf.getBufferedBytes() <= 2048)
+  assert.equal(trims[trims.length - 1].reason, 'global-cap')
+
+  // Leaving alt-screen while hidden immediately tightens to normal 1024 B cap.
+  buf.setAltScreen(false)
+  assert.ok(buf.getBufferedBytes() <= 1024)
+  assert.equal(trims[trims.length - 1].reason, 'mode-change')
+
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 1)
+  assert.ok(deliveries[0].data.startsWith(HIDDEN_TRIM_SAFE_RESET_PREFIX))
 })

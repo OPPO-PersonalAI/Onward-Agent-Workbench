@@ -24,6 +24,10 @@
  *   TP-12  DEC Mode 2026 cross-chunk boundary (?2026l + unclosed ?2026h) event-order & yield — N=5 trials
  *   TP-13  ED 3 (CSI 3 J) scroll unlock & session-reuse mode reset cursor preservation — N=5 trials
  *   TP-14  Prompt Panel Send button releases prompt deferral while preserving editor focus — N=5 trials
+ *   TP-15  Hidden alt-screen 1.2 MB Mode 2026 diff stream — zero drop, zero ghost overlay, G0 intact
+ *   TP-16  Hidden alt-screen >4 MB overflow — safe reset-prefix trim, zero CSI leak, repaint convergence
+ *   TP-17  Inline RerenderAll (CSI 2 J + CSI 3 J + Mode 2026) — zero scrollback duplication across 3 redraws + Win conpty-dll buildNumber floor
+ *   TP-18  Visibility-restore transient height bounce (N=5 trials) — coalesces to zero spurious PTY SIGWINCH while genuine resizes deliver promptly
  */
 import type { AutotestContext, TestResult } from './types'
 
@@ -70,6 +74,7 @@ type XTermLike = {
   buffer: {
     active: {
       type?: 'normal' | 'alternate'
+      length: number
       baseY: number
       viewportY: number
       cursorX: number
@@ -95,6 +100,7 @@ type ManagedSessionLike = {
   pendingData?: string[]
   pendingDataBytes?: number
   inputAdapter?: {
+    kittyEnabled?: boolean
     protocol?: {
       flags: number
       depth: number
@@ -105,6 +111,7 @@ type ManagedSessionLike = {
 type TerminalSessionManagerLike = {
   focusIfNeeded: (id: string) => boolean
   getSession: (id: string) => ManagedSessionLike | undefined
+  setVisibility?: (id: string, visible: boolean) => void
   resetSessionModes?: (id: string) => boolean
   outputScheduler?: {
     markDirty: (id: string, interactive?: boolean) => void
@@ -1682,6 +1689,7 @@ export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult
           syncOutput: Boolean(attached.terminal.modes?.synchronizedOutputMode)
         }
         const preKittyFlags = attached.inputAdapter?.protocol?.flags ?? null
+        const expectedPreKittyFlags = attached.inputAdapter?.kittyEnabled === false ? 0 : 5
         const preOk =
           preCursorX === 14 &&
           preCursorY === 5 &&
@@ -1689,7 +1697,7 @@ export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult
           preModes.appCursor &&
           preModes.sendFocus &&
           preModes.syncOutput &&
-          (preKittyFlags === null || preKittyFlags === 5)
+          (preKittyFlags === null || preKittyFlags === expectedPreKittyFlags)
 
         const staleToken = `STALE_SESSION_REUSE_T${t}`
         if (Array.isArray(attached.pendingData)) {
@@ -1980,6 +1988,548 @@ export async function testTerminalPerf(ctx: AutotestContext): Promise<TestResult
         hasSendButton: Boolean(sendBtn),
         hasNotebookDebug: Boolean(notebookDebug),
         hasSenderDebug: Boolean(senderDebug)
+      })
+    }
+    await sleep(150)
+  }
+
+  // Helper to read all visible viewport rows concatenated for leak checks.
+  const readViewportRows = (term: XTermLike): string[] => {
+    const rows: string[] = []
+    const count = Math.max(12, term.rows)
+    for (let r = 1; r <= count; r++) {
+      rows.push(readViewportRow(term, r))
+    }
+    return rows
+  }
+
+  // Helper to poll for an isolated probe sentinel file in rootPath without blocking on sync waitFor.
+  const waitForDoneFile = async (fileName: string, timeoutMs: number): Promise<boolean> => {
+    const deadline = performance.now() + timeoutMs
+    while (performance.now() < deadline && !cancelled()) {
+      const exists = await window.electronAPI.project.filesExist(rootPath, [fileName]).catch(() => [false])
+      if (exists[0]) return true
+      await sleep(60)
+    }
+    return false
+  }
+
+  // TP-15: Hidden alt-screen 1.2 MB Mode 2026 differential stream stays lossless
+  // under the 4 MB alt-screen cap — frame 0 header survives (no ghost overlay),
+  // zero leaked CSI parameters, G0 charset intact, and no spurious repaint.
+  if (!cancelled()) {
+    log('TP-15:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached && typeof sessionManager?.setVisibility === 'function') {
+      sessionManager.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const doneName = `tp15-done-${Date.now()}.txt`
+      const donePath = `${rootPath}${probeSeparator}${doneName}`
+      let hiddenPhase = false
+      let hiddenIpcChunks = 0
+      let firstVisibleChunk = ''
+      let totalVisibleBytes = 0
+      const unsubData = window.electronAPI.terminal.onData((id, chunk) => {
+        if (id !== terminalId) return
+        if (hiddenPhase) {
+          hiddenIpcChunks += 1
+        } else if (totalVisibleBytes >= 0) {
+          if (!firstVisibleChunk) firstVisibleChunk = chunk
+          totalVisibleBytes += chunk.length
+        }
+      })
+
+      try {
+        await window.electronAPI.terminal.write(
+          terminalId,
+          `node "${probeScriptPath}" --mode hidden-alt-diff --bytes 1258291 --tag TP15 --done-file "${donePath}" --handshake${lineEnding}`
+        )
+
+        const readyObserved = await waitFor(
+          'tp15-ready',
+          () =>
+            attached.terminal.buffer.active.type === 'alternate' &&
+            readViewportRow(attached.terminal, 12).includes('__AGY_HIDDEN_DIFF_READY_TP15__') &&
+            readViewportRow(attached.terminal, 1).includes('OLD_STALE_HEADER_TP15'),
+          8000,
+          40
+        )
+
+        let burstDone = false
+        let finalObserved = false
+        if (readyObserved) {
+          hiddenPhase = true
+          hiddenIpcChunks = 0
+          firstVisibleChunk = ''
+          totalVisibleBytes = 0
+          sessionManager.setVisibility(terminalId, false)
+          // Allow IPC visibility=false to reach main before starting the burst.
+          await sleep(140)
+          hiddenIpcChunks = 0
+
+          await window.electronAPI.terminal.write(terminalId, 'G')
+          burstDone = await waitForDoneFile(doneName, 15000)
+          // Give main's PTY reader time to drain the OS pipe into the hidden buffer.
+          await sleep(400)
+
+          hiddenPhase = false
+          sessionManager.setVisibility(terminalId, true)
+
+          finalObserved = await waitFor(
+            'tp15-final-rendered',
+            () => readViewportRow(attached.terminal, 6).includes('HIDDEN_DIFF_FINAL_TP15'),
+            8000,
+            40
+          )
+          await sleep(120)
+        }
+
+        const rows = readViewportRows(attached.terminal)
+        const allText = rows.join('\n')
+        const row1 = readViewportRow(attached.terminal, 1)
+        const row6 = readViewportRow(attached.terminal, 6)
+        const row7 = readViewportRow(attached.terminal, 7)
+
+        const headerUpdatedCleanly =
+          row1.includes('NEW_CLEAN_HEADER_TP15') && !row1.includes('OLD_STALE_HEADER_TP15')
+        const finalMarkerOk = row6.includes('HIDDEN_DIFF_FINAL_TP15')
+        const charsetIntact = row7.includes('ascii_charset_check_ok')
+        const noRawCsiLeak = !/(?:^|[^\x1b])(?:38;)?2;\d+;\d+;\d+m/.test(allText) && !/;\d+;\d+m/.test(allText)
+        const noSpuriousRepaint = !allText.includes('REPAINT_CONVERGED_OK_TP15')
+        const bufferedAboveLegacy512k = firstVisibleChunk.length > 512 * 1024
+
+        _assert(
+          'TP-15-hidden-alt-screen-1200kb-zero-drop-zero-garble',
+          readyObserved &&
+            burstDone &&
+            finalObserved &&
+            hiddenIpcChunks === 0 &&
+            bufferedAboveLegacy512k &&
+            headerUpdatedCleanly &&
+            finalMarkerOk &&
+            charsetIntact &&
+            noRawCsiLeak &&
+            noSpuriousRepaint,
+          {
+            readyObserved,
+            burstDone,
+            finalObserved,
+            hiddenIpcChunks,
+            firstVisibleChunkBytes: firstVisibleChunk.length,
+            totalVisibleBytes,
+            bufferedAboveLegacy512k,
+            headerUpdatedCleanly,
+            finalMarkerOk,
+            charsetIntact,
+            noRawCsiLeak,
+            noSpuriousRepaint,
+            row1,
+            row6,
+            row7
+          }
+        )
+      } finally {
+        unsubData()
+        sessionManager.setVisibility(terminalId, true)
+        await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+        await sleep(250)
+      }
+    } else {
+      _assert('TP-15-hidden-alt-screen-1200kb-zero-drop-zero-garble', false, {
+        reason: 'attached terminal session or setVisibility unavailable',
+        terminalId
+      })
+    }
+    await sleep(150)
+  }
+
+  // TP-16: Hidden alt-screen output exceeding 4 MB trims safely at an escape/frame
+  // boundary with the reset prefix, leaks zero raw CSI tails, preserves G0 US-ASCII,
+  // and triggers a guarded repaint on visibility restore to clear stale overlays.
+  if (!cancelled()) {
+    log('TP-16:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached && typeof sessionManager?.setVisibility === 'function') {
+      sessionManager.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      const doneName = `tp16-done-${Date.now()}.txt`
+      const donePath = `${rootPath}${probeSeparator}${doneName}`
+      let hiddenPhase = false
+      let hiddenIpcChunks = 0
+      let firstVisibleChunk = ''
+      const unsubData = window.electronAPI.terminal.onData((id, chunk) => {
+        if (id !== terminalId) return
+        if (hiddenPhase) {
+          hiddenIpcChunks += 1
+        } else if (!firstVisibleChunk) {
+          firstVisibleChunk = chunk
+        }
+      })
+
+      try {
+        await window.electronAPI.terminal.write(
+          terminalId,
+          `node "${probeScriptPath}" --mode hidden-alt-diff --bytes 5800000 --tag TP16 --done-file "${donePath}" --handshake${lineEnding}`
+        )
+
+        const readyObserved = await waitFor(
+          'tp16-ready',
+          () =>
+            attached.terminal.buffer.active.type === 'alternate' &&
+            readViewportRow(attached.terminal, 12).includes('__AGY_HIDDEN_DIFF_READY_TP16__') &&
+            readViewportRow(attached.terminal, 1).includes('OLD_STALE_HEADER_TP16'),
+          8000,
+          40
+        )
+
+        let burstDone = false
+        let repaintObserved = false
+        if (readyObserved) {
+          hiddenPhase = true
+          hiddenIpcChunks = 0
+          firstVisibleChunk = ''
+          sessionManager.setVisibility(terminalId, false)
+          await sleep(140)
+          hiddenIpcChunks = 0
+
+          await window.electronAPI.terminal.write(terminalId, 'G')
+          burstDone = await waitForDoneFile(doneName, 25000)
+          // Allow OS pipe to drain completely into main's hidden buffer so the 4 MB trim executes.
+          await sleep(500)
+
+          hiddenPhase = false
+          sessionManager.setVisibility(terminalId, true)
+
+          repaintObserved = await waitFor(
+            'tp16-repaint-converged',
+            () =>
+              readViewportRow(attached.terminal, 8).includes('REPAINT_CONVERGED_OK_TP16') &&
+              readViewportRow(attached.terminal, 1).includes('REPAINT_CLEAN_HEADER_TP16'),
+            10000,
+            50
+          )
+          await sleep(120)
+        }
+
+        const rows = readViewportRows(attached.terminal)
+        const allText = rows.join('\n')
+        const row1 = readViewportRow(attached.terminal, 1)
+        const row7 = readViewportRow(attached.terminal, 7)
+        const row8 = readViewportRow(attached.terminal, 8)
+
+        const hasSafeResetPrefix = firstVisibleChunk.startsWith('\x1b[?2026l\x1b(B\x1b[0m')
+        const flushBoundedTo4MB = firstVisibleChunk.length > 0 && firstVisibleChunk.length <= 4 * 1024 * 1024 + 64
+        const headerRepaintedCleanly =
+          row1.includes('REPAINT_CLEAN_HEADER_TP16') && !row1.includes('OLD_STALE_HEADER_TP16')
+        const charsetIntact = row7.includes('ascii_charset_check_ok')
+        const noRawCsiLeak = !/(?:^|[^\x1b])(?:38;)?2;\d+;\d+;\d+m/.test(allText) && !/;\d+;\d+m/.test(allText)
+
+        _assert(
+          'TP-16-hidden-alt-screen-overflow-safe-trim-and-repaint',
+          readyObserved &&
+            burstDone &&
+            repaintObserved &&
+            hiddenIpcChunks === 0 &&
+            hasSafeResetPrefix &&
+            flushBoundedTo4MB &&
+            headerRepaintedCleanly &&
+            charsetIntact &&
+            noRawCsiLeak,
+          {
+            readyObserved,
+            burstDone,
+            repaintObserved,
+            hiddenIpcChunks,
+            firstVisibleChunkBytes: firstVisibleChunk.length,
+            firstVisibleChunkHead: firstVisibleChunk.slice(0, 48).replace(/\x1b/g, '<ESC>'),
+            hasSafeResetPrefix,
+            flushBoundedTo4MB,
+            headerRepaintedCleanly,
+            charsetIntact,
+            noRawCsiLeak,
+            row1,
+            row7,
+            row8
+          }
+        )
+      } finally {
+        unsubData()
+        sessionManager.setVisibility(terminalId, true)
+        await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+        await sleep(250)
+      }
+    } else {
+      _assert('TP-16-hidden-alt-screen-overflow-safe-trim-and-repaint', false, {
+        reason: 'attached terminal session or setVisibility unavailable',
+        terminalId
+      })
+    }
+    await sleep(150)
+  }
+
+  // TP-17: Inline-mode RerenderAll (\x1b[2J\x1b[3J\x1b[H + DEC Mode 2026) forwards
+  // CSI 3 J cleanly through the real PTY (bundled conpty.dll on Windows) so 3 full
+  // conversation redraws never stack duplicate copies in normal-buffer scrollback.
+  // Also verifies Windows bundled ConPTY reports windowsPty.buildNumber >= 26100.
+  if (!cancelled()) {
+    log('TP-17:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+
+    if (terminalId && attached && sessionManager) {
+      sessionManager.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      let ed3Count = 0
+      let sync2026Count = 0
+      const unsubData = window.electronAPI.terminal.onData((id, chunk) => {
+        if (id !== terminalId) return
+        const ed3Matches = chunk.match(/\x1b\[3J/g)
+        if (ed3Matches) ed3Count += ed3Matches.length
+        const syncMatches = chunk.match(/\x1b\[\?2026h/g)
+        if (syncMatches) sync2026Count += syncMatches.length
+      })
+
+      const readAllBufferLines = (): string[] => {
+        const buf = attached.terminal.buffer.active
+        const out: string[] = []
+        for (let y = 0; y < buf.length; y++) {
+          out.push(buf.getLine(y)?.translateToString(true) ?? '')
+        }
+        return out
+      }
+
+      const targetLines = Math.max(60, attached.terminal.rows + 30)
+      const redrawTrials = 3
+
+      try {
+        await window.electronAPI.terminal.write(
+          terminalId,
+          `node "${probeScriptPath}" --mode inline-rerender-ed3 --lines ${targetLines} --trials ${redrawTrials} --handshake${lineEnding}`
+        )
+
+        const readyObserved = await waitFor(
+          'tp17-inline-ed3-ready',
+          () => readAllBufferLines().some((l) => l.includes('__AGY_INLINE_ED3_READY__')),
+          8000,
+          40
+        )
+
+        const baseYInitial = attached.terminal.buffer.active.baseY
+        // Reset counters after initial seed so we strictly measure the 3 RerenderAll passes.
+        ed3Count = 0
+        sync2026Count = 0
+
+        let allPassesObserved = readyObserved
+        if (readyObserved) {
+          for (let pass = 1; pass <= redrawTrials; pass++) {
+            await window.electronAPI.terminal.write(terminalId, 'R')
+            const ok = await waitFor(
+              `tp17-inline-ed3-pass-${pass}`,
+              () => readAllBufferLines().some((l) => l.includes(`__AGY_INLINE_ED3_PASS_${pass}__`)),
+              6000,
+              40
+            )
+            if (!ok) {
+              allPassesObserved = false
+              break
+            }
+          }
+          await sleep(120)
+        }
+
+        const finalLines = readAllBufferLines()
+        const bannerCount = finalLines.filter((l) => l.includes('INLINE_ED3_BANNER_PASS_')).length
+        const line01Count = finalLines.filter((l) => l.includes('INLINE_ED3_LINE_01:')).length
+        const hasFinalBanner = finalLines.some((l) => l.includes(`INLINE_ED3_BANNER_PASS_${redrawTrials}`))
+        const hasStalePass0 = finalLines.some((l) => l.includes('INLINE_ED3_BANNER_PASS_0'))
+        const bufferIsNormal = attached.terminal.buffer.active.type === 'normal'
+        const baseYFinal = attached.terminal.buffer.active.baseY
+
+        const profile = window.electronAPI.terminalPlatformProfile
+        const windowsProfileOk =
+          platform !== 'win32' ||
+          (profile?.ptyBackend === 'conpty-dll' &&
+            typeof profile?.conptyRuntimeVersion === 'string' &&
+            /^\d+\.\d+\.\d+$/.test(profile.conptyRuntimeVersion) &&
+            typeof profile?.windowsPty?.buildNumber === 'number' &&
+            profile.windowsPty.buildNumber >= 26100)
+
+        _assert(
+          'TP-17-inline-rerender-ed3-no-scrollback-duplication',
+          readyObserved &&
+            allPassesObserved &&
+            bufferIsNormal &&
+            baseYInitial > 0 &&
+            baseYFinal > 0 &&
+            ed3Count >= redrawTrials &&
+            sync2026Count >= redrawTrials &&
+            bannerCount === 1 &&
+            line01Count === 1 &&
+            hasFinalBanner &&
+            !hasStalePass0 &&
+            windowsProfileOk,
+          {
+            readyObserved,
+            allPassesObserved,
+            bufferIsNormal,
+            baseYInitial,
+            baseYFinal,
+            ed3Count,
+            sync2026Count,
+            bannerCount,
+            line01Count,
+            hasFinalBanner,
+            hasStalePass0,
+            windowsProfileOk,
+            ptyBackend: profile?.ptyBackend,
+            windowsPtyBuildNumber: profile?.windowsPty?.buildNumber
+          }
+        )
+      } finally {
+        unsubData()
+        await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+        await sleep(250)
+      }
+    } else {
+      _assert('TP-17-inline-rerender-ed3-no-scrollback-duplication', false, {
+        reason: 'attached terminal session unavailable',
+        terminalId
+      })
+    }
+    await sleep(150)
+  }
+
+  // TP-18: Post-visibility-restore transient height bounce (N=5 trials) coalesces
+  // via TerminalGrid's 80 ms settle window so ZERO spurious SIGWINCH / pty.resize
+  // events reach the child PTY, while a genuine post-settle resize delivers promptly.
+  if (!cancelled()) {
+    log('TP-18:begin')
+    const sessionManager = getSessionManager()
+    const attached = terminalId ? sessionManager?.getSession(terminalId) : undefined
+    const wrapper = document.querySelector<HTMLElement>('.terminal-grid-wrapper:not(.terminal-grid-hidden)')
+
+    if (terminalId && attached && sessionManager && wrapper) {
+      sessionManager.focusIfNeeded(terminalId)
+      await window.electronAPI.terminal.write(terminalId, '\x03')
+      await sleep(200)
+
+      let rawStream = ''
+      const observedResizeEvents: string[] = []
+      const unsubData = window.electronAPI.terminal.onData((id, chunk) => {
+        if (id !== terminalId) return
+        rawStream += chunk
+        const matches = rawStream.match(/__AGY_RESIZE_EV__:\d+:\d+x\d+/g)
+        if (matches) {
+          while (observedResizeEvents.length < matches.length) {
+            observedResizeEvents.push(matches[observedResizeEvents.length])
+          }
+        }
+      })
+
+      const prevInlineHeight = wrapper.style.height
+      const baseHeightPx = Math.round(wrapper.getBoundingClientRect().height)
+
+      try {
+        await window.electronAPI.terminal.write(
+          terminalId,
+          `node "${probeScriptPath}" --mode resize-watch --handshake${lineEnding}`
+        )
+
+        const readyObserved = await waitFor(
+          'tp18-resize-watch-ready',
+          () => rawStream.includes('__AGY_RESIZE_WATCH_READY__:'),
+          8000,
+          40
+        )
+
+        const initialRows = attached.terminal.rows
+        const bounceTrials = 5
+        let bounceVisualObserved = 0
+        let bounceLeakedPtyResizes = 0
+
+        if (readyObserved && baseHeightPx >= 180) {
+          for (let trial = 1; trial <= bounceTrials; trial++) {
+            const countBefore = observedResizeEvents.length
+            // Trigger TerminalGrid's visibility-restore settle window, apply a
+            // ~3-row height drop, wait until the visual xterm fit observes the
+            // transient row count, and revert inside the 120 ms settle window
+            // (mirroring Windows taskbar-restore 49 -> 51 -> 49 bounces).
+            document.dispatchEvent(new Event('visibilitychange'))
+            wrapper.style.height = `${Math.max(120, baseHeightPx - 56)}px`
+            const sawVisualBounce = await waitFor(
+              `tp18-visual-bounce-${trial}`,
+              () => attached.terminal.rows !== initialRows,
+              80,
+              5
+            )
+            if (sawVisualBounce) {
+              bounceVisualObserved += 1
+            }
+            wrapper.style.height = prevInlineHeight
+            // Wait well past the 120 ms settle window so any trailing timer completes.
+            await sleep(220)
+            if (observedResizeEvents.length > countBefore) {
+              bounceLeakedPtyResizes += observedResizeEvents.length - countBefore
+            }
+          }
+        }
+
+        // Genuine resize after settle window expires must still reach the child PTY promptly.
+        await sleep(100)
+        const countBeforeGenuine = observedResizeEvents.length
+        wrapper.style.height = `${Math.max(120, baseHeightPx - 72)}px`
+        const genuineResizeDelivered = await waitFor(
+          'tp18-genuine-resize-delivered',
+          () => observedResizeEvents.length > countBeforeGenuine,
+          3000,
+          40
+        )
+
+        // Restore height and let PTY settle back cleanly.
+        wrapper.style.height = prevInlineHeight
+        await sleep(160)
+
+        _assert(
+          'TP-18-visibility-restore-bounce-coalesces-pty-resize',
+          readyObserved &&
+            baseHeightPx >= 180 &&
+            bounceVisualObserved === bounceTrials &&
+            bounceLeakedPtyResizes === 0 &&
+            genuineResizeDelivered &&
+            attached.terminal.rows === initialRows,
+          {
+            readyObserved,
+            baseHeightPx,
+            initialRows,
+            finalRows: attached.terminal.rows,
+            bounceTrials,
+            bounceVisualObserved,
+            bounceLeakedPtyResizes,
+            genuineResizeDelivered,
+            observedResizeEvents
+          }
+        )
+      } finally {
+        wrapper.style.height = prevInlineHeight
+        unsubData()
+        await window.electronAPI.terminal.write(terminalId, 'Q').catch(() => {})
+        await sleep(250)
+      }
+    } else {
+      _assert('TP-18-visibility-restore-bounce-coalesces-pty-resize', false, {
+        reason: 'attached terminal session or visible wrapper unavailable',
+        terminalId,
+        hasWrapper: Boolean(wrapper)
       })
     }
     await sleep(150)

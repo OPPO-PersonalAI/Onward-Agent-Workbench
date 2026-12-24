@@ -6,7 +6,7 @@
 /**
  * Pure resize-scheduling policy for TerminalGrid + TerminalSessionManager.
  *
- * Separates two distinct resize regimes:
+ * Separates three distinct resize regimes:
  *   1. Discrete layout transitions (Prompt panel open/collapse, Settings toggle,
  *      dock change, Task layout switch, drag end): run visual xterm fit AND
  *      PTY `SIGWINCH` sync immediately on the next frame.
@@ -15,9 +15,16 @@
  *      not change `(cols, rows)`), while throttling PTY `SIGWINCH` IPC to avoid
  *      flooding interactive TUIs (Claude Code / vim / zsh) with dozens of
  *      back-to-back redraws, then flushing immediately on drag end.
+ *   3. Post-visibility-restore settle window (right after `document` becomes
+ *      visible from hidden/minimized): keep visual xterm fit live immediately,
+ *      while deferring PTY `SIGWINCH` sync across the short OS work-area settle
+ *      window so transient 1–2 frame geometry bounces (e.g. Windows taskbar
+ *      restore `49 -> 51 -> 49` within ~30 ms) coalesce into zero spurious
+ *      `pty.resize` calls.
  */
 
 export const DRAG_PTY_SYNC_INTERVAL_MS = 80
+export const VISIBILITY_RESTORE_PTY_SETTLE_MS = 120
 
 export const ACTIVE_PANEL_RESIZE_BODY_CLASSES = [
   'resizing-prompt-panel',
@@ -60,15 +67,50 @@ export function isActivePanelDragFromClasses(
 }
 
 /**
+ * Return the remaining milliseconds inside the post-visibility-restore PTY
+ * settle window, or `null` when the window is inactive or already elapsed.
+ * Shared by `TerminalGrid` resize scheduling and `TerminalSessionManager`
+ * surface restoration so platform-specific resume debounce timers (e.g. 80 ms
+ * on macOS) never flush transient dimensions to the PTY before the 120 ms
+ * settle window closes.
+ */
+export function getRemainingVisibilityRestoreSettleMs(
+  nowMs: number,
+  visibilityRestoredAtMs: number,
+  visibilitySettleMs: number = VISIBILITY_RESTORE_PTY_SETTLE_MS
+): number | null {
+  if (visibilityRestoredAtMs <= 0 || visibilitySettleMs <= 0) return null
+  const sinceRestore = nowMs - visibilityRestoredAtMs
+  if (sinceRestore >= 0 && sinceRestore < visibilitySettleMs) {
+    return Math.max(1, Math.ceil(visibilitySettleMs - sinceRestore))
+  }
+  return null
+}
+
+/**
  * Decide whether a container resize pass should sync PTY size immediately or
- * defer it behind the drag throttle window.
+ * defer it behind the post-visibility-restore settle window or drag throttle.
  */
 export function decideResizePtySync(params: {
   isPanelDrag: boolean
   nowMs: number
   lastPtySyncAtMs: number
   throttleMs?: number
+  visibilityRestoredAtMs?: number
+  visibilitySettleMs?: number
 }): ResizeFitDecision {
+  const remainingSettleMs = getRemainingVisibilityRestoreSettleMs(
+    params.nowMs,
+    params.visibilityRestoredAtMs ?? 0,
+    params.visibilitySettleMs ?? VISIBILITY_RESTORE_PTY_SETTLE_MS
+  )
+  if (remainingSettleMs !== null) {
+    return {
+      deferPtySync: true,
+      scheduleTrailingPtyFlushMs: remainingSettleMs
+    }
+  }
+
   const throttleMs = params.throttleMs ?? DRAG_PTY_SYNC_INTERVAL_MS
   if (!params.isPanelDrag) {
     return { deferPtySync: false, scheduleTrailingPtyFlushMs: null }

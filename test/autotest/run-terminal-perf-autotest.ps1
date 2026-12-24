@@ -93,8 +93,12 @@ if ($content -match "\[AutoTest\] FAIL") {
   exit 1
 }
 
-if ($content -notmatch "TP-14-prompt-send-button-releases-input-priority-keeping-focus") {
-  Write-Host "Missing TP-14 result; the test may not have executed correctly" -ForegroundColor Yellow
+if ($content -notmatch "TP-14-prompt-send-button-releases-input-priority-keeping-focus" -or
+    $content -notmatch "TP-15-hidden-alt-screen-1200kb-zero-drop-zero-garble" -or
+    $content -notmatch "TP-16-hidden-alt-screen-overflow-safe-trim-and-repaint" -or
+    $content -notmatch "TP-17-inline-rerender-ed3-no-scrollback-duplication" -or
+    $content -notmatch "TP-18-visibility-restore-bounce-coalesces-pty-resize") {
+  Write-Host "Missing TP-14..TP-18 result; the test may not have executed correctly" -ForegroundColor Yellow
   Get-Content $LogFile -Tail 40
   exit 1
 }

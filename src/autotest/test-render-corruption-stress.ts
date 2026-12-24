@@ -1274,6 +1274,140 @@ export async function testRenderCorruptionStress(ctx: AutotestContext): Promise<
     }
   }
 
+  // ── RCS-EXHAUST-01: shared atlas page-count ceiling, 4096 px width cap, and clean exhaustion reset ──
+  // Verifies the patched `@xterm/addon-webgl@0.19.0` TextureAtlas invariants:
+  // 1. After the heavy multi-trial glyph sweeps above, live pages stay <= maxAtlasPages
+  //    and every canvas width stays <= 4096 px (even on GPUs reporting MAX_TEXTURE_SIZE=16384).
+  // 2. Driving `_createNewPage()` to capacity with a bounded temporary page cap (<= 8,
+  //    keeping transient canvas RAM < 50 MB on every GPU) triggers a clean exhaustion reset
+  //    (pages -> 1 fresh 512x512 page, _exhaustionResetCount++, _modelEpoch++) instead of
+  //    merging < 4 pages or overflowing `_atlasTextures`.
+  if (probedIds.length >= 1 && !cancelled()) {
+    const driverAddon = getWebglAddon(sessionMgr, probedIds[0]) as (WebglAddonProbe & {
+      _renderer?: {
+        _charAtlas?: {
+          pages?: Array<{ canvas?: { width?: number }; version?: number }>
+          _modelEpoch?: number
+          _exhaustionResetCount?: number
+          _createNewPage?: () => unknown
+          constructor?: { maxAtlasPages?: number; maxTextureSize?: number }
+        }
+      }
+    }) | null
+    const atlas = driverAddon?._renderer?._charAtlas
+    const atlasCtor = atlas?.constructor
+    const origMaxPages = atlasCtor?.maxAtlasPages
+    const canExercise = Boolean(
+      atlas &&
+      Array.isArray(atlas.pages) &&
+      typeof atlas._createNewPage === 'function' &&
+      typeof origMaxPages === 'number' &&
+      origMaxPages >= 4
+    )
+
+    if (!canExercise || !atlas || !atlasCtor || typeof origMaxPages !== 'number') {
+      _assert('RCS-EXHAUST-01-atlas-page-ceiling-and-exhaustion-reset', false, {
+        reachable: false,
+        origMaxPages: origMaxPages ?? null
+      })
+    } else {
+      const prePages = atlas.pages ?? []
+      const preMaxWidth = prePages.reduce((m, p) => Math.max(m, p?.canvas?.width ?? 0), 0)
+      const preWithinCeiling = prePages.length <= origMaxPages && preMaxWidth <= 4096
+
+      const resetBefore = typeof atlas._exhaustionResetCount === 'number' ? atlas._exhaustionResetCount : 0
+      const epochBefore = typeof atlas._modelEpoch === 'number' ? atlas._modelEpoch : 0
+      const testMaxPages = Math.min(origMaxPages, 8)
+      let observedMaxPages = 0
+      let observedMaxWidth = 0
+      let steps = 0
+      let threwError: string | null = null
+
+      try {
+        atlasCtor.maxAtlasPages = testMaxPages
+        // Start from a clean page budget if the real workload already held > testMaxPages pages.
+        while (steps < 200) {
+          steps += 1
+          atlas._createNewPage!()
+          const curPages = atlas.pages ?? []
+          observedMaxPages = Math.max(observedMaxPages, curPages.length)
+          for (const p of curPages) {
+            observedMaxWidth = Math.max(observedMaxWidth, p?.canvas?.width ?? 0)
+          }
+          if ((atlas._exhaustionResetCount ?? 0) > resetBefore) {
+            break
+          }
+        }
+      } catch (error) {
+        threwError = String(error)
+      } finally {
+        atlasCtor.maxAtlasPages = origMaxPages
+      }
+
+      const resetAfter = typeof atlas._exhaustionResetCount === 'number' ? atlas._exhaustionResetCount : 0
+      const epochAfter = typeof atlas._modelEpoch === 'number' ? atlas._modelEpoch : 0
+      const pagesAfterReset = (atlas.pages ?? []).length
+
+      // Refresh every probed terminal after the exhaustion reset and confirm
+      // zero unbound/overflow texture slots on the subsequent WebGL draw.
+      for (const id of probedIds) {
+        const term = sessionMgr.getSession?.(id)?.terminal
+        try { term?.refresh?.(0, Math.max(0, (term?.rows ?? 24) - 1)) } catch { /* ignore */ }
+      }
+      await waitFrames(2)
+      const postStates = probedIds.map((id) => ({
+        id,
+        state: readAtlasState(getWebglAddon(sessionMgr, id))
+      }))
+      const allPostBoundsSafe = postStates.every(
+        (entry) => entry.state !== null && entry.state.pagesBeyondBound === 0 && entry.state.pageCount <= origMaxPages
+      )
+
+      const ok =
+        preWithinCeiling &&
+        threwError === null &&
+        resetAfter > resetBefore &&
+        epochAfter > epochBefore &&
+        observedMaxPages <= Math.max(origMaxPages, prePages.length) &&
+        observedMaxWidth <= 4096 &&
+        pagesAfterReset === 1 &&
+        allPostBoundsSafe
+
+      log('RCS-EXHAUST-01:atlas-exhaustion-guard', {
+        origMaxPages,
+        testMaxPages,
+        prePageCount: prePages.length,
+        preMaxWidth,
+        steps,
+        observedMaxPages,
+        observedMaxWidth,
+        resetBefore,
+        resetAfter,
+        epochBefore,
+        epochAfter,
+        pagesAfterReset,
+        threwError,
+        allPostBoundsSafe
+      })
+      _assert('RCS-EXHAUST-01-atlas-page-ceiling-and-exhaustion-reset', ok, {
+        origMaxPages,
+        testMaxPages,
+        prePageCount: prePages.length,
+        preMaxWidth,
+        steps,
+        observedMaxPages,
+        observedMaxWidth,
+        resetBefore,
+        resetAfter,
+        epochBefore,
+        epochAfter,
+        pagesAfterReset,
+        threwError,
+        allPostBoundsSafe
+      })
+    }
+  }
+
   // (moved after RCS-TRANSIENT for suite-order isolation: the hide/show
   // recreate cycle must not precede the corruption probe — see STAG notes)
   if (probedIds.length >= 2 && !cancelled()) {

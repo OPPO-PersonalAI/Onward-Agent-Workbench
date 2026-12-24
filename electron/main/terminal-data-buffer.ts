@@ -3,6 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  ALT_SCREEN_COMPACT_THRESHOLD_BYTES,
+  compactAltScreenChunksAtFullClear,
+  containsFullClearCandidate,
+  trimHiddenChunksSafely,
+  type HiddenTrimCutKind
+} from '../shared/terminal-hidden-trim.ts'
+
 export type TerminalDataSendPath = 'fast' | 'boost' | 'batched'
 
 export type TerminalDataFlushReason =
@@ -22,6 +30,8 @@ export interface TerminalDataSendMeta {
   flushReason: TerminalDataFlushReason
   syncOutput: boolean
   chunkCount: number
+  trimmedWhileHidden?: boolean
+  droppedBytesWhileHidden?: number
 }
 
 export type TerminalDataSend = (id: string, data: string, meta: TerminalDataSendMeta) => void
@@ -31,6 +41,19 @@ export interface TerminalDataSyncTimeoutEvent {
   reason: 'hold-ceiling' | 'stale-reset'
   heldMs: number
   bufferedBytes: number
+}
+
+export interface TerminalDataHiddenTrimEvent {
+  terminalId: string
+  droppedBytes: number
+  compactedBytes: number
+  retainedBytes: number
+  capBytes: number
+  altScreen: boolean
+  compacted: boolean
+  lossyDropped: boolean
+  cutKind: HiddenTrimCutKind
+  reason: 'cap' | 'global-cap' | 'mode-change' | 'hide'
 }
 
 export interface TerminalDataBatchFlushEvent {
@@ -55,9 +78,12 @@ export interface TerminalDataBufferOptions {
   fastPathMaxBytes?: number
   forceFlushBytes?: number
   hiddenMaxBytes?: number
+  altScreenHiddenMaxBytes?: number
+  altScreenCompactThresholdBytes?: number
   interactiveBoostWindowMs?: number
   onBatchFlush?: (event: TerminalDataBatchFlushEvent) => void
   onSyncTimeout?: (event: TerminalDataSyncTimeoutEvent) => void
+  onHiddenTrim?: (event: TerminalDataHiddenTrimEvent) => void
 }
 
 const SYNC_OUTPUT_DEC_RE = /\x1b\[\?([0-9;]+)([hl])|\x1bc|\x1b\[!p/g
@@ -163,10 +189,6 @@ export function isPureEchoFastPathCandidate(data: string, maxBytes: number): boo
   )
 }
 
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff
-}
-
 /**
  * Coalesces PTY output chunks per terminal before crossing IPC:
  * - Focused / interactive visible terminals micro-batch at 8 ms.
@@ -187,6 +209,7 @@ export class TerminalDataBuffer {
   public static readonly FAST_PATH_THRESHOLD = 64
   public static readonly FORCE_FLUSH_BYTES = 64 * 1024
   public static readonly HIDDEN_MAX_BYTES = 512 * 1024
+  public static readonly ALT_SCREEN_HIDDEN_MAX_BYTES = 4 * 1024 * 1024
   public static readonly INTERACTIVE_BOOST_WINDOW_MS = 250
 
   private chunks: string[] = []
@@ -198,8 +221,13 @@ export class TerminalDataBuffer {
   private interactiveBoostUntil = 0
   private visible = true
   private focused = false
+  private altScreen = false
   private _fastPathEnabled = true
   private firstPushAt = 0
+  private lastHiddenActivityAt = 0
+  private trimmedWhileHidden = false
+  private droppedBytesWhileHidden = 0
+  private nextProactiveCompactAtBytes: number
 
   private inSyncOutput = false
   private syncCarry = ''
@@ -219,9 +247,12 @@ export class TerminalDataBuffer {
   private readonly fastPathMaxBytes: number
   private readonly forceFlushBytes: number
   private readonly hiddenMaxBytes: number
+  private readonly altScreenHiddenMaxBytes: number
+  private readonly altScreenCompactThresholdBytes: number
   private readonly interactiveBoostWindowMs: number
   private readonly onBatchFlush?: (event: TerminalDataBatchFlushEvent) => void
   private readonly onSyncTimeout?: (event: TerminalDataSyncTimeoutEvent) => void
+  private readonly onHiddenTrim?: (event: TerminalDataHiddenTrimEvent) => void
 
   constructor(
     terminalId: string,
@@ -244,10 +275,17 @@ export class TerminalDataBuffer {
     this.fastPathMaxBytes = options.fastPathMaxBytes ?? TerminalDataBuffer.FAST_PATH_THRESHOLD
     this.forceFlushBytes = options.forceFlushBytes ?? TerminalDataBuffer.FORCE_FLUSH_BYTES
     this.hiddenMaxBytes = options.hiddenMaxBytes ?? TerminalDataBuffer.HIDDEN_MAX_BYTES
+    this.altScreenHiddenMaxBytes =
+      options.altScreenHiddenMaxBytes ??
+      Math.max(this.hiddenMaxBytes, TerminalDataBuffer.ALT_SCREEN_HIDDEN_MAX_BYTES)
+    this.altScreenCompactThresholdBytes =
+      options.altScreenCompactThresholdBytes ?? ALT_SCREEN_COMPACT_THRESHOLD_BYTES
+    this.nextProactiveCompactAtBytes = this.altScreenCompactThresholdBytes
     this.interactiveBoostWindowMs =
       options.interactiveBoostWindowMs ?? TerminalDataBuffer.INTERACTIVE_BOOST_WINDOW_MS
     this.onBatchFlush = options.onBatchFlush
     this.onSyncTimeout = options.onSyncTimeout
+    this.onHiddenTrim = options.onHiddenTrim
   }
 
   setFastPathEnabled(enabled: boolean): void {
@@ -266,15 +304,85 @@ export class TerminalDataBuffer {
     return this.focused
   }
 
+  isVisible(): boolean {
+    return this.visible
+  }
+
+  isAltScreen(): boolean {
+    return this.altScreen
+  }
+
+  getBufferedBytes(): number {
+    return this.totalBytes
+  }
+
+  getLastHiddenActivityAt(): number {
+    return this.lastHiddenActivityAt
+  }
+
+  setAltScreen(altScreen: boolean): void {
+    if (this.disposed || this.altScreen === altScreen) return
+    this.altScreen = altScreen
+    this.nextProactiveCompactAtBytes = this.altScreenCompactThresholdBytes
+    if (!this.visible) {
+      const effectiveCap = this.getEffectiveHiddenMaxBytes()
+      if (this.totalBytes > effectiveCap) {
+        this.trimToMaxBytes(effectiveCap, 'mode-change')
+      }
+    }
+  }
+
+  compactHiddenAltScreen(): number {
+    if (this.disposed || this.visible || !this.altScreen || this.chunks.length === 0) return 0
+    const compacted = compactAltScreenChunksAtFullClear(this.chunks, this.totalBytes)
+    if (compacted.compactedBytes <= 0) return 0
+    this.chunks = compacted.chunks
+    this.totalBytes = compacted.totalBytes
+    this.nextProactiveCompactAtBytes = Math.max(
+      this.altScreenCompactThresholdBytes,
+      this.totalBytes + this.altScreenCompactThresholdBytes
+    )
+    this.reconcileTailSyncState()
+    this.onHiddenTrim?.({
+      terminalId: this.terminalId,
+      droppedBytes: 0,
+      compactedBytes: compacted.compactedBytes,
+      retainedBytes: this.totalBytes,
+      capBytes: this.getEffectiveHiddenMaxBytes(),
+      altScreen: true,
+      compacted: true,
+      lossyDropped: false,
+      cutKind: 'full-clear-compaction',
+      reason: 'global-cap'
+    })
+    return compacted.compactedBytes
+  }
+
+  trimHiddenToBudget(
+    maxBytes: number,
+    reason: 'cap' | 'global-cap' | 'mode-change' | 'hide' = 'global-cap'
+  ): number {
+    if (this.disposed || this.visible || this.totalBytes <= maxBytes) return 0
+    const before = this.totalBytes
+    this.trimToMaxBytes(maxBytes, reason)
+    return Math.max(0, before - this.totalBytes)
+  }
+
   setVisible(visible: boolean): void {
     if (this.disposed || this.visible === visible) return
     this.visible = visible
     if (visible) {
-      this.flush('visibility', this.inSyncOutput)
+      const trimmedWhileHidden = this.trimmedWhileHidden
+      const droppedBytesWhileHidden = this.droppedBytesWhileHidden
+      this.trimmedWhileHidden = false
+      this.droppedBytesWhileHidden = 0
+      this.nextProactiveCompactAtBytes = this.altScreenCompactThresholdBytes
+      this.flush('visibility', this.inSyncOutput, trimmedWhileHidden, droppedBytesWhileHidden)
       return
     }
     this.cancelTimer()
-    this.trimToMaxBytes(this.hiddenMaxBytes)
+    this.lastHiddenActivityAt = this.now()
+    this.trimToMaxBytes(this.getEffectiveHiddenMaxBytes(), 'hide')
   }
 
   notifyInteractiveInput(): void {
@@ -315,9 +423,47 @@ export class TerminalDataBuffer {
     }
 
     if (!this.visible) {
+      const prevChunk = this.chunks.length > 0 ? this.chunks[this.chunks.length - 1] : ''
       this.chunks.push(data)
       this.totalBytes += data.length
-      this.trimToMaxBytes(this.hiddenMaxBytes)
+      this.lastHiddenActivityAt = now
+
+      const effectiveMaxBytes = this.getEffectiveHiddenMaxBytes()
+      if (
+        this.altScreen &&
+        this.totalBytes >= this.altScreenCompactThresholdBytes &&
+        this.totalBytes <= effectiveMaxBytes &&
+        (this.totalBytes >= this.nextProactiveCompactAtBytes || containsFullClearCandidate(prevChunk, data))
+      ) {
+        const compacted = compactAltScreenChunksAtFullClear(this.chunks, this.totalBytes)
+        if (compacted.compactedBytes > 0) {
+          this.chunks = compacted.chunks
+          this.totalBytes = compacted.totalBytes
+          this.nextProactiveCompactAtBytes = Math.max(
+            this.altScreenCompactThresholdBytes,
+            this.totalBytes + this.altScreenCompactThresholdBytes
+          )
+          this.reconcileTailSyncState()
+          this.onHiddenTrim?.({
+            terminalId: this.terminalId,
+            droppedBytes: 0,
+            compactedBytes: compacted.compactedBytes,
+            retainedBytes: this.totalBytes,
+            capBytes: effectiveMaxBytes,
+            altScreen: true,
+            compacted: true,
+            lossyDropped: false,
+            cutKind: 'full-clear-compaction',
+            reason: 'cap'
+          })
+        } else {
+          this.nextProactiveCompactAtBytes = this.totalBytes + this.altScreenCompactThresholdBytes
+        }
+      }
+
+      if (this.totalBytes > effectiveMaxBytes) {
+        this.trimToMaxBytes(effectiveMaxBytes, 'cap')
+      }
       return
     }
 
@@ -389,7 +535,12 @@ export class TerminalDataBuffer {
     this.tightenOrScheduleTimer(now)
   }
 
-  flush(reason: TerminalDataFlushReason = 'cadence', syncOutput = this.inSyncOutput): void {
+  flush(
+    reason: TerminalDataFlushReason = 'cadence',
+    syncOutput = this.inSyncOutput,
+    trimmedWhileHidden = false,
+    droppedBytesWhileHidden = 0
+  ): void {
     this.cancelTimer()
     if (this.chunks.length === 0) return
 
@@ -404,13 +555,19 @@ export class TerminalDataBuffer {
     this.totalBytes = 0
     this.firstPushAt = 0
 
-    this.send(this.terminalId, merged, {
+    const meta: TerminalDataSendMeta = {
       path: 'batched',
       bufferAgeMs,
       flushReason: reason,
       syncOutput,
       chunkCount
-    })
+    }
+    if (trimmedWhileHidden) {
+      meta.trimmedWhileHidden = true
+      meta.droppedBytesWhileHidden = droppedBytesWhileHidden
+    }
+
+    this.send(this.terminalId, merged, meta)
     this.onBatchFlush?.({
       terminalId: this.terminalId,
       chunkCount,
@@ -523,24 +680,94 @@ export class TerminalDataBuffer {
     this.timerForSyncHold = false
   }
 
-  private trimToMaxBytes(maxBytes: number): void {
-    while (this.totalBytes > maxBytes && this.chunks.length > 1) {
-      const dropped = this.chunks.shift()!
-      this.totalBytes -= dropped.length
-    }
+  private getEffectiveHiddenMaxBytes(): number {
+    return this.altScreen ? this.altScreenHiddenMaxBytes : this.hiddenMaxBytes
+  }
 
-    if (this.totalBytes <= maxBytes || this.chunks.length === 0) return
-
-    let retained = this.chunks[0].slice(-maxBytes)
-    if (retained.length > 0 && isLowSurrogate(retained.charCodeAt(0))) {
-      retained = retained.slice(1)
-    }
-    if (retained.length === 0) {
-      this.chunks = []
-      this.totalBytes = 0
+  private reconcileTailSyncState(): void {
+    if (this.chunks.length === 0) {
+      this.inSyncOutput = false
+      this.syncCarry = ''
+      this.syncHoldTimedOut = false
       return
     }
-    this.chunks[0] = retained
-    this.totalBytes = retained.length
+
+    if (this.chunks.length === 1) {
+      const scan = scanSynchronizedOutputMode(false, '', this.chunks[0])
+      this.inSyncOutput = scan.inSync
+      this.syncCarry = scan.carry
+      if (!this.inSyncOutput) this.syncHoldTimedOut = false
+      return
+    }
+
+    // Multiple chunks: the tail chunk itself was untouched by head trimming, so
+    // `syncCarry` remains accurate. Walk backwards to locate the most recent
+    // DEC Mode 2026 / RIS / DECSTR sequence to ensure `inSyncOutput` is not stale.
+    for (let i = this.chunks.length - 1; i >= 0; i--) {
+      const current = this.chunks[i]
+      const prev = i > 0 ? this.chunks[i - 1] : ''
+      const overlap = prev.length > 0 ? prev.slice(-MAX_SYNC_CARRY_CHARS) : ''
+      const sample = overlap.length > 0 ? overlap + current : current
+      if (!sample.includes('\x1b')) continue
+      const scan = scanSynchronizedOutputMode(false, '', sample)
+      if (scan.sawSyncStart || scan.sawSyncEnd) {
+        this.inSyncOutput = scan.inSync
+        if (!this.inSyncOutput) this.syncHoldTimedOut = false
+        return
+      }
+      // Also check for RIS / DECSTR when `inSync` started false in `scan`:
+      if (sample.includes('\x1bc') || sample.includes('\x1b[!p')) {
+        this.inSyncOutput = false
+        this.syncHoldTimedOut = false
+        return
+      }
+    }
+
+    this.inSyncOutput = false
+    this.syncHoldTimedOut = false
+  }
+
+  private trimToMaxBytes(
+    maxBytes: number,
+    reason: 'cap' | 'global-cap' | 'mode-change' | 'hide' = 'cap'
+  ): void {
+    if (this.totalBytes <= maxBytes || this.chunks.length === 0) return
+
+    const result = trimHiddenChunksSafely(this.chunks, this.totalBytes, maxBytes, {
+      altScreen: this.altScreen,
+      compactThresholdBytes: this.altScreenCompactThresholdBytes
+    })
+
+    if (result.cutKind === 'none') return
+
+    this.chunks = result.chunks
+    this.totalBytes = result.totalBytes
+
+    if (result.lossyDropped) {
+      this.trimmedWhileHidden = true
+      this.droppedBytesWhileHidden += result.droppedBytes
+    }
+
+    if (this.altScreen) {
+      this.nextProactiveCompactAtBytes = Math.max(
+        this.altScreenCompactThresholdBytes,
+        this.totalBytes + this.altScreenCompactThresholdBytes
+      )
+    }
+
+    this.reconcileTailSyncState()
+
+    this.onHiddenTrim?.({
+      terminalId: this.terminalId,
+      droppedBytes: result.droppedBytes,
+      compactedBytes: result.compactedBytes,
+      retainedBytes: this.totalBytes,
+      capBytes: maxBytes,
+      altScreen: this.altScreen,
+      compacted: result.compactedBytes > 0,
+      lossyDropped: result.lossyDropped,
+      cutKind: result.cutKind,
+      reason
+    })
   }
 }

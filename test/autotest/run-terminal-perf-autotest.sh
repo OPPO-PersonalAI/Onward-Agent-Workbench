@@ -58,8 +58,12 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TP-14-prompt-send-button-releases-input-priority-keeping-focus" "$LOG_FILE"; then
-  echo "Missing TP-14 result; the test may not have executed correctly" >&2
+if ! grep -q "TP-14-prompt-send-button-releases-input-priority-keeping-focus" "$LOG_FILE" ||
+   ! grep -q "TP-15-hidden-alt-screen-1200kb-zero-drop-zero-garble" "$LOG_FILE" ||
+   ! grep -q "TP-16-hidden-alt-screen-overflow-safe-trim-and-repaint" "$LOG_FILE" ||
+   ! grep -q "TP-17-inline-rerender-ed3-no-scrollback-duplication" "$LOG_FILE" ||
+   ! grep -q "TP-18-visibility-restore-bounce-coalesces-pty-resize" "$LOG_FILE"; then
+  echo "Missing TP-14..TP-18 result; the test may not have executed correctly" >&2
   tail -n 40 "$LOG_FILE" >&2
   exit 1
 fi

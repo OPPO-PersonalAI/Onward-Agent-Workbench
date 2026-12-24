@@ -8,6 +8,8 @@
  * `run-terminal-perf`.
  */
 
+import fs from 'node:fs'
+
 const args = process.argv.slice(2)
 function readArg(flag, fallback) {
   const idx = args.indexOf(flag)
@@ -18,7 +20,11 @@ const mode = readArg('--mode', 'decrqm')
 const trials = Math.max(1, Number.parseInt(readArg('--trials', '5'), 10) || 5)
 const chunkDelayMs = Math.max(0, Number.parseInt(readArg('--chunk-delay-ms', '3'), 10) || 0)
 const probeCols = Math.max(20, Number.parseInt(readArg('--cols', '80'), 10) || 80)
+const probeLines = Math.max(20, Number.parseInt(readArg('--lines', '80'), 10) || 80)
 const holdOpenMs = Math.max(50, Number.parseInt(readArg('--hold-open-ms', '350'), 10) || 350)
+const targetBytes = Math.max(1024, Number.parseInt(readArg('--bytes', '1258291'), 10) || 1258291)
+const tagArg = readArg('--tag', 'TP15')
+const doneFile = readArg('--done-file', '')
 const useHandshake = args.includes('--handshake')
 
 function sleep(ms) {
@@ -415,6 +421,140 @@ async function runSyncBoundaryRemergeProbe() {
   })
 }
 
+async function runHiddenAltDiffProbe() {
+  await withRawStdin(async () => {
+    let resizeArmed = false
+    let repainted = false
+    const onResize = () => {
+      if (!resizeArmed || repainted) return
+      repainted = true
+      void writeRaw(
+        `\x1b[?2026h\x1b[2J\x1b[H` +
+        `\x1b[1;1HREPAINT_CLEAN_HEADER_${tagArg}` +
+        `\x1b[7;1Hascii_charset_check_ok` +
+        `\x1b[8;1HREPAINT_CONVERGED_OK_${tagArg}` +
+        `\x1b[?2026l`
+      )
+    }
+    process.stdout.on('resize', onResize)
+    try {
+      await writeRaw(
+        `\x1b[?1049h\x1b[2J\x1b[H` +
+        `\x1b[1;1HOLD_STALE_HEADER_${tagArg}` +
+        `\x1b[12;1H__AGY_HIDDEN_DIFF_READY_${tagArg}__`
+      )
+
+      await waitForByte('G', 8000)
+
+      // Frame 0 replaces row 1 without emitting a full-screen clear so any
+      // head truncation drops this frame and leaves OLD_STALE_HEADER behind.
+      let emitted = 0
+      const frame0 = `\x1b[?2026h\x1b[1;1H\x1b[2KNEW_CLEAN_HEADER_${tagArg}\x1b[?2026l`
+      await writeRaw(frame0)
+      emitted += frame0.length
+
+      // Stream differential Mode 2026 frames with rotating 24-bit SGR and
+      // DEC Special Graphics charset switches (`ESC ( 0` / `ESC ( B`). Each
+      // frame varies color + counter across rows 4..5 so ConPTY cannot elide
+      // redundant screen updates.
+      let frameIdx = 0
+      let batch = ''
+      while (emitted < targetBytes) {
+        frameIdx += 1
+        const r = (frameIdx * 37) % 256
+        const g = (frameIdx * 73) % 256
+        const b = (frameIdx * 109) % 256
+        const r2 = (frameIdx * 53 + 17) % 256
+        const g2 = (frameIdx * 97 + 41) % 256
+        const b2 = (frameIdx * 131 + 83) % 256
+        const ch = String.fromCharCode(65 + (frameIdx % 26))
+        const row4 = `\x1b[4;1H\x1b[38;2;${r};${g};${b}mDIFF_${tagArg}_${frameIdx}_${ch.repeat(36)}\x1b[0m`
+        const row5 = `\x1b[5;1H\x1b[38;2;${r2};${g2};${b2}m\x1b(0qqqq\x1b(B_STEP_${frameIdx}_${ch.repeat(30)}\x1b[0m`
+        const frame = `\x1b[?2026h${row4}${row5}\x1b[?2026l`
+        batch += frame
+        emitted += frame.length
+        if (batch.length >= 16384 || emitted >= targetBytes) {
+          await writeRaw(batch)
+          batch = ''
+        }
+      }
+
+      resizeArmed = true
+      const finalFrame =
+        `\x1b[?2026h` +
+        `\x1b[6;1H\x1b[2KHIDDEN_DIFF_FINAL_${tagArg}` +
+        `\x1b[7;1H\x1b[2Kascii_charset_check_ok` +
+        `\x1b[?2026l`
+      await writeRaw(finalFrame)
+
+      if (doneFile) {
+        try {
+          fs.writeFileSync(doneFile, String(emitted), 'utf8')
+        } catch {
+          // ignore
+        }
+      }
+
+      await waitForByte('Q', 12000)
+      await writeRaw('\x1b[?1049l\r\n')
+    } finally {
+      process.stdout.removeListener('resize', onResize)
+    }
+  })
+}
+
+async function runInlineRerenderEd3Probe() {
+  await withRawStdin(async () => {
+    const buildConversation = (passIdx) => {
+      const lines = [
+        `INLINE_ED3_BANNER_PASS_${passIdx} === AGY INLINE CONVERSATION ===`,
+        `INLINE_ED3_PROMPT_PASS_${passIdx}: explain terminal architecture`
+      ]
+      for (let i = 1; i <= probeLines; i++) {
+        lines.push(
+          `INLINE_ED3_LINE_${String(i).padStart(2, '0')}: detailed inline response paragraph pass=${passIdx}`
+        )
+      }
+      lines.push(`INLINE_ED3_FOOTER_PASS_${passIdx} --- prompt > ---`)
+      return lines.join('\r\n') + '\r\n'
+    }
+
+    await writeRaw('\x1b[2J\x1b[3J\x1b[H' + buildConversation(0) + '__AGY_INLINE_ED3_READY__\r\n')
+
+    for (let t = 1; t <= trials; t++) {
+      await waitForByte('R', 8000)
+      await writeRaw(
+        `\x1b[2J\x1b[3J\x1b[H\x1b[?2026h${buildConversation(t)}\x1b[?2026l__AGY_INLINE_ED3_PASS_${t}__\r\n`
+      )
+    }
+
+    await waitForByte('Q', 6000)
+    await writeRaw('\r\n')
+  })
+}
+
+async function runResizeWatchProbe() {
+  await withRawStdin(async () => {
+    let resizeCount = 0
+    const onResize = () => {
+      resizeCount += 1
+      void writeRaw(
+        `__AGY_RESIZE_EV__:${resizeCount}:${process.stdout.columns}x${process.stdout.rows}\r\n`
+      )
+    }
+    process.stdout.on('resize', onResize)
+    try {
+      await writeRaw(
+        `__AGY_RESIZE_WATCH_READY__:${process.stdout.columns}x${process.stdout.rows}\r\n`
+      )
+      await waitForByte('Q', 15000)
+    } finally {
+      process.stdout.removeListener('resize', onResize)
+    }
+    await writeRaw('\r\n')
+  })
+}
+
 async function main() {
   if (mode === 'decrqm') {
     await runDecrqmProbe()
@@ -446,6 +586,18 @@ async function main() {
   }
   if (mode === 'sync-boundary-remerge') {
     await runSyncBoundaryRemergeProbe()
+    return
+  }
+  if (mode === 'hidden-alt-diff') {
+    await runHiddenAltDiffProbe()
+    return
+  }
+  if (mode === 'inline-rerender-ed3') {
+    await runInlineRerenderEd3Probe()
+    return
+  }
+  if (mode === 'resize-watch') {
+    await runResizeWatchProbe()
     return
   }
   throw new Error(`Unknown mode: ${mode}`)

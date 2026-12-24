@@ -111,6 +111,10 @@ export function createTerminalRendererPolicy(platform: RuntimePlatform): Termina
   }
 }
 
+// Tracks the last reported `_exhaustionResetCount` per shared TextureAtlas
+// instance so multiple terminals sharing one atlas never emit duplicate traces.
+const observedAtlasExhaustionResets = new WeakMap<object, number>()
+
 export class TerminalRendererLifecycle {
   private readonly terminalId: string
   private readonly terminal: XTerm
@@ -118,6 +122,7 @@ export class TerminalRendererLifecycle {
   private webglAddon: WebglAddon | null = null
   private webglFailureCount = 0
   private webglDisabledUntil: number | null = null
+  private webglAtlasCanvasDisposable: { dispose: () => void } | null = null
   private lastLifecycleReason: TerminalRendererLifecycleReason | null = null
   private lastLifecycleAt: number | null = null
   private lastSurfaceEvent: TerminalRendererSurfaceEvent | null = null
@@ -200,6 +205,7 @@ export class TerminalRendererLifecycle {
 
     switch (action) {
       case 'refresh-only': {
+        this.reportAtlasExhaustionResetIfNeeded(reason)
         // The addon survived the host surface event with its GL context and
         // the shared glyph atlas intact. Re-issuing draw calls recommits the
         // compositor tile; the repaint can't wait for the next PTY write or
@@ -338,6 +344,7 @@ export class TerminalRendererLifecycle {
       this.webglDisabledUntil = null
       this.contextLost = false
       this.attachContextListeners()
+      this.reportAtlasExhaustionResetIfNeeded(reason)
       perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_XTERM_RENDERER_ENSURE_WEBGL, {
         terminalId: this.terminalId,
         reason,
@@ -429,6 +436,38 @@ export class TerminalRendererLifecycle {
       })
       this.fallbackAfterContextLoss('xterm-on-context-loss')
     })
+
+    if (typeof webglAddon.onAddTextureAtlasCanvas === 'function') {
+      this.webglAtlasCanvasDisposable = webglAddon.onAddTextureAtlasCanvas(() => {
+        this.reportAtlasExhaustionResetIfNeeded('atlas-page-add')
+      })
+    }
+  }
+
+  private reportAtlasExhaustionResetIfNeeded(trigger: string): void {
+    const addon = this.webglAddon as unknown as {
+      _renderer?: {
+        _charAtlas?: {
+          _exhaustionResetCount?: number
+          _modelEpoch?: number
+          pages?: Array<{ canvas?: { width?: number } }>
+        }
+      }
+    } | null
+    const atlas = addon?._renderer?._charAtlas
+    if (!atlas || typeof atlas._exhaustionResetCount !== 'number') return
+    const count = atlas._exhaustionResetCount
+    const prev = observedAtlasExhaustionResets.get(atlas) ?? 0
+    if (count <= prev) return
+    observedAtlasExhaustionResets.set(atlas, count)
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_XTERM_ATLAS_EXHAUSTION_RESET, {
+      terminalId: this.terminalId,
+      trigger,
+      resetCount: count,
+      delta: count - prev,
+      modelEpoch: typeof atlas._modelEpoch === 'number' ? atlas._modelEpoch : null,
+      pageCount: Array.isArray(atlas.pages) ? atlas.pages.length : null
+    })
   }
 
   private fallbackAfterContextLoss(trigger: string): boolean {
@@ -452,6 +491,8 @@ export class TerminalRendererLifecycle {
   private detachContextListeners(): void {
     this.webglContextLossDisposable?.dispose()
     this.webglContextLossDisposable = null
+    this.webglAtlasCanvasDisposable?.dispose()
+    this.webglAtlasCanvasDisposable = null
     this.observedCanvas = null
   }
 
