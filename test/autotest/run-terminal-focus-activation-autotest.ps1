@@ -68,11 +68,30 @@ try {
     throw "Autotest timed out after 120 seconds."
   }
 
+  try { $proc.WaitForExit(5000) | Out-Null } catch {}
+  try { $proc.Dispose() } catch {}
+
   if (Test-Path "$LogFile.err") {
-    Get-Content "$LogFile.err" | Add-Content $LogFile
+    $merged = $false
+    for ($attempt = 0; $attempt -lt 25; $attempt++) {
+      try {
+        $errLines = Get-Content "$LogFile.err" -ErrorAction Stop
+        if ($errLines) {
+          $errLines | Add-Content $LogFile -ErrorAction Stop
+        }
+        $merged = $true
+        break
+      } catch {
+        Start-Sleep -Milliseconds 100
+      }
+    }
+    if (-not $merged) {
+      Write-Warning "Could not merge $LogFile.err into $LogFile within 2.5s (file handle still releasing)."
+    }
     Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
   }
 } finally {
+  Remove-Item "$LogFile.err" -Force -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_DEBUG -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST -ErrorAction SilentlyContinue
   Remove-Item Env:\ONWARD_AUTOTEST_SUITE -ErrorAction SilentlyContinue
@@ -91,7 +110,12 @@ Write-Host "=== Test log (last 120 lines) ==="
 Get-Content $LogFile -Tail 120
 Write-Host ""
 
-$content = Get-Content $LogFile -Raw
+$content = Get-Content $LogFile -Raw -ErrorAction SilentlyContinue
+
+if (-not $content) {
+  Write-Host "Terminal focus activation autotest produced an empty log (0 bytes): $LogFile" -ForegroundColor Red
+  exit 1
+}
 
 if ($content -match "\[AutoTest\] FAIL") {
   Write-Host "Terminal focus activation autotest FAILED" -ForegroundColor Red
@@ -101,8 +125,8 @@ if ($content -match "\[AutoTest\] FAIL") {
   exit 1
 }
 
-if ($content -notmatch "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" -or $content -notmatch "TFA-23-third-crash-stays-dom") {
-  Write-Host "Missing TFA-24 or TFA-23 result; the test may not have executed to completion" -ForegroundColor Yellow
+if ($content -notmatch "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" -or $content -notmatch "TFA-23-third-crash-stays-dom" -or $content -notmatch "TFA-27-unfocused-any-event-hover-gating-and-win-conpty-wiring") {
+  Write-Host "Missing TFA-23, TFA-24, or TFA-27 result; the test may not have executed to completion" -ForegroundColor Yellow
   Get-Content $LogFile -Tail 40
   exit 1
 }

@@ -19,6 +19,7 @@ import { CodingAgentModal } from '../CodingAgentModal'
 import type { CodingAgentConfigInput, GitFetchNowResult, GitStateMirrorSnapshot, GitStateMirrorDelta, TerminalGitStatus } from '../../types/electron'
 import { BrowserPanel } from '../BrowserPanel/BrowserPanel'
 import { decideTaskNameAutoFollow } from './auto-follow-name'
+import { applyTerminalHeaderOverflow } from './terminalHeaderOverflow'
 import { useTaskRearrange } from './useTaskRearrange'
 import { useModalEscape } from '../../hooks/useModalEscape'
 import { useSettings } from '../../contexts/SettingsContext'
@@ -231,6 +232,7 @@ export const TerminalGrid = memo(function TerminalGrid({
   const theme = themeOverride ?? resolvedTheme.terminal
   const minimumContrastRatio = resolveTerminalMinimumContrastRatio(resolvedTheme)
   const gridWrapperRef = useRef<HTMLDivElement | null>(null)
+  const visibilityRestoredAtRef = useRef<number>(0)
   const containerRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const hiddenRef = useRef(hidden)
   const prevHiddenForOverflowRef = useRef(hidden)
@@ -1965,6 +1967,7 @@ export const TerminalGrid = memo(function TerminalGrid({
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
+        visibilityRestoredAtRef.current = 0
         // Keep-alive contract (peer-aligned with VS Code / native GPU
         // terminals): occlusion never tears down WebGL. Chromium's own
         // background throttling pauses rendering; a genuine GPU reclaim
@@ -1973,6 +1976,7 @@ export const TerminalGrid = memo(function TerminalGrid({
         // rebuild storm on every Space switch-back (white flash, 1-3s).
         terminalSessionManager.noteDocumentHiddenKeepAlive()
       } else {
+        visibilityRestoredAtRef.current = performance.now()
         notifySurfaceEvent('document-visible')
       }
     }
@@ -2143,6 +2147,38 @@ export const TerminalGrid = memo(function TerminalGrid({
   const adaptiveAdjustingRef = useRef(false)
   const adaptiveCheckRafRef = useRef<number | null>(null)
 
+  // Compact signature of visible header text/chip inputs so `checkOverflow`
+  // re-runs when mirror snapshots or OSC cwd populate branch/repoName/cwd,
+  // without re-running on unrelated file-status mirror deltas.
+  const headerOverflowContentSignature = useMemo(
+    () =>
+      visibleTerminals
+        .map((termInfo) => {
+          const terminalInfo = terminalInfos[termInfo.id]
+          const cwd = oscDetectedCwds[termInfo.id] || terminalInfo?.cwd || null
+          const gitState = resolveTerminalGitDisplayState({
+            cwd,
+            terminalInfo,
+            mirrorSnapshots,
+            mirrorAliases: mirrorSnapshotAliases
+          })
+          const override = terminalInfoOverridesRef.current.get(termInfo.id)
+          const branch = override?.branch !== undefined ? override.branch : gitState.branch
+          const repoName = override?.repoName !== undefined ? override.repoName : gitState.repoName
+          return [
+            termInfo.id,
+            termInfo.title,
+            branch ?? '',
+            repoName ?? '',
+            cwd ?? '',
+            gitState.ahead ?? '',
+            gitState.behind ?? ''
+          ].join('\u001f')
+        })
+        .join('\u001e'),
+    [mirrorSnapshotAliases, mirrorSnapshots, oscDetectedCwds, terminalInfos, visibleTerminals]
+  )
+
   useLayoutEffect(() => {
     const wasHidden = prevHiddenForOverflowRef.current
     prevHiddenForOverflowRef.current = hidden
@@ -2163,29 +2199,21 @@ export const TerminalGrid = memo(function TerminalGrid({
           const headerLeft = cell.querySelector('.terminal-grid-header-left') as HTMLElement | null
           if (!headerLeft) return
 
-          const cwdEl = headerLeft.querySelector('.terminal-grid-adaptive-cwd')
-          const repoEl = headerLeft.querySelector('.terminal-grid-adaptive-repo')
-          const branchEl = headerLeft.querySelector('.terminal-grid-branch')
+          const titleEl = headerLeft.querySelector('.terminal-grid-title') as HTMLElement | null
+          const cwdEl = headerLeft.querySelector('.terminal-grid-adaptive-cwd') as HTMLElement | null
+          const repoEl = headerLeft.querySelector('.terminal-grid-adaptive-repo') as HTMLElement | null
+          const branchEl = headerLeft.querySelector('.terminal-grid-branch') as HTMLElement | null
 
-          cwdEl?.classList.remove('adaptive-force-collapsed')
-          repoEl?.classList.remove('adaptive-force-collapsed')
-          branchEl?.classList.remove('branch-allow-shrink')
-
-          void headerLeft.offsetWidth
-
-          if (headerLeft.scrollWidth > headerLeft.clientWidth + 1) {
-            cwdEl?.classList.add('adaptive-force-collapsed')
-            void headerLeft.offsetWidth
-
-            if (headerLeft.scrollWidth > headerLeft.clientWidth + 1) {
-              repoEl?.classList.add('adaptive-force-collapsed')
+          applyTerminalHeaderOverflow({
+            titleEl,
+            branchEl,
+            repoEl,
+            cwdEl,
+            isOverflowing: () => {
               void headerLeft.offsetWidth
-
-              if (headerLeft.scrollWidth > headerLeft.clientWidth + 1) {
-                branchEl?.classList.add('branch-allow-shrink')
-              }
+              return headerLeft.scrollWidth > headerLeft.clientWidth + 1
             }
-          }
+          })
         })
       } finally {
         // Release on the NEXT frame: the observer callbacks for this frame's
@@ -2239,7 +2267,7 @@ export const TerminalGrid = memo(function TerminalGrid({
         adaptiveCheckRafRef.current = null
       }
     }
-  }, [editingId, hidden, terminalInfos, visibleTerminals])
+  }, [editingId, headerOverflowContentSignature, hidden, visibleTerminals])
 
   // Clean up terminal resources (when Tab is destroyed)
   useEffect(() => {
@@ -2271,7 +2299,9 @@ export const TerminalGrid = memo(function TerminalGrid({
       }
     }
 
-    const runContainerFit = (trigger: 'observer' | 'drag-end' | 'drag-throttle') => {
+    const runContainerFit = (
+      trigger: 'observer' | 'drag-end' | 'drag-throttle' | 'visibility-settle'
+    ) => {
       if (hiddenRef.current) return
       const isPanelDrag =
         trigger === 'observer' && isActivePanelDragFromClasses(document.body.classList)
@@ -2282,7 +2312,8 @@ export const TerminalGrid = memo(function TerminalGrid({
           : decideResizePtySync({
               isPanelDrag,
               nowMs,
-              lastPtySyncAtMs
+              lastPtySyncAtMs,
+              visibilityRestoredAtMs: visibilityRestoredAtRef.current
             })
 
       const startedAt = performance.now()
@@ -2298,9 +2329,10 @@ export const TerminalGrid = memo(function TerminalGrid({
         }
         clearTrailingPtyTimer()
       } else if (decision.scheduleTrailingPtyFlushMs !== null && trailingPtyTimerId === null) {
+        const trailingTrigger = isPanelDrag ? 'drag-throttle' : 'visibility-settle'
         trailingPtyTimerId = window.setTimeout(() => {
           trailingPtyTimerId = null
-          runContainerFit('drag-throttle')
+          runContainerFit(trailingTrigger)
         }, decision.scheduleTrailingPtyFlushMs)
       }
 

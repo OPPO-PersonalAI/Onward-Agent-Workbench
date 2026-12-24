@@ -929,6 +929,183 @@ export async function testTerminalTitleRename(ctx: AutotestContext): Promise<Tes
   })
   api.setTerminalGitInfoOverride(terminalId, null)
 
+  // ================= TTM-35: narrow header keeps repo name visible above long title & branch (Option 2B) =================
+  // Reproduces the 3x2 narrow-pane regression where a 35-char shared branch
+  // auto-followed into BOTH `.terminal-grid-title` and `.terminal-grid-branch`
+  // previously forced `.terminal-grid-adaptive-repo` into a 14px box icon.
+  // Across 5 trials (short, medium, and long repo names), a 400px pane MUST
+  // collapse cwd first, truncate title & branch with ellipsis, and keep the
+  // repo name text expanded & unclipped; an ultra-narrow 190px pane MUST fall
+  // back to the 14px repo icon as a last resort and recover cleanly on restore.
+  await resetState()
+  api.setAutoFollowGitBranchForTaskName(true)
+  const narrowTrialsRepoNames = [
+    'frameworks',
+    'apps',
+    'my-long-repository',
+    'frameworks',
+    'my-long-repository'
+  ] as const
+  const sharedLongBranch = 'feature-header-overflow-priority-v1'
+  const cellEl = document.querySelector(
+    `.terminal-grid-cell[data-terminal-id="${terminalId}"]`
+  ) as HTMLElement | null
+
+  const prevWidth = cellEl?.style.width ?? ''
+  const prevMaxWidth = cellEl?.style.maxWidth ?? ''
+  const prevMinWidth = cellEl?.style.minWidth ?? ''
+  let narrowPassedTrials = 0
+  const narrowTrialDetails: Array<Record<string, unknown>> = []
+
+  try {
+    if (cellEl) {
+      for (let trial = 0; trial < narrowTrialsRepoNames.length; trial += 1) {
+        const expectedRepo = narrowTrialsRepoNames[trial]
+        api.setTerminalGitInfoOverride(terminalId, {
+          repoRoot: `/ttm/narrow-priority-repo-${trial}`,
+          branch: sharedLongBranch,
+          repoName: expectedRepo,
+          cwd: `/workspace/projects/sample-group/${expectedRepo}/subpackage`
+        })
+
+        const chipsReady = await waitFor(
+          `ttm35-chips-ready-${trial}`,
+          () => {
+            const titleEl = cellEl.querySelector('.terminal-grid-title') as HTMLElement | null
+            const repoExpanded = cellEl.querySelector(
+              '.terminal-grid-adaptive-repo .terminal-grid-adaptive-expanded'
+            ) as HTMLElement | null
+            return Boolean(
+              api.getTerminalCustomName(terminalId) === sharedLongBranch &&
+              titleEl?.textContent?.includes(sharedLongBranch) &&
+              repoExpanded?.textContent?.trim() === expectedRepo
+            )
+          },
+          2000,
+          40
+        )
+
+        // Constrain the cell to a realistic narrow 3x2 header width (400px).
+        cellEl.style.width = '400px'
+        cellEl.style.maxWidth = '400px'
+        cellEl.style.minWidth = '400px'
+
+        const narrowOk = chipsReady && await waitFor(
+          `ttm35-narrow-400-${trial}`,
+          () => {
+            const headerLeft = cellEl.querySelector('.terminal-grid-header-left') as HTMLElement | null
+            const titleEl = headerLeft?.querySelector('.terminal-grid-title') as HTMLElement | null
+            const branchEl = headerLeft?.querySelector('.terminal-grid-branch') as HTMLElement | null
+            const repoEl = headerLeft?.querySelector('.terminal-grid-adaptive-repo') as HTMLElement | null
+            const repoExpanded = repoEl?.querySelector('.terminal-grid-adaptive-expanded') as HTMLElement | null
+            const cwdEl = headerLeft?.querySelector('.terminal-grid-adaptive-cwd') as HTMLElement | null
+            if (!headerLeft || !titleEl || !branchEl || !repoEl || !repoExpanded) return false
+            const repoStyle = window.getComputedStyle(repoExpanded)
+            const titleStyle = window.getComputedStyle(titleEl)
+            const repoRect = repoExpanded.getBoundingClientRect()
+            const cwdCollapsedOrAbsent = !cwdEl || cwdEl.classList.contains('adaptive-force-collapsed')
+            return (
+              headerLeft.scrollWidth <= headerLeft.clientWidth + 2 &&
+              cwdCollapsedOrAbsent &&
+              titleEl.classList.contains('title-allow-shrink') &&
+              titleStyle.textOverflow === 'ellipsis' &&
+              titleEl.scrollWidth > titleEl.clientWidth &&
+              branchEl.classList.contains('branch-allow-shrink') &&
+              !repoEl.classList.contains('adaptive-force-collapsed') &&
+              !repoEl.classList.contains('repo-allow-shrink') &&
+              repoStyle.display !== 'none' &&
+              repoRect.width > 16
+            )
+          },
+          2000,
+          40
+        )
+
+        const headerLeft400 = cellEl.querySelector('.terminal-grid-header-left') as HTMLElement | null
+        const titleEl400 = headerLeft400?.querySelector('.terminal-grid-title') as HTMLElement | null
+        const branchEl400 = headerLeft400?.querySelector('.terminal-grid-branch') as HTMLElement | null
+        const repoEl400 = headerLeft400?.querySelector('.terminal-grid-adaptive-repo') as HTMLElement | null
+        const repoExpanded400 = repoEl400?.querySelector('.terminal-grid-adaptive-expanded') as HTMLElement | null
+        const snapshot400 = {
+          headerScrollWidth: headerLeft400?.scrollWidth ?? null,
+          headerClientWidth: headerLeft400?.clientWidth ?? null,
+          titleClasses: titleEl400?.className ?? null,
+          titleScrollWidth: titleEl400?.scrollWidth ?? null,
+          titleClientWidth: titleEl400?.clientWidth ?? null,
+          branchClasses: branchEl400?.className ?? null,
+          repoClasses: repoEl400?.className ?? null,
+          repoExpandedWidth: repoExpanded400 ? Math.round(repoExpanded400.getBoundingClientRect().width) : null
+        }
+
+        // Ultra-narrow pane (190px): repo collapses to 14px icon ONLY as a last resort.
+        cellEl.style.width = '190px'
+        cellEl.style.maxWidth = '190px'
+        cellEl.style.minWidth = '190px'
+        const ultraNarrowCollapsed = await waitFor(
+          `ttm35-ultra-narrow-190-${trial}`,
+          () => {
+            const repoEl = cellEl.querySelector('.terminal-grid-adaptive-repo') as HTMLElement | null
+            return Boolean(repoEl?.classList.contains('adaptive-force-collapsed'))
+          },
+          2000,
+          40
+        )
+
+        // Restoring normal width expands the repo chip cleanly again.
+        cellEl.style.width = prevWidth
+        cellEl.style.maxWidth = prevMaxWidth
+        cellEl.style.minWidth = prevMinWidth
+        const restoredExpanded = await waitFor(
+          `ttm35-restored-${trial}`,
+          () => {
+            const repoEl = cellEl.querySelector('.terminal-grid-adaptive-repo') as HTMLElement | null
+            return Boolean(
+              repoEl &&
+              !repoEl.classList.contains('adaptive-force-collapsed') &&
+              !repoEl.classList.contains('repo-allow-shrink')
+            )
+          },
+          2000,
+          40
+        )
+
+        const trialOk = narrowOk && ultraNarrowCollapsed && restoredExpanded
+        if (trialOk) narrowPassedTrials += 1
+        narrowTrialDetails.push({
+          trial,
+          expectedRepo,
+          chipsReady,
+          narrowOk,
+          ultraNarrowCollapsed,
+          restoredExpanded,
+          headerW: `${snapshot400.headerScrollWidth}/${snapshot400.headerClientWidth}`,
+          titleW: `${snapshot400.titleScrollWidth}/${snapshot400.titleClientWidth}`,
+          repoExpandedW: snapshot400.repoExpandedWidth,
+          titleClasses: snapshot400.titleClasses,
+          branchClasses: snapshot400.branchClasses,
+          repoClasses: snapshot400.repoClasses
+        })
+      }
+    }
+  } finally {
+    if (cellEl) {
+      cellEl.style.width = prevWidth
+      cellEl.style.maxWidth = prevMaxWidth
+      cellEl.style.minWidth = prevMinWidth
+    }
+    api.setTerminalGitInfoOverride(terminalId, null)
+  }
+
+  record(
+    'TTM-35-narrow-header-keeps-repo-name-visible',
+    Boolean(cellEl) && narrowPassedTrials === narrowTrialsRepoNames.length,
+    {
+      passedTrials: narrowPassedTrials,
+      totalTrials: narrowTrialsRepoNames.length,
+      trials: narrowTrialDetails
+    }
+  )
+
   await resetState()
   log('terminal-title-rename:complete', { total: results.length })
 

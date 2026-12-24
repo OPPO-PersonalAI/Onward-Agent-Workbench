@@ -825,7 +825,14 @@ export async function testTerminalFocusActivation(ctx: AutotestContext): Promise
               for (let trial = 0; trial < WINDOW_FOCUS_TRIALS; trial++) {
                 const callsBefore = restoreSurfaceCalls
                 terminalApi?.notifyHostSurfaceEvent('window-focus')
-                await sleep(140)
+                await waitFor(
+                  `tfa-24-window-focus-${trial}`,
+                  () => restoreSurfaceCalls - callsBefore >= 1,
+                  500,
+                  15
+                )
+                // Wait past any trailing rAF to confirm no spurious post-frame pass fires.
+                await sleep(80)
                 const surface = findWebglSurface(terminalId)
                 const pixelsLive = Boolean(surface && hasRenderablePixels(readWebglPixels(surface.gl)))
                 windowFocusTrials.push({
@@ -846,7 +853,13 @@ export async function testTerminalFocusActivation(ctx: AutotestContext): Promise
                 const callsBefore = restoreSurfaceCalls
                 terminalApi?.notifyHostSurfaceEvent('document-visible')
                 terminalApi?.notifyHostSurfaceEvent('window-focus')
-                await sleep(150)
+                await waitFor(
+                  `tfa-24-coalesced-wakeup-${trial}`,
+                  () => restoreSurfaceCalls - callsBefore >= 2,
+                  500,
+                  15
+                )
+                await sleep(30)
                 const surface = findWebglSurface(terminalId)
                 const pixelsLive = Boolean(surface && hasRenderablePixels(readWebglPixels(surface.gl)))
                 coalescedWakeupTrials.push({
@@ -996,6 +1009,159 @@ export async function testTerminalFocusActivation(ctx: AutotestContext): Promise
                 'the sticky fallback is one-way for the session: later crashes must not flap the renderer back to WebGL'
             }
           )
+
+          // ─── TFA-27: Unfocused ?1003h pure hover gating + unified TerminalPlatformProfile wiring ───
+          {
+            const HOVER_TRIALS = 5
+            type Tfa27SessionProbe = {
+              terminal?: {
+                element?: HTMLElement | null
+                modes?: { mouseTrackingMode?: string }
+                options?: { windowsPty?: { backend?: string; buildNumber?: number } }
+                onData?: (cb: (data: string) => void) => { dispose: () => void }
+              }
+              inputAdapter?: { kittyEnabled?: boolean }
+            }
+            const t27Mgr = (window as unknown as {
+              __terminalSessionManager?: {
+                getSession?: (id: string) => Tfa27SessionProbe | undefined
+                getSessionDebugState?: (id: string) => { unfocusedHoverSuppressedCount?: number } | null
+                injectPtyDataForAutotest?: (id: string, data: string) => boolean
+                focus?: (id: string) => boolean
+                isFocused?: (id: string) => boolean
+              }
+            }).__terminalSessionManager
+            const t27Session = t27Mgr?.getSession?.(terminalId)
+            const t27Term = t27Session?.terminal
+            const screenEl = t27Term?.element?.querySelector<HTMLElement>('.xterm-screen') ?? null
+            let t27AnyModeActive = false
+            let unfocusedHoverSgrCount = 0
+            let unfocusedHoverSuppressedDelta = 0
+            let unfocusedDragSuppressedDelta = 0
+            let focusedHoverSuppressedDelta = 0
+            let focusedHoverSgrCount = 0
+            const emittedSgr: string[] = []
+            const dataSub = t27Term?.onData?.((data) => {
+              if (data.includes('\x1b[<35;')) emittedSgr.push(data)
+            })
+            try {
+              if (t27Term && screenEl && t27Mgr?.injectPtyDataForAutotest) {
+                t27Mgr.injectPtyDataForAutotest(terminalId, '\x1b[?1003h\x1b[?1006h')
+                t27AnyModeActive = await waitFor(
+                  'tfa-27-any-mode-active',
+                  () => t27Term.modes?.mouseTrackingMode === 'any',
+                  1500,
+                  25
+                )
+
+                const rect = screenEl.getBoundingClientRect()
+                const baseX = Math.round(rect.left + Math.max(12, rect.width / 3))
+                const baseY = Math.round(rect.top + Math.max(12, rect.height / 3))
+
+                // Unfocus terminal textarea
+                ;(document.activeElement as HTMLElement | null)?.blur?.()
+                await sleep(30)
+                const isUnfocused = !(t27Mgr.isFocused?.(terminalId) ?? true)
+
+                if (t27AnyModeActive && isUnfocused) {
+                  emittedSgr.length = 0
+                  const beforeUnfocused = t27Mgr.getSessionDebugState?.(terminalId)?.unfocusedHoverSuppressedCount ?? 0
+                  for (let i = 0; i < HOVER_TRIALS; i++) {
+                    screenEl.dispatchEvent(new MouseEvent('mousemove', {
+                      bubbles: true,
+                      cancelable: true,
+                      buttons: 0,
+                      clientX: baseX + i * 18,
+                      clientY: baseY + i * 14
+                    }))
+                  }
+                  const afterUnfocused = t27Mgr.getSessionDebugState?.(terminalId)?.unfocusedHoverSuppressedCount ?? 0
+                  unfocusedHoverSuppressedDelta = afterUnfocused - beforeUnfocused
+                  unfocusedHoverSgrCount = emittedSgr.length
+
+                  // Drag mousemove (buttons === 1) while unfocused must NOT be suppressed
+                  const beforeDrag = afterUnfocused
+                  screenEl.dispatchEvent(new MouseEvent('mousemove', {
+                    bubbles: true,
+                    cancelable: true,
+                    buttons: 1,
+                    clientX: baseX + 24,
+                    clientY: baseY + 24
+                  }))
+                  const afterDrag = t27Mgr.getSessionDebugState?.(terminalId)?.unfocusedHoverSuppressedCount ?? 0
+                  unfocusedDragSuppressedDelta = afterDrag - beforeDrag
+
+                  // Focus terminal -> pure hover mousemove MUST pass through to xterm
+                  t27Mgr.focus?.(terminalId)
+                  await sleep(30)
+                  emittedSgr.length = 0
+                  const beforeFocused = t27Mgr.getSessionDebugState?.(terminalId)?.unfocusedHoverSuppressedCount ?? 0
+                  for (let i = 0; i < HOVER_TRIALS; i++) {
+                    screenEl.dispatchEvent(new MouseEvent('mousemove', {
+                      bubbles: true,
+                      cancelable: true,
+                      buttons: 0,
+                      clientX: baseX + 10 + i * 18,
+                      clientY: baseY + 10 + i * 14
+                    }))
+                  }
+                  const afterFocused = t27Mgr.getSessionDebugState?.(terminalId)?.unfocusedHoverSuppressedCount ?? 0
+                  focusedHoverSuppressedDelta = afterFocused - beforeFocused
+                  focusedHoverSgrCount = emittedSgr.length
+                }
+              }
+            } finally {
+              dataSub?.dispose()
+              t27Mgr?.injectPtyDataForAutotest?.(terminalId, '\x1b[?1003l\x1b[?1006l')
+              await sleep(30)
+            }
+
+            const platform = window.electronAPI.platform
+            const platformProfile = window.electronAPI?.terminalPlatformProfile
+            const windowsPtyOption = t27Term?.options?.windowsPty
+            const kittyEnabled = t27Session?.inputAdapter?.kittyEnabled
+            const platformWiringOk = Boolean(platformProfile) &&
+              platformProfile.platform === platform &&
+              kittyEnabled === platformProfile.kittyKeyboardEnabled &&
+              (platform === 'win32'
+                ? platformProfile.ptyBackend === 'conpty-dll' &&
+                  platformProfile.windowsUseConptyDll === true &&
+                  platformProfile.kittyKeyboardEnabled === true &&
+                  platformProfile.windowsPty?.backend === 'conpty' &&
+                  typeof platformProfile.windowsPty?.buildNumber === 'number' &&
+                  platformProfile.windowsPty.buildNumber > 0 &&
+                  windowsPtyOption?.backend === 'conpty' &&
+                  windowsPtyOption?.buildNumber === platformProfile.windowsPty.buildNumber
+                : platformProfile.ptyBackend === 'unix-pty' &&
+                  platformProfile.windowsUseConptyDll === false &&
+                  platformProfile.kittyKeyboardEnabled === true &&
+                  platformProfile.windowsPty === undefined &&
+                  windowsPtyOption?.backend === undefined)
+
+            _assert(
+              'TFA-27-unfocused-any-event-hover-gating-and-win-conpty-wiring',
+              t27AnyModeActive &&
+                unfocusedHoverSuppressedDelta === HOVER_TRIALS &&
+                unfocusedHoverSgrCount === 0 &&
+                unfocusedDragSuppressedDelta === 0 &&
+                focusedHoverSuppressedDelta === 0 &&
+                focusedHoverSgrCount >= 1 &&
+                platformWiringOk,
+              {
+                t27AnyModeActive,
+                unfocusedHoverSuppressedDelta,
+                unfocusedHoverSgrCount,
+                unfocusedDragSuppressedDelta,
+                focusedHoverSuppressedDelta,
+                focusedHoverSgrCount,
+                platform,
+                platformProfile,
+                kittyEnabled,
+                windowsPtyOption,
+                platformWiringOk
+              }
+            )
+          }
         }
       }
     }

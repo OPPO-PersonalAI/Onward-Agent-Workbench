@@ -203,7 +203,14 @@
   border-radius: var(--radius-sm);
   transition: background-color 0.15s ease;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   flex-shrink: 0;
+}
+
+.terminal-grid-title.title-allow-shrink {
+  flex-shrink: 1;
+  min-width: 48px;
 }
 .terminal-grid-title:hover {
   background-color: var(--bg-1);
@@ -243,6 +250,8 @@
 }
 
 .terminal-grid-branch-name {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -259,6 +268,7 @@
   content: '';
   width: 6px;
   height: 6px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: rgba(16, 185, 129, 0.9);
   box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
@@ -287,6 +297,7 @@
  */
 .terminal-grid-branch-ahead,
 .terminal-grid-branch-behind {
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
   font-size: 10px;
   line-height: 1;
@@ -314,6 +325,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   padding: 0;
   margin-left: 1px;
   border: none;
@@ -532,6 +544,22 @@
 .terminal-grid-branch.branch-allow-shrink {
   flex-shrink: 1;
   min-width: 60px;
+  overflow: hidden;
+}
+
+.terminal-grid-adaptive-repo.repo-allow-shrink {
+  flex-shrink: 1;
+  min-width: 64px;
+  overflow: hidden;
+}
+
+.terminal-grid-adaptive-repo.repo-allow-shrink .terminal-grid-adaptive-expanded {
+  display: block;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .terminal-grid-copy-notice {

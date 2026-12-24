@@ -42,7 +42,10 @@ import {
 } from './terminal-renderer-surface-policy'
 import { performanceTrace } from '../utils/performance-trace'
 import { TerminalInputAdapter } from './terminal-input-adapter'
-import { shouldSkipSubCellFit } from './terminal-resize-scheduler'
+import { getRemainingVisibilityRestoreSettleMs, shouldSkipSubCellFit } from './terminal-resize-scheduler'
+import { shouldRecordWheelToArrows } from './terminal-wheel-diagnostic'
+import { shouldSuppressUnfocusedAnyEventHover } from './terminal-mouse-hover-gate'
+import { shouldExposeRendererDebugGlobal } from '../../electron/shared/release-debug-gates'
 import {
   applyTerminalStandards,
   buildSessionReuseModeResetSequence,
@@ -51,6 +54,7 @@ import {
   takePendingDataChunkPreservingSyncBoundary,
   type SyncBoundaryState
 } from './terminal-standards'
+import { trimHiddenChunksSafely } from '../../electron/shared/terminal-hidden-trim.ts'
 
 export type { TerminalRendererSurfaceEvent } from './terminal-renderer-lifecycle'
 
@@ -127,6 +131,8 @@ export interface TerminalSessionDebugState {
   rendererLastSurfaceEvent: TerminalRendererSurfaceEvent | null
   pendingDataChunks: number
   pendingDataBytes: number
+  wheelToArrowsCount: number
+  unfocusedHoverSuppressedCount: number
 }
 
 interface TerminalSession {
@@ -157,12 +163,17 @@ interface TerminalSession {
   syncBoundaryState: SyncBoundaryState
   standardsDisposables: IDisposable[]
   interactiveBoostUntil: number
+  wheelToArrowsCount: number
+  unfocusedHoverSuppressedCount: number
+  unfocusedHoverGateCleanup: (() => void) | null
 }
 
 // Maximum bytes to buffer per hidden terminal before discarding old data.
-// 512 KB is enough to hold several screens of output while preventing
-// unbounded memory growth for long-running hidden sessions.
+// 512 KB is enough to hold several screens of normal-buffer output while
+// preventing unbounded memory growth; alternate-screen TUIs align with main's
+// 4 MB cap so in-flight bursts during tab hide/show are not clipped at 512 KB.
 const PENDING_DATA_MAX_BYTES = 512 * 1024
+const ALT_SCREEN_PENDING_DATA_MAX_BYTES = 4 * 1024 * 1024
 const VISIBLE_PENDING_DATA_MAX_BYTES = 8 * 1024 * 1024
 
 // Single-stage rAF coalescing (0 ms extra timer): main-process TerminalDataBuffer
@@ -240,6 +251,8 @@ export class TerminalSessionManager {
   private pendingSurfaceRestoreReason: TerminalRendererSurfaceEvent | null = null
   private pendingSurfaceRestoreCoalescedWindowFocus = false
   private surfaceRestoreAnimationFrameId: number | null = null
+  private visibilityRestoredAtMs = 0
+  private visibilitySettleFlushTimerId: number | null = null
   // Hidden-tab WebGL disposals pending the staggered pump (see
   // queueStaggeredDeactivation). Set preserves insertion order and gives
   // O(1) cancellation when a terminal turns visible again while queued.
@@ -259,6 +272,8 @@ export class TerminalSessionManager {
   private trimAgg: Map<string, { pendingDroppedBytes: number; lastEmitMs: number }> = new Map()
   private protocolReplyAgg: Map<string, { count: number; lastKind: TerminalProtocolReplyKind; lastEmitMs: number }> = new Map()
   private chunkBoundaryAgg: Map<string, { adjustedCount: number; backoffBytes: number; lastReason: 'surrogate' | 'escape'; lastEmitMs: number }> = new Map()
+  private unfocusedHoverAgg: Map<string, { count: number; lastEmitMs: number }> = new Map()
+  private rcdResizeRafId: number | null = null
 
   constructor() {
     this.registerBufferRequestListener()
@@ -274,6 +289,29 @@ export class TerminalSessionManager {
       const session = this.sessions.get(focusedId)
       if (session) this.emitScrollbackExtent(session, 'focused-heartbeat')
     }, 60_000)
+
+    // Root-cause diagnostic (RCD) build only: rAF-coalesced window resize
+    // metrics breadcrumb so display/DPI transitions correlate directly with
+    // terminal refits and Windows lock/unlock cycles. Strictly no-op on normal
+    // builds.
+    if (window.electronAPI?.debug?.rootCauseDiag?.enabled && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        if (this.rcdResizeRafId !== null) return
+        const emitMetrics = () => {
+          this.rcdResizeRafId = null
+          perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_WINDOW_RESIZE_METRICS, {
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            devicePixelRatio: window.devicePixelRatio
+          })
+        }
+        if (typeof window.requestAnimationFrame === 'function') {
+          this.rcdResizeRafId = window.requestAnimationFrame(emitMetrics)
+        } else {
+          emitMetrics()
+        }
+      })
+    }
   }
 
   /**
@@ -285,7 +323,7 @@ export class TerminalSessionManager {
     if (!session.open || session.status === 'disposed') return
     try {
       const buffer = session.terminal.buffer.active
-      perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_SCROLLBACK_EXTENT, {
+      const payload: Record<string, unknown> = {
         terminalId: session.id,
         reason,
         bufferType: buffer.type,
@@ -293,13 +331,31 @@ export class TerminalSessionManager {
         viewportY: buffer.viewportY,
         rows: session.terminal.rows,
         cols: session.terminal.cols
-      })
+      }
+      if (window.electronAPI?.debug?.rootCauseDiag?.enabled) {
+        const rawModes = session.terminal.modes as (typeof session.terminal.modes & { sendFocusMode?: boolean }) | undefined
+        payload.modes = {
+          mouseTrackingMode: rawModes?.mouseTrackingMode ?? null,
+          applicationCursorKeysMode: rawModes?.applicationCursorKeysMode ?? null,
+          bracketedPasteMode: rawModes?.bracketedPasteMode ?? null,
+          sendFocusMode: typeof rawModes?.sendFocusMode === 'boolean' ? rawModes.sendFocusMode : null
+        }
+        payload.visibilityState = typeof document !== 'undefined' ? document.visibilityState : null
+        payload.documentHasFocus = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+          ? document.hasFocus()
+          : null
+        payload.devicePixelRatio = typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : null
+        payload.textareaFocused = this.isFocused(session.id)
+      }
+      perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_SCROLLBACK_EXTENT, payload)
     } catch {
       // xterm mid-teardown; a missing snapshot is not worth a crash.
     }
   }
 
   private noteWheelToArrows(id: string, isUp: boolean): void {
+    const session = this.sessions.get(id)
+    if (session) session.wheelToArrowsCount += 1
     let agg = this.wheelToArrowsAgg.get(id)
     if (!agg) {
       agg = { up: 0, down: 0, timerId: null }
@@ -396,6 +452,48 @@ export class TerminalSessionManager {
     })
   }
 
+  private noteUnfocusedHoverSuppressed(terminalId: string): void {
+    const session = this.sessions.get(terminalId)
+    if (session) session.unfocusedHoverSuppressedCount += 1
+    let agg = this.unfocusedHoverAgg.get(terminalId)
+    if (!agg) {
+      agg = { count: 0, lastEmitMs: -1000 }
+      this.unfocusedHoverAgg.set(terminalId, agg)
+    }
+    agg.count += 1
+    const now = performance.now()
+    if (now - agg.lastEmitMs < 1000) return
+    const suppressedCount = agg.count
+    agg.count = 0
+    agg.lastEmitMs = now
+    perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_TERMINAL_UNFOCUSED_HOVER_SUPPRESSED, {
+      terminalId,
+      suppressedCount
+    })
+  }
+
+  private installUnfocusedHoverGate(session: TerminalSession): void {
+    const element = session.terminal.element
+    if (!element || session.unfocusedHoverGateCleanup) return
+    const onMouseMoveCapture = (event: MouseEvent) => {
+      if (
+        shouldSuppressUnfocusedAnyEventHover({
+          eventType: event.type,
+          buttons: event.buttons,
+          mouseTrackingMode: session.terminal.modes?.mouseTrackingMode,
+          isFocused: this.isFocused(session.id)
+        })
+      ) {
+        event.stopPropagation()
+        this.noteUnfocusedHoverSuppressed(session.id)
+      }
+    }
+    element.addEventListener('mousemove', onMouseMoveCapture, true)
+    session.unfocusedHoverGateCleanup = () => {
+      element.removeEventListener('mousemove', onMouseMoveCapture, true)
+    }
+  }
+
   private syncTerminalSurfaceBackground(session: TerminalSession, background: string | undefined): void {
     const element = session.terminal.element as HTMLElement | undefined
     if (!element) return
@@ -482,7 +580,10 @@ export class TerminalSessionManager {
       session.pendingDataBytes += data.length
 
       if (!outputActive) {
-        this.trimPendingData(session, PENDING_DATA_MAX_BYTES)
+        const hiddenCap = session.terminal.buffer?.active?.type === 'alternate'
+          ? ALT_SCREEN_PENDING_DATA_MAX_BYTES
+          : PENDING_DATA_MAX_BYTES
+        this.trimPendingData(session, hiddenCap)
         perfMonitor.recordHiddenTermWrite(data.length)
         performanceTrace.recordCounter('terminal.render.hidden_buffer', {
           terminalId: termId,
@@ -861,7 +962,9 @@ export class TerminalSessionManager {
       rendererLastLifecycleReason: renderer.lastLifecycleReason,
       rendererLastSurfaceEvent: renderer.lastSurfaceEvent,
       pendingDataChunks: session.pendingData.length,
-      pendingDataBytes: session.pendingDataBytes
+      pendingDataBytes: session.pendingDataBytes,
+      wheelToArrowsCount: session.wheelToArrowsCount,
+      unfocusedHoverSuppressedCount: session.unfocusedHoverSuppressedCount
     }
   }
 
@@ -1032,6 +1135,7 @@ export class TerminalSessionManager {
 
   private createSession(id: string, options: TerminalSessionOptions): TerminalSession {
     const themeStartedAt = performance.now()
+    const platformProfile = window.electronAPI?.terminalPlatformProfile
     const terminal = new XTerm({
       theme: buildTheme(options),
       minimumContrastRatio: options.minimumContrastRatio ?? 1,
@@ -1048,7 +1152,8 @@ export class TerminalSessionManager {
       // Auto-follow semantics live entirely in xterm: when the user hasn't
       // scrolled away, output stays pinned to the bottom; when they have,
       // their position is preserved. Typing snaps back to the bottom.
-      scrollOnUserInput: true
+      scrollOnUserInput: true,
+      ...(platformProfile?.windowsPty ? { windowsPty: platformProfile.windowsPty } : {})
     })
     perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_THEME_TERMINAL_APPLY, {
       terminalId: id,
@@ -1113,6 +1218,7 @@ export class TerminalSessionManager {
 
     const inputAdapter = new TerminalInputAdapter(terminal, {
       platform: window.electronAPI.platform,
+      kittyEnabled: platformProfile?.kittyKeyboardEnabled ?? true,
       readClipboard: () => window.electronAPI.clipboard.readTerminal(),
       copyText: text => navigator.clipboard.writeText(text),
       trace: (kind, detail) => perfTraceDiagnostic(kind === 'protocol' ? PERF_TRACE_EVENT.RENDERER_TERMINAL_KEYBOARD_PROTOCOL
@@ -1120,15 +1226,21 @@ export class TerminalSessionManager {
       { terminalId: id, ...detail })
     })
 
-    // BUG-0001 breadcrumb: xterm only invokes custom wheel handlers when no
-    // mouse protocol claimed the wheel, and on that path a wheel event with
-    // the ALTERNATE buffer active is converted into arrow-key PTY writes
-    // (no scrollback exists to scroll). Recording that conversion proves
-    // "the user's scroll went to the TUI, not the viewport" in a production
-    // bundle. Aggregated per 500 ms in noteWheelToArrows; always returns
+    // BUG-0001 breadcrumb: xterm 6 invokes custom wheel handlers on BOTH the
+    // active mouse-protocol wheel path (CoreBrowserTerminal.sendEvent) and the
+    // alt-screen wheel-to-arrows fallback path. Only record wheel-to-arrows
+    // when the ALTERNATE buffer is active AND mouseTrackingMode === 'none',
+    // which is the sole path where xterm converts wheel events into arrow-key
+    // PTY writes. Aggregated per 500 ms in noteWheelToArrows; always returns
     // true so xterm's own handling is untouched.
     terminal.attachCustomWheelEventHandler((event) => {
-      if (event.type === 'wheel' && terminal.buffer.active.type === 'alternate') {
+      if (
+        shouldRecordWheelToArrows({
+          eventType: event.type,
+          bufferType: terminal.buffer.active.type,
+          mouseTrackingMode: terminal.modes.mouseTrackingMode
+        })
+      ) {
         this.noteWheelToArrows(id, (event as WheelEvent).deltaY < 0)
       }
       return true
@@ -1190,7 +1302,10 @@ export class TerminalSessionManager {
       yieldAfterChunk: false,
       syncBoundaryState: createSyncBoundaryState(),
       standardsDisposables: standards.disposables,
-      interactiveBoostUntil: 0
+      interactiveBoostUntil: 0,
+      wheelToArrowsCount: 0,
+      unfocusedHoverSuppressedCount: 0,
+      unfocusedHoverGateCleanup: null
     }
 
     this.sessions.set(id, session)
@@ -1402,26 +1517,17 @@ export class TerminalSessionManager {
 
   private trimPendingData(session: TerminalSession, maxBytes: number): void {
     const bytesBefore = session.pendingDataBytes
-    while (session.pendingDataBytes > maxBytes && session.pendingData.length > 1) {
-      const dropped = session.pendingData.shift()!
-      session.pendingDataBytes -= dropped.length
-    }
-
-    if (session.pendingDataBytes > maxBytes && session.pendingData.length > 0) {
-      let retained = session.pendingData[0].slice(-maxBytes)
-      if (retained.length > 0) {
-        const firstCode = retained.charCodeAt(0)
-        if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
-          retained = retained.slice(1)
-        }
-      }
-      if (retained.length === 0) {
-        session.pendingData = []
-        session.pendingDataBytes = 0
-      } else {
-        session.pendingData[0] = retained
-        session.pendingDataBytes = retained.length
-      }
+    const isAltScreen = session.terminal.buffer?.active?.type === 'alternate'
+    const result = trimHiddenChunksSafely(
+      session.pendingData,
+      session.pendingDataBytes,
+      maxBytes,
+      { altScreen: isAltScreen }
+    )
+    session.pendingData = result.chunks
+    session.pendingDataBytes = result.totalBytes
+    if (result.lossyDropped) {
+      session.syncBoundaryState = createSyncBoundaryState()
     }
 
     const droppedBytes = bytesBefore - session.pendingDataBytes
@@ -1477,6 +1583,7 @@ export class TerminalSessionManager {
       session.terminal.open(container)
       this.syncTerminalSurfaceBackground(session, buildTheme(options).background)
       session.inputAdapter.bindElement()
+      this.installUnfocusedHoverGate(session)
       session.open = true
       this.applyRendererLifecycle(session, 'attach')
     } else if (session.terminal.element && session.terminal.element.parentElement !== container) {
@@ -1592,13 +1699,31 @@ export class TerminalSessionManager {
     return resized
   }
 
-  forceFit(id: string): boolean {
+  forceFit(id: string, options?: { deferPtySync?: boolean }): boolean {
     const session = this.sessions.get(id)
     if (!session?.open) return false
     session.lastFitWidth = 0
     session.lastFitHeight = 0
-    this.fit(id, { force: true })
+    this.fit(id, { force: true, deferPtySync: options?.deferPtySync === true })
     return true
+  }
+
+  private clearVisibilitySettleFlushTimer(): void {
+    if (this.visibilitySettleFlushTimerId !== null) {
+      window.clearTimeout(this.visibilitySettleFlushTimerId)
+      this.visibilitySettleFlushTimerId = null
+    }
+  }
+
+  private scheduleVisibilitySettlePtyFlush(delayMs: number): void {
+    this.clearVisibilitySettleFlushTimer()
+    this.visibilitySettleFlushTimerId = window.setTimeout(() => {
+      this.visibilitySettleFlushTimerId = null
+      for (const session of this.sessions.values()) {
+        if (!session.visible || !session.open || session.status === 'disposed') continue
+        this.syncPtySize(session, false)
+      }
+    }, delayMs)
   }
 
   remount(id: string): boolean {
@@ -1613,6 +1738,9 @@ export class TerminalSessionManager {
   }
 
   notifyHostSurfaceEvent(reason: TerminalRendererSurfaceEvent): void {
+    if (reason === 'document-visible') {
+      this.visibilityRestoredAtMs = performance.now()
+    }
     // A GPU crash that arrived while the document was hidden deferred its
     // rebuild (BUG-0003): run it now, before the ordinary refresh-only
     // restore batch touches addons that no longer have a live GPU behind
@@ -1792,6 +1920,8 @@ export class TerminalSessionManager {
   }
 
   noteDocumentHiddenKeepAlive(): { webglSessions: number; visibleSessions: number } {
+    this.visibilityRestoredAtMs = 0
+    this.clearVisibilitySettleFlushTimer()
     let webglSessions = 0
     let visibleSessions = 0
     for (const session of this.sessions.values()) {
@@ -1925,11 +2055,19 @@ export class TerminalSessionManager {
   ): { result: TerminalRendererLifecycleResult; forcedGeometry: boolean } {
     const result = session.renderer.restoreSurface(reason)
     const forcedGeometry = shouldForceGeometryOnSurfaceRestore(result.action, isPrimaryPass)
+    const remainingSettleMs = getRemainingVisibilityRestoreSettleMs(
+      performance.now(),
+      this.visibilityRestoredAtMs
+    )
+    const deferPtySync = remainingSettleMs !== null
+    if (deferPtySync) {
+      this.scheduleVisibilitySettlePtyFlush(remainingSettleMs)
+    }
     if (forcedGeometry) {
-      this.forceFit(session.id)
+      this.forceFit(session.id, { deferPtySync })
       return { result, forcedGeometry }
     }
-    this.fit(session.id)
+    this.fit(session.id, { deferPtySync })
     return { result, forcedGeometry }
   }
 
@@ -2153,6 +2291,9 @@ export class TerminalSessionManager {
     this.trimAgg.delete(id)
     this.protocolReplyAgg.delete(id)
     this.chunkBoundaryAgg.delete(id)
+    this.unfocusedHoverAgg.delete(id)
+    session.unfocusedHoverGateCleanup?.()
+    session.unfocusedHoverGateCleanup = null
     this.clearPendingRestoreAnimationFrame(session)
     this.clearPendingGeometryRefreshAnimationFrame(session)
     if (this.sessions.size === 1) {
@@ -2160,6 +2301,8 @@ export class TerminalSessionManager {
         window.clearTimeout(this.surfaceRestoreTimeoutId)
         this.surfaceRestoreTimeoutId = null
       }
+      this.clearVisibilitySettleFlushTimer()
+      this.visibilityRestoredAtMs = 0
       this.pendingSurfaceRestoreReason = null
       this.pendingSurfaceRestoreCoalescedWindowFocus = false
       if (this.surfaceRestoreAnimationFrameId !== null) {
@@ -2278,8 +2421,10 @@ export function ensureVisibilityRecoverySubscription(): void {
   })
 }
 
-// Expose for E2E testing via CDP (Chrome DevTools Protocol)
-;(window as any).__terminalSessionManager = terminalSessionManager
+// Expose for E2E testing / explicit debug sessions only.
+if (shouldExposeRendererDebugGlobal(window.electronAPI?.debug, { allowDebug: true })) {
+  ;(window as any).__terminalSessionManager = terminalSessionManager
+}
 
 // Repro hooks for the "blank Task after desktop swipe" autotest. These mutate
 // live terminal state (clear the WebGL canvas, force GPU context loss /

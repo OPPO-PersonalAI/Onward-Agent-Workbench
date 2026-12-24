@@ -56,8 +56,8 @@ if grep -q "\[AutoTest\] FAIL" "$LOG_FILE"; then
   exit 1
 fi
 
-if ! grep -q "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" "$LOG_FILE" || ! grep -q "TFA-23-third-crash-stays-dom" "$LOG_FILE"; then
-  echo "Missing TFA-24 or TFA-23 result; the test may not have executed to completion" >&2
+if ! grep -q "TFA-24-window-focus-preserves-scroll-and-skips-force-fit" "$LOG_FILE" || ! grep -q "TFA-23-third-crash-stays-dom" "$LOG_FILE" || ! grep -q "TFA-27-unfocused-any-event-hover-gating-and-win-conpty-wiring" "$LOG_FILE"; then
+  echo "Missing TFA-23, TFA-24, or TFA-27 result; the test may not have executed to completion" >&2
   tail -n 40 "$LOG_FILE" >&2
   exit 1
 fi

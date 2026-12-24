@@ -42,6 +42,10 @@ const traceDependencies = {
 }
 const legacy = loadRendererModule('../../src/themes/terminal-themes.ts', {})
 const resizeScheduler = loadRendererModule('../../src/terminal/terminal-resize-scheduler.ts', {})
+const wheelDiagnostic = loadRendererModule('../../src/terminal/terminal-wheel-diagnostic.ts', {})
+const mouseHoverGate = loadRendererModule('../../src/terminal/terminal-mouse-hover-gate.ts', {})
+const terminalHiddenTrim = loadRendererModule('../../electron/shared/terminal-hidden-trim.ts', {})
+const releaseDebugGates = loadRendererModule('../../electron/shared/release-debug-gates.ts', {})
 const windowStub = {
   setInterval: () => 0,
   electronAPI: {
@@ -59,11 +63,19 @@ const terminals = loadRendererModule('../../src/terminal/terminal-session-manage
   '../components/Terminal/oscCwdAddon': { installOscCwdAddon() {} }, '../themes/terminal-themes': legacy,
   '../utils/externalLink': {}, '../utils/perf-monitor': {}, './input-priority-lane': {},
   './terminal-output-scheduler': { TerminalOutputScheduler: class { registerTarget() {} } },
-  './terminal-renderer-lifecycle': { createTerminalRendererPolicy: () => ({}), TerminalRendererLifecycle: class {} },
+  './terminal-renderer-lifecycle': {
+    createTerminalRendererPolicy: () => ({}),
+    TerminalRendererLifecycle: class {}
+  },
   './terminal-input-adapter': { TerminalInputAdapter: class {} },
   './terminal-renderer-surface-policy': {},
   './terminal-resize-scheduler': resizeScheduler,
-  './terminal-standards': terminalStandards, ...traceDependencies
+  './terminal-wheel-diagnostic': wheelDiagnostic,
+  './terminal-mouse-hover-gate': mouseHoverGate,
+  './terminal-standards': terminalStandards,
+  '../../electron/shared/terminal-hidden-trim.ts': terminalHiddenTrim,
+  '../../electron/shared/release-debug-gates': releaseDebugGates,
+  ...traceDependencies
 }, { window: windowStub, navigator: { userAgent: 'Node unit test' } })
 const definitions = []
 const editorAdapter = loadRendererModule('../../src/themes/editor-theme.ts', {
