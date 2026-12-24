@@ -190,3 +190,10 @@ test('classify: ssh keepalive drop → timeout', () => {
 test('classify: a plain connect timeout stays network (the remote was never reached)', () => {
   assert.equal(classifyFetchFailure('ssh: connect to host example.com port 22: Connection timed out'), 'network')
 })
+
+test('classify: Git safe.directory dubious ownership → dubious-ownership (not other)', () => {
+  assert.equal(
+    classifyFetchFailure("fatal: detected dubious ownership in repository at 'Z:/code/repo'\nTo add an exception for this directory, call:\n\tgit config --global --add safe.directory Z:/code/repo"),
+    'dubious-ownership'
+  )
+})

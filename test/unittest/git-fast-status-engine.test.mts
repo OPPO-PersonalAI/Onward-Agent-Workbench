@@ -23,6 +23,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   utimesSync,
@@ -37,6 +38,7 @@ import {
   assembleParsedStatus,
   classifyContentHashHazard,
   computeGitBlobSha1,
+  isIndexMtimeRacy,
   toRepoRelativeHintPath
 } from '../../electron/main/git-fast-status-engine.ts'
 import {
@@ -1233,6 +1235,114 @@ test('FSE-U14: overlapping computeStatus + clear/disposeAll never resurrects bas
     await inFlight2
     assert.equal(engine.getStats().baselineCount, 0, 'disposed baseline must not be resurrected')
     assert.equal(engine.getStats().aheadBehindCacheSize, 0, 'disposed ahead/behind cache must not be resurrected')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('FSE-U15: isIndexMtimeRacy guards local racy window and handles sustained SMB future clock skew cleanly', () => {
+  // Normal local clock: [0, 2000) is racy, >= 2000 is non-racy.
+  assert.equal(isIndexMtimeRacy(13_001, 15_000, 2_000, 10_000), true)
+  assert.equal(isIndexMtimeRacy(13_000, 15_000, 2_000, 10_000), false)
+
+  // Near-zero future skew (-1000 ms, |delta| < 2000) stays conservatively racy.
+  assert.equal(isIndexMtimeRacy(16_000, 15_000, 2_000, 10_000), true)
+
+  // Sustained SMB future clock skew (+10 s ahead):
+  //   - within 2 s of CLI anchor -> still racy
+  //   - >= 2 s after CLI anchor -> non-racy so ts-fast is not permanently defeated
+  assert.equal(isIndexMtimeRacy(25_000, 11_500, 2_000, 10_000), true)
+  assert.equal(isIndexMtimeRacy(25_000, 12_000, 2_000, 10_000), false)
+  assert.equal(isIndexMtimeRacy(25_000, 15_000, 2_000, 10_000), false)
+})
+
+test('FSE-U16: win32 SMB repos match whole-second mtime + size (Option A1 checkstat=minimal parity) without sub-second nsec churn', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'onward-fse-u16-'))
+  try {
+    const { repoRoot, gitDir } = initRepo(join(base, 'repo'))
+    // Unset local `core.autocrlf` so win32's hash-hazard guard triggers CLI fallback
+    // whenever `isStatCleanNonRacy` returns false — proving whether the stat-clean
+    // shortcut itself matched without reading file bytes.
+    runGitSync(repoRoot, ['config', '--unset', 'core.autocrlf'])
+    ageIndexAndFilesPastRacyWindow(repoRoot, ['a.txt', 'src/b.txt'])
+
+    const diskStat = statSync(join(repoRoot, 'a.txt'), { bigint: true })
+    const diskMtimeSec = Number(diskStat.mtimeNs / 1_000_000_000n) >>> 0
+    const diskMtimeNsec = Number(diskStat.mtimeNs % 1_000_000_000n) >>> 0
+    // Linux ext4 1ns precision differing from Windows FILETIME 100ns quantization.
+    const linuxMtimeNsec = diskMtimeNsec === 452_662_943 ? 452_662_944 : 452_662_943
+
+    // 1. win32 + SMB repo -> whole-second mtimeSec + size match stays 0-spawn `ts-fast`.
+    let smbCliSpawns = 0
+    const smbEngine = new GitFastStatusEngine({
+      platform: 'win32',
+      isSmbRepo: () => true,
+      runCliStatus: async (root) => {
+        smbCliSpawns += 1
+        return await runCliStatusRaw(root)
+      }
+    })
+    const smbAnchor = await smbEngine.computeStatus({
+      cwd: repoRoot,
+      repoRoot,
+      gitDir,
+      trigger: 'attach'
+    })
+    assert.equal(smbAnchor.parsed.status, 'clean')
+    const smbBaseline = smbEngine.getBaseline(repoRoot)
+    assert.ok(smbBaseline)
+    const smbEntryA = smbBaseline.trackedEntries.get('a.txt')
+    assert.ok(smbEntryA)
+    smbBaseline.trackedEntries.set('a.txt', {
+      ...smbEntryA,
+      mtimeSec: diskMtimeSec,
+      mtimeNsec: linuxMtimeNsec
+    })
+    const smbSpawnsAfterAttach = smbCliSpawns
+    const smbRes = await smbEngine.computeStatus({
+      cwd: repoRoot,
+      repoRoot,
+      gitDir,
+      trigger: 'watcher',
+      changedPathsHint: ['a.txt']
+    })
+    assert.equal(smbRes.engine, 'ts-fast')
+    assert.equal(smbRes.spawned, false)
+    assert.equal(smbRes.parsed.status, 'clean')
+    assert.equal(smbCliSpawns, smbSpawnsAfterAttach)
+
+    // 2. win32 + local NTFS repo (`isSmbRepo: false`) -> sub-second nsec mismatch
+    //    still misses stat-clean shortcut and delegates conservatively to CLI.
+    let localCliSpawns = 0
+    const localEngine = new GitFastStatusEngine({
+      platform: 'win32',
+      isSmbRepo: () => false,
+      runCliStatus: async (root) => {
+        localCliSpawns += 1
+        return await runCliStatusRaw(root)
+      }
+    })
+    await localEngine.computeStatus({ cwd: repoRoot, repoRoot, gitDir, trigger: 'attach' })
+    const localBaseline = localEngine.getBaseline(repoRoot)
+    assert.ok(localBaseline)
+    const localEntryA = localBaseline.trackedEntries.get('a.txt')
+    assert.ok(localEntryA)
+    localBaseline.trackedEntries.set('a.txt', {
+      ...localEntryA,
+      mtimeSec: diskMtimeSec,
+      mtimeNsec: linuxMtimeNsec
+    })
+    const localSpawnsAfterAttach = localCliSpawns
+    const localRes = await localEngine.computeStatus({
+      cwd: repoRoot,
+      repoRoot,
+      gitDir,
+      trigger: 'watcher',
+      changedPathsHint: ['a.txt']
+    })
+    assert.equal(localRes.engine, 'cli-fallback')
+    assert.equal(localRes.spawned, true)
+    assert.equal(localCliSpawns, localSpawnsAfterAttach + 1)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

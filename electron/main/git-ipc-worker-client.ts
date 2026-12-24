@@ -29,6 +29,7 @@ import type {
   GitHistoryFileContentOptions,
   GitHistoryFileContentResult,
   GitHistoryResult,
+  GitSafeDirectoryTrustResult,
   GitSubmoduleInfo
 } from './git-utils'
 import {
@@ -54,6 +55,7 @@ type GitIpcWorkerMethod =
   | 'discardFile'
   | 'getSubmodules'
   | 'updateIndexContent'
+  | 'trustSafeDirectory'
   | 'warmDiffCache'
   | 'inspectListCacheStats'
   | 'poisonRepoProbeForAutotest'
@@ -294,6 +296,15 @@ class GitIpcWorkerClient {
     })
   }
 
+  trustSafeDirectory(target: string): Promise<GitSafeDirectoryTrustResult> {
+    return this.enqueueWorkerTask<GitSafeDirectoryTrustResult>('trustSafeDirectory', { target }, {
+      priority: 'high',
+      repoKey: null,
+      repoConcurrencyLimit: 1,
+      label: 'worker git trust safe.directory'
+    })
+  }
+
   warmDiffCache(
     cwd: string,
     presuppliedRootStatus?: { files: GitFileStatus[]; capturedAt: number }
@@ -341,10 +352,15 @@ class GitIpcWorkerClient {
    * Defensive: if the worker hasn't been spawned yet, there is nothing to
    * invalidate (the next `getDiff` call will start fresh anyway).
    */
-  invalidateDiffCache(cwd: string, reason: string): void {
+  invalidateDiffCache(cwd: string, reason: string, options?: { refsChanged?: boolean }): void {
     if (!this.worker) return
     try {
-      this.worker.postMessage({ event: 'invalidate-diff-cache', cwd, reason })
+      this.worker.postMessage({
+        event: 'invalidate-diff-cache',
+        cwd,
+        reason,
+        ...(options?.refsChanged ? { refsChanged: true } : {})
+      })
     } catch {
       // Worker may have just exited / been replaced; the next getDiff will
       // re-spawn with a fresh cache.
@@ -357,9 +373,36 @@ class GitIpcWorkerClient {
       clearTimeout(pending.timer)
       this.pending.delete(id)
     }
-    if (this.worker) {
-      this.worker.terminate().catch(() => {})
-      this.worker = null
+    const worker = this.worker
+    this.worker = null
+    if (worker) {
+      let terminated = false
+      const terminateNow = () => {
+        if (terminated) return
+        terminated = true
+        clearTimeout(graceTimer)
+        worker.terminate().catch(() => {})
+      }
+      const graceTimer = setTimeout(terminateNow, 150)
+      graceTimer.unref?.()
+      worker.once('exit', () => {
+        terminated = true
+        clearTimeout(graceTimer)
+      })
+      worker.on('message', (message: unknown) => {
+        if (
+          message &&
+          typeof message === 'object' &&
+          (message as { event?: unknown }).event === 'shutdown-ack'
+        ) {
+          terminateNow()
+        }
+      })
+      try {
+        worker.postMessage({ event: 'shutdown' })
+      } catch {
+        terminateNow()
+      }
     }
   }
 
@@ -421,6 +464,13 @@ class GitIpcWorkerClient {
           tid: WORKER_TID.GIT_IPC,
           threadName: 'git-ipc-worker'
         })
+        return
+      }
+      if (
+        message &&
+        typeof message === 'object' &&
+        (message as { event?: unknown }).event === 'shutdown-ack'
+      ) {
         return
       }
       this.handleMessage(message as WorkerResponse)

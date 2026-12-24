@@ -198,6 +198,8 @@ export interface StatusComputeResult {
   /** Optional per-file staged index blob OIDs matching `CanonicalStatusFingerprintInput.stagedOids`. */
   stagedOids?: ReadonlyMap<string, string>
   capabilities?: RepoCapabilities
+  /** True when pure-FS refs inspection failed specifically because `.git/HEAD` was unreadable or invalid. */
+  invalidHeadDetected?: boolean
 }
 
 /** Pluggable status engine contract implemented by Phase 4A and future Phase 4B. */

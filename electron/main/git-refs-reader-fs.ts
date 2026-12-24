@@ -890,9 +890,9 @@ export function resolveCommonDirPath(
   }
 
   const normGitDir = trimmedGitDir.replace(/\\/g, '/')
-  const resolved = isAbsolute(trimmedRaw)
+  const resolved = posix.isAbsolute(trimmedRaw)
     ? posix.normalize(trimmedRaw)
-    : resolve(normGitDir, trimmedRaw)
+    : posix.resolve(normGitDir, trimmedRaw)
   return resolved.replace(/\\/g, '/').replace(/\/+$/, '')
 }
 

@@ -36,7 +36,7 @@ import { buildGitStatusPorcelainArgs } from './git-status-args'
 // Static circular import (git-cat-file-batch imports getReadonlyExecEnv back):
 // safe because both sides access the imported symbol only inside function
 // bodies, never at module-eval time (lesson #15).
-import { gitCatFileBatch, isMutableIndexRef } from './git-cat-file-batch'
+import { gitCatFileBatch, isHeadObjectRef, isMutableIndexRef } from './git-cat-file-batch'
 import {
   GIT_LARGE_FILE_CONFIRM_SIZE,
   gitLargeFileReadMaxBuffer,
@@ -59,6 +59,55 @@ import {
 } from './git-repository-snapshot-service'
 import { resolveExistingTerminalCwd } from './terminal-cwd-validation'
 import { resolveGitRepoMetaFastPath } from './git-bypass-fastpath'
+import {
+  buildDubiousOwnershipInfo,
+  buildHardenedReadOnlyGitArgs,
+  buildPreappliedDubiousReadOnlyArgs,
+  detectUnreachableGitAlternatesError,
+  DubiousOwnershipFallbackTracker,
+  extractDubiousOwnershipPath,
+  extractLeadingGitCPath,
+  formatGitExecError,
+  formatGitSafeDirectoryValue,
+  isDubiousOwnershipError,
+  isGitDiffNotARepoError,
+  isGitExecTimeoutError,
+  isHeadRevisionUnresolvableError,
+  isInvalidHeadObjectError,
+  isReadOnlyDiffGitSubcommand,
+  isReadOnlyGitSubcommand,
+  isSafeDirectoryWildcardTarget,
+  stripGitSafeDirectoryPrefix,
+  validateSafeDirectoryTrustTarget,
+  type GitDubiousOwnershipInfo,
+  type GitSafeDirectoryTrustResult
+} from '../shared/git-safe-directory'
+import {
+  applyWindowsSmbReadOnlyWorktreeArgs,
+  GIT_STATUS_LARGE_REMOTE_TIMEOUT_MS,
+  inspectUnreachableGitAlternatesFs,
+  isRemoteNetworkPath,
+  preserveWindowsMappedDrivePrefix,
+  resolveGitStatusStrategyForRepo,
+  resolveWindowsSmbUncPath
+} from './git-smb-compat'
+import {
+  getWindowsSmbRepoCrossLinkfileExcludes,
+  resolveWindowsSmbRepoLinkfileTarget
+} from './git-smb-repo-linkfile'
+import { appendGitStatusExcludePathspecs } from '../shared/repo-manifest-linkfile'
+import { planWorktreeFingerprintStats } from '../shared/git-change-fingerprint-policy'
+import {
+  assembleSingleRepoDiffFiles,
+  classifyRepoDiffFailures,
+  classifyStagedHeadInvalidError,
+  cloneSingleRepoDiffOutcome,
+  shouldKeepSubmoduleEntry,
+  shouldSkipStagedDiffNumstat
+} from './git-diff-outcome'
+import { readGitRefsFs } from './git-refs-reader-fs'
+
+export type { GitDubiousOwnershipInfo, GitSafeDirectoryTrustResult }
 
 const PDF_EXT = '.pdf'
 const EPUB_EXT = '.epub'
@@ -136,6 +185,90 @@ function normalizeGitPath(pathValue: string | null | undefined): string | null {
   return pathValue.replace(/\\/g, '/')
 }
 
+// Tracks repo roots that recently required hardened read-only safe.directory
+// retry so Diff/History responses can surface a non-blocking one-click Trust
+// banner. Dual-keyed across BOTH the Git-reported root (often UNC on mapped
+// Windows drives) and caller aliases (`Z:/...`), bounded to 256 entries, and
+// cleared automatically once a plain git command succeeds or trust is added.
+const MAX_DUBIOUS_FALLBACK_ROOTS = 256
+const dubiousOwnershipFallbackTracker = new DubiousOwnershipFallbackTracker({
+  maxEntries: MAX_DUBIOUS_FALLBACK_ROOTS
+})
+
+function recordDubiousOwnershipFallback(
+  rawRoot: string,
+  aliases: readonly (string | null | undefined)[] = []
+): void {
+  dubiousOwnershipFallbackTracker.record(rawRoot, [
+    ...aliases,
+    resolveWindowsSmbUncPath(rawRoot)
+  ])
+}
+
+function clearDubiousOwnershipFallback(rawRootOrTarget?: string): void {
+  if (!rawRootOrTarget) {
+    dubiousOwnershipFallbackTracker.clearByTarget()
+    return
+  }
+  dubiousOwnershipFallbackTracker.clearByTarget(rawRootOrTarget, [
+    resolveWindowsSmbUncPath(rawRootOrTarget)
+  ])
+}
+
+function getDubiousOwnershipFallbackRoot(repoRoot: string): string | null {
+  return dubiousOwnershipFallbackTracker.get(repoRoot, [
+    resolveWindowsSmbUncPath(repoRoot)
+  ])
+}
+
+/**
+ * Lookup bridge for `git-cat-file-batch.ts`: returns the known canonical
+ * dubious-ownership root for `repoRoot` (exact or ancestor across mapped drive
+ * and UNC identities) so batch spawns can pre-apply scoped read-only overrides.
+ */
+export function lookupKnownDubiousOwnershipRoot(
+  repoRoot: string,
+  uncPath?: string | null
+): string | null {
+  return dubiousOwnershipFallbackTracker.findForPath(repoRoot, [
+    uncPath ?? resolveWindowsSmbUncPath(repoRoot)
+  ])
+}
+
+/**
+ * Notification bridge for `git-cat-file-batch.ts`: records a repo that hit
+ * dubious ownership on batch spawn so Diff/History banners stay consistent.
+ */
+export function notifyDubiousOwnershipFallback(
+  rawRoot: string,
+  aliases: readonly (string | null | undefined)[] = []
+): void {
+  recordDubiousOwnershipFallback(rawRoot, aliases)
+}
+
+function buildGitDubiousOwnershipInfo(
+  repoRoot: string,
+  readOnlyFallback: boolean
+): GitDubiousOwnershipInfo {
+  return buildDubiousOwnershipInfo(
+    repoRoot,
+    readOnlyFallback,
+    process.platform,
+    resolveWindowsSmbUncPath(repoRoot)
+  )
+}
+
+function annotateExecTimeoutError(error: unknown, timeoutMs: number | undefined): void {
+  if (!timeoutMs || timeoutMs <= 0) return
+  if (!error || typeof error !== 'object') return
+  if (!isGitExecTimeoutError(error)) return
+  try {
+    ;(error as { timeoutMs?: number }).timeoutMs = timeoutMs
+  } catch {
+    // Non-extensible error object; formatGitError still falls back to EXEC_TIMEOUT.
+  }
+}
+
 async function execAsync(command: string, options?: Parameters<typeof rawExecAsync>[1], meta: GitTaskMeta = {}): Promise<ExecResult> {
   return gitRuntimeManager.enqueueTask(
     {
@@ -176,28 +309,171 @@ export async function execFileAsync(
     },
     async () => {
       const startMs = Date.now()
+      const effectiveCwd = normalizeExecCwd(options?.cwd) ?? repoKey
+      const dashCPath = isGit ? extractLeadingGitCPath(args) : null
+      const gitTargetPath = dashCPath || effectiveCwd
+      // Option A1: on win32 SMB/UNC-backed repos, inject `core.checkstat=minimal`
+      // and `core.filemode=false` on strictly read-only worktree commands so
+      // Linux-vs-SMB stat drift never triggers 45s full-tree rehash timeouts
+      // or thousands of false-positive mode diffs.
+      const smbCompat = isGit
+        ? applyWindowsSmbReadOnlyWorktreeArgs(args, effectiveCwd)
+        : { args, applied: false, uncPath: null }
+      const execArgs = smbCompat.args
+      const subcommand = isGit ? extractGitSubcommand(execArgs) : null
+      const isReadOnlyGit = isGit && isReadOnlyGitSubcommand(execArgs)
+      const isReadOnlyDiff = isGit && isReadOnlyDiffGitSubcommand(execArgs)
+      // P2-5 fix: resolve `gitTargetUnc` for ALL read-only git subcommands
+      // (`log`, `rev-parse`, `cat-file`, `ls-files`, `ls-tree`, `rev-list`,
+      // `diff*`, etc.) so dual-key dubious-ownership lookup & retries bridge
+      // mapped drives (`Z:/...`) and UNC (`//server/share/...`) uniformly.
+      const gitTargetUnc = isReadOnlyGit && gitTargetPath
+        ? (smbCompat.uncPath ?? resolveWindowsSmbUncPath(gitTargetPath))
+        : smbCompat.uncPath
+      // Bug 1 + C01/C06: pre-apply scoped hardened read-only overrides for
+      // secondary read-only subcommands (`diff*`, `log`, `rev-list`, `show`,
+      // `ls-files`, `ls-tree`, `cat-file`, etc.) when the repo (or an ancestor)
+      // is already recorded in `dubiousOwnershipFallbackTracker`. Primary
+      // probes (`status`, `rev-parse`) intentionally bypass pre-application so
+      // external CLI trust clears the Dubious Ownership banner promptly.
+      const preappliedReadOnly = isReadOnlyGit
+        ? buildPreappliedDubiousReadOnlyArgs(
+            dubiousOwnershipFallbackTracker,
+            execArgs,
+            [gitTargetPath, repoKey, effectiveCwd, gitTargetUnc]
+          )
+        : { args: execArgs, preappliedRoot: null }
+      const initialExecArgs = preappliedReadOnly.args
       const basePayload: Record<string, unknown> = isGit
-        ? { subcommand: extractGitSubcommand(args) }
+        ? { subcommand }
         : { binary, firstArg: args[0] ?? null }
       basePayload.repoKey = repoKey ?? null
       basePayload.kind = meta.kind || 'git'
       basePayload.priority = meta.priority || 'normal'
-      basePayload.argsLen = args.length
+      basePayload.argsLen = initialExecArgs.length
+      if (smbCompat.applied) {
+        basePayload.smbWorktreeCompat = true
+      }
       const eventName = isGit ? PERF_TRACE_EVENT.MAIN_GIT_EXEC : PERF_TRACE_EVENT.MAIN_PROC_EXEC
       try {
-        const result = await rawExecFileAsync(file, args, options)
+        const result = await rawExecFileAsync(file, initialExecArgs, options)
+        // If a plain read-only git command succeeded without needing fallback
+        // (e.g. user trusted the repo externally via CLI), drop the banner flag.
+        // Never clear when hardened `safe.directory` was pre-applied.
+        const clearTarget = gitTargetPath || repoKey
+        if (
+          isGit &&
+          !preappliedReadOnly.preappliedRoot &&
+          clearTarget &&
+          subcommand &&
+          subcommand !== 'config' &&
+          isReadOnlyGitSubcommand(args)
+        ) {
+          clearDubiousOwnershipFallback(clearTarget)
+        }
         performanceTrace.record(eventName, {
           ...basePayload,
           durationMs: Date.now() - startMs,
-          ok: true
+          ok: true,
+          ...(preappliedReadOnly.preappliedRoot ? { dubiousOwnershipPreapplied: true } : {})
         })
         return result
       } catch (error) {
+        annotateExecTimeoutError(error, options?.timeout)
+        // Option 1C: when a strictly read-only git subcommand fails with
+        // Git's `detected dubious ownership` (common on Windows mapped SMB
+        // drives), retry ONCE with hardened read-only overrides scoped to the
+        // exact repo root (`core.fsmonitor=false`, `diff.external=`). Mutating
+        // and network commands are NEVER retried here.
+        let retryTargetRoot: string | null = null
+        let viaDiffProbe = false
+        if (isGit && isDubiousOwnershipError(error) && isReadOnlyGitSubcommand(execArgs)) {
+          retryTargetRoot = extractDubiousOwnershipPath(error) || gitTargetUnc || gitTargetPath || repoKey || effectiveCwd || ''
+        } else if (isReadOnlyDiff && isGitDiffNotARepoError(error, execArgs)) {
+          // Cold-start Bug 1 fallback (or nested untrusted repo under a known
+          // parent): probe with strictly read-only `rev-parse --show-toplevel`
+          // to verify whether exit 129 was caused by dubious ownership rather
+          // than a genuinely non-repo directory.
+          const probeArgs = dashCPath
+            ? ['-C', dashCPath, 'rev-parse', '--show-toplevel']
+            : ['rev-parse', '--show-toplevel']
+          try {
+            await rawExecFileAsync(file, probeArgs, {
+              ...options,
+              maxBuffer: 64 * 1024
+            })
+          } catch (probeError) {
+            if (isDubiousOwnershipError(probeError)) {
+              viaDiffProbe = true
+              retryTargetRoot =
+                extractDubiousOwnershipPath(probeError) ||
+                gitTargetUnc ||
+                gitTargetPath ||
+                repoKey ||
+                effectiveCwd ||
+                ''
+            }
+          }
+        }
+        if (retryTargetRoot) {
+          let hardenedArgs: string[] | null = null
+          try {
+            hardenedArgs = buildHardenedReadOnlyGitArgs(retryTargetRoot, execArgs)
+          } catch {
+            hardenedArgs = null
+          }
+          if (hardenedArgs) {
+            try {
+              const retryResult = await rawExecFileAsync(file, hardenedArgs, options)
+              recordDubiousOwnershipFallback(retryTargetRoot, [
+                gitTargetPath,
+                repoKey,
+                effectiveCwd,
+                gitTargetUnc
+              ])
+              performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_DUBIOUS_OWNERSHIP_FALLBACK, {
+                subcommand,
+                repoRoot: retryTargetRoot.slice(0, 512),
+                ok: true,
+                ...(viaDiffProbe ? { viaDiffProbe: true } : {})
+              })
+              performanceTrace.record(eventName, {
+                ...basePayload,
+                durationMs: Date.now() - startMs,
+                ok: true,
+                dubiousOwnershipRetry: true,
+                ...(viaDiffProbe ? { dubiousOwnershipDiffProbe: true } : {})
+              })
+              return retryResult
+            } catch (retryError) {
+              annotateExecTimeoutError(retryError, options?.timeout)
+              performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_DUBIOUS_OWNERSHIP_FALLBACK, {
+                subcommand,
+                repoRoot: retryTargetRoot.slice(0, 512),
+                ok: false,
+                ...(viaDiffProbe ? { viaDiffProbe: true } : {})
+              })
+              const retryErr = retryError as NodeJS.ErrnoException & { code?: string | number }
+              performanceTrace.record(eventName, {
+                ...basePayload,
+                durationMs: Date.now() - startMs,
+                ok: false,
+                dubiousOwnershipRetry: true,
+                ...(viaDiffProbe ? { dubiousOwnershipDiffProbe: true } : {}),
+                ...(isGitExecTimeoutError(retryError) ? { timedOut: true } : {}),
+                exitCode: typeof retryErr?.code === 'number' ? retryErr.code : null,
+                errCode: typeof retryErr?.code === 'string' ? retryErr.code : null
+              })
+              throw retryError
+            }
+          }
+        }
         const err = error as NodeJS.ErrnoException & { code?: string | number }
         performanceTrace.record(eventName, {
           ...basePayload,
           durationMs: Date.now() - startMs,
           ok: false,
+          ...(isGitExecTimeoutError(error) ? { timedOut: true } : {}),
           exitCode: typeof err?.code === 'number' ? err.code : null,
           errCode: typeof err?.code === 'string' ? err.code : null
         })
@@ -272,6 +548,11 @@ export interface GitDiffResult {
    * must show a "Git timed out here" state with a retry, NOT "not a repo".
    */
   repoProbe?: RepoProbeState
+  /** Set when read-only dubious-ownership fallback was used or a dubious-ownership error occurred. */
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  /** Set when a Linux-host `.git/objects/info/alternates` path is unreachable on Windows. */
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitDiffLoadOptions {
@@ -321,6 +602,11 @@ export interface GitHistoryResult {
   error?: string
   /** Probe outcome behind a failed load (RC-2 fix) — see GitDiffResult. */
   repoProbe?: RepoProbeState
+  /** Set when read-only dubious-ownership fallback was used or a dubious-ownership error occurred. */
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  /** Set when a Linux-host `.git/objects/info/alternates` path is unreachable on Windows. */
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFile {
@@ -353,6 +639,10 @@ export interface GitHistoryDiffResult {
   patch: string
   files: GitHistoryFile[]
   error?: string
+  repoProbe?: RepoProbeState
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFileContentOptions {
@@ -424,6 +714,14 @@ export interface GitFileContentResult {
   largeFileSizeBytes?: number
   largeFileThresholdBytes?: number
   cacheInfo?: GitDiffContentCacheInfo
+  /** True when the selected path is a directory entry rather than a regular file. */
+  isDirectory?: boolean
+  repoProbe?: RepoProbeState
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
+  /** True when `HEAD:` failed due to transient remote SMB `.git/HEAD` cache split-brain. */
+  staleHeadSplitBrain?: boolean
   error?: string
 }
 
@@ -438,11 +736,15 @@ export interface GitFileActionResult {
   success: boolean
   filename: string
   error?: string
+  /** Set when a mutating Git command was blocked by Git safe.directory dubious ownership. */
+  dubiousOwnership?: GitDubiousOwnershipInfo
 }
 
 // Timeout for command execution (milliseconds)
 export const EXEC_TIMEOUT = 10000
 export const MAX_DIFF_OUTPUT = 10 * 1024 * 1024 // 10MB
+const MAX_LS_FILES_OUTPUT = 64 * 1024 * 1024 // 64MB (P2-2: 75k+ file repos)
+const REMOTE_EXEC_TIMEOUT = 20000 // 20s for non-status read-only commands on remote shares
 
 // Short TTL + in-flight reuse: avoid frequent forks (lsof/git) causing CPU spikes and cwd read failures.
 const TERMINAL_CWD_CACHE_TTL = 1200
@@ -483,8 +785,8 @@ const gitMetaInFlight = new Map<string, Promise<GitRepoMeta>>()
 // to the snapshot service (which owns its own cache).
 const SUBMODULE_CACHE_TTL = 5000
 const superprojectCache = new Map<string, { value: string | null; at: number }>()
-const singleRepoDiffCache = new Map<string, { value: { files: GitFileStatus[]; error?: string }; at: number }>()
-const singleRepoDiffInFlight = new Map<string, Promise<{ files: GitFileStatus[]; error?: string }>>()
+const singleRepoDiffCache = new Map<string, { value: { files: GitFileStatus[]; error?: string; timedOut?: boolean }; at: number }>()
+const singleRepoDiffInFlight = new Map<string, Promise<{ files: GitFileStatus[]; error?: string; timedOut?: boolean }>>()
 const singleRepoDiffInFlightTokens = new Map<string, symbol>()
 let gitDiffRequestCacheController: GitDiffRequestCacheController<GitDiffResult> | null = null
 
@@ -505,7 +807,11 @@ let gitDiffRequestCacheController: GitDiffRequestCacheController<GitDiffResult> 
  * `gitIpcWorkerClient.invalidateDiffCache`, and the worker entry calls
  * this function on its own copies.
  */
-export function invalidateGitDiffCache(cwd: string, reason: string): number {
+export function invalidateGitDiffCache(
+  cwd: string,
+  reason: string,
+  options?: { refsChanged?: boolean }
+): number {
   const normalized = resolve(cwd)
   // Mutation-grade invalidations fence warm-status reuse: a presupplied
   // status captured at or before this moment must not seed a re-warm (see
@@ -522,6 +828,16 @@ export function invalidateGitDiffCache(cwd: string, reason: string): number {
     }
   }
   clearSingleRepoDiffCache(normalized)
+  // On remote network drives (SMB/UNC/NFS/SSHFS), recycle persistent
+  // `cat-file --batch` daemons whenever refs/HEAD moved or an explicit
+  // refresh/recovery invalidation fires so stale daemons never pin handles or
+  // serve pre-commit HEAD views after remote-host commits.
+  if (
+    (options?.refsChanged || reason === 'manual' || reason === 'force' || reason === 'watcher-error') &&
+    isRemoteNetworkPath(normalized)
+  ) {
+    gitCatFileBatch.disposeForRepo(normalized)
+  }
   // Structural snapshot invalidation is reason-aware: content-churn
   // reasons ('mirror'/'watcher') only arm the snapshot's revalidate flag —
   // its per-get structural stat token owns freshness — so an agent-churned
@@ -548,6 +864,7 @@ export function invalidateGitDiffCache(cwd: string, reason: string): number {
  */
 const DIFF_MUTATION_STAMP_CAP = 64
 const lastDiffMutationInvalidateAt = new Map<string, number>()
+let lastGlobalDiffMutationInvalidateAt = 0
 function stampDiffMutationInvalidation(normalizedCwd: string): void {
   lastDiffMutationInvalidateAt.delete(normalizedCwd)
   lastDiffMutationInvalidateAt.set(normalizedCwd, Date.now())
@@ -555,6 +872,13 @@ function stampDiffMutationInvalidation(normalizedCwd: string): void {
     const oldest = lastDiffMutationInvalidateAt.keys().next().value
     if (oldest === undefined) break
     lastDiffMutationInvalidateAt.delete(oldest)
+  }
+}
+function stampAllDiffMutationInvalidations(): void {
+  const now = Date.now()
+  lastGlobalDiffMutationInvalidateAt = now
+  for (const key of Array.from(lastDiffMutationInvalidateAt.keys())) {
+    lastDiffMutationInvalidateAt.set(key, now)
   }
 }
 
@@ -565,8 +889,8 @@ let gitDiffCacheInvalidatorWired = false
 function wireGitDiffCacheInvalidatorOnce(): void {
   if (gitDiffCacheInvalidatorWired) return
   gitDiffCacheInvalidatorWired = true
-  gitDiffCacheInvalidator.addListener((cwd, reason) => {
-    invalidateGitDiffCache(cwd, reason)
+  gitDiffCacheInvalidator.addListener((cwd, reason, detail) => {
+    invalidateGitDiffCache(cwd, reason, { refsChanged: detail?.refsChanged })
   })
 }
 
@@ -628,17 +952,61 @@ async function isExecutable(filePath: string): Promise<boolean> {
   }
 }
 
-function formatGitError(error: unknown): string {
-  if (!error) return ''
-  const anyError = error as { stderr?: string | Buffer; message?: string }
-  if (anyError.stderr) {
-    const stderrText = typeof anyError.stderr === 'string'
-      ? anyError.stderr
-      : anyError.stderr.toString('utf-8')
-    return stderrText.trim()
+export function formatUnreachableAlternatesErrorMessage(alternatePath: string): string {
+  return `This repository references a remote-host Git alternates object store (${alternatePath}) that is unreachable on this machine.`
+}
+
+async function fastCheckUnreachableAlternates(
+  repoRoot: string,
+  gitDir?: string | null
+): Promise<string | null> {
+  if (process.platform !== 'win32' && !isRemoteNetworkPath(repoRoot)) return null
+  try {
+    const inspected = await inspectUnreachableGitAlternatesFs(gitDir || join(repoRoot, '.git'))
+    if (
+      inspected.hasUnreachablePosixAlternate &&
+      !inspected.hasLocalPacks &&
+      inspected.unreachablePaths.length > 0
+    ) {
+      return inspected.unreachablePaths[0]
+    }
+  } catch {
+    // Pure-FS pre-check is strictly best-effort; fall through to normal git path.
   }
-  if (anyError.message) return anyError.message.trim()
-  return String(error).trim()
+  return null
+}
+
+async function detectUnreachableAlternatesOnError(
+  error: unknown,
+  repoRoot: string,
+  gitDir?: string | null
+): Promise<string | null> {
+  const fromError = detectUnreachableGitAlternatesError(error, process.platform)
+  if (fromError) return fromError.alternatePath
+  if (isGitExecTimeoutError(error) || isDubiousOwnershipError(error)) return null
+  try {
+    const inspected = await inspectUnreachableGitAlternatesFs(gitDir || join(repoRoot, '.git'), {
+      checkLocalExistence: true
+    })
+    if (inspected.hasUnreachablePosixAlternate && inspected.unreachablePaths.length > 0) {
+      return inspected.unreachablePaths[0]
+    }
+  } catch {
+    // Pure-FS classification on error path is strictly best-effort.
+  }
+  return null
+}
+
+function formatGitError(error: unknown): string {
+  const alternates = detectUnreachableGitAlternatesError(error, process.platform)
+  if (alternates) {
+    return formatUnreachableAlternatesErrorMessage(alternates.alternatePath)
+  }
+  return formatGitExecError(error, EXEC_TIMEOUT)
+}
+
+function getEffectiveReadOnlyTimeout(targetPath: string): number {
+  return isRemoteNetworkPath(targetPath) ? REMOTE_EXEC_TIMEOUT : EXEC_TIMEOUT
 }
 
 export async function resolveGitExecutable(): Promise<string | null> {
@@ -708,6 +1076,7 @@ function toGitPath(cwd: string, filename: string): string | null {
 export type GitBranchAndStatus = {
   branch: string | null
   status: TerminalGitStatus
+  repoProbe?: RepoProbeState
 }
 
 function parsePorcelainV2BranchAndStatus(output: string): GitBranchAndStatus {
@@ -970,23 +1339,36 @@ export async function getGitRepoMeta(cwd: string): Promise<GitRepoMeta> {
     // repos, nested subdirs, linked worktrees, submodules, and non-repo dirs
     // directly from `.git` / `gitdir:` / `commondir`, falling back to CLI
     // `git rev-parse` only on env overrides, bare/.git dirs, or FS errors.
-    const { meta: probed } = await resolveGitRepoMetaFastPath({
+    const fastPath = await resolveGitRepoMetaFastPath({
       cwd,
       gitExecutable,
       cliFallback: async () => {
+        const remapped = await resolveWindowsSmbRepoLinkfileTarget(cwd)
+        let effectiveCwd = remapped?.remappedPath ?? cwd
+        // C10a defense-in-depth: never spawn `git -C <file>` (ENOENT) if the
+        // fallback receives a regular file path.
+        try {
+          const st = await stat(effectiveCwd)
+          if (st.isFile()) {
+            effectiveCwd = dirname(effectiveCwd)
+          }
+        } catch {
+          // Proceed and let `git rev-parse` report the real error.
+        }
+        const callerUnc = resolveWindowsSmbUncPath(effectiveCwd)
         try {
           const { stdout } = await execFileAsync(
             gitExecutable,
             ['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir'],
             {
-              cwd,
+              cwd: effectiveCwd,
               timeout: EXEC_TIMEOUT,
               env: getExecEnv()
             },
             {
-              repoKey: cwd,
+              repoKey: effectiveCwd,
               priority: 'high',
-              dedupeKey: `repo:meta:${resolve(cwd)}`,
+              dedupeKey: `repo:meta:${resolve(effectiveCwd)}`,
               label: 'git rev-parse --is-inside-work-tree --show-toplevel --git-dir'
             }
           )
@@ -997,12 +1379,26 @@ export async function getGitRepoMeta(cwd: string): Promise<GitRepoMeta> {
           if (!isRepo) {
             return { gitExecutable, repoRoot: null, gitDir: null, isRepo: false, probeState: 'not-repo' as const }
           }
-          const repoRootRaw = lines[1]?.trim() || cwd
+          const repoRootRaw = lines[1]?.trim() || effectiveCwd
           const rawGitDir = lines[2]?.trim() || null
-          const repoRoot = normalizeGitPath(repoRootRaw) || repoRootRaw
-          const gitDir = rawGitDir
+          const normalizedRepoRoot = normalizeGitPath(repoRootRaw) || repoRootRaw
+          // P1-7 fix: preserve caller's mapped drive letter (`Z:/...`) when CLI
+          // `rev-parse --show-toplevel` returns UNC (`//server/share/...`).
+          const repoRoot = preserveWindowsMappedDrivePrefix(normalizedRepoRoot, effectiveCwd, callerUnc)
+          const resolvedRawGitDir = rawGitDir
             ? (normalizeGitPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(repoRootRaw, rawGitDir)) || rawGitDir)
             : null
+          const gitDir = resolvedRawGitDir
+            ? preserveWindowsMappedDrivePrefix(resolvedRawGitDir, effectiveCwd, callerUnc)
+            : null
+          if (remapped) {
+            performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_SMB_LINKFILE_REMAPPED, {
+              source: 'main-cli',
+              repoRoot: repoRoot.slice(0, 512),
+              projectPath: remapped.linkfile.projectPath,
+              remainingSubpathLen: remapped.remainingSubpath.length
+            })
+          }
           return { gitExecutable, repoRoot, gitDir, isRepo: true, probeState: 'ok' as const }
         } catch (error) {
           // RC-2 fix (2026-07 bundles): a probe KILLED at the EXEC_TIMEOUT budget
@@ -1014,7 +1410,15 @@ export async function getGitRepoMeta(cwd: string): Promise<GitRepoMeta> {
         }
       }
     })
-    return probed
+    if (fastPath.smbLinkfileRemap && fastPath.meta.repoRoot) {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_SMB_LINKFILE_REMAPPED, {
+        source: 'main',
+        repoRoot: fastPath.meta.repoRoot.slice(0, 512),
+        projectPath: fastPath.smbLinkfileRemap.projectPath,
+        remainingSubpathLen: fastPath.smbLinkfileRemap.remainingSubpath.length
+      })
+    }
+    return fastPath.meta
   })()
 
   gitMetaInFlight.set(normalizedCwd, task)
@@ -1096,6 +1500,104 @@ export function clearGitMetaCache(cwd?: string): void {
 }
 
 /**
+ * User-initiated one-click trust: adds a validated `safe.directory` entry to
+ * the user's global Git config (`git config --global --add safe.directory ...`),
+ * clears dubious-ownership fallback flags + caches, and stays idempotent when
+ * the target is already trusted.
+ */
+export async function trustGitSafeDirectory(rawTarget: string): Promise<GitSafeDirectoryTrustResult> {
+  const gitExecutable = await resolveGitExecutable()
+  if (!gitExecutable) {
+    return { success: false, error: 'Git is not installed. Install Git first.' }
+  }
+  const target = validateSafeDirectoryTrustTarget(rawTarget)
+  if (!target) {
+    return { success: false, error: 'Invalid safe.directory target path.' }
+  }
+
+  const scope = isSafeDirectoryWildcardTarget(target) ? 'drive' : 'repo'
+  try {
+    let existingEntries: string[] = []
+    try {
+      const { stdout } = await rawExecFileAsync(
+        gitExecutable,
+        ['config', '--global', '--get-all', 'safe.directory'],
+        { timeout: EXEC_TIMEOUT, env: getExecEnv() }
+      )
+      const text = String(stdout ?? '')
+      existingEntries = text
+        .split(/\r?\n/)
+        .map((line: string) => line.trim())
+        .filter(Boolean)
+    } catch (readErr) {
+      // Exit code 1 means `safe.directory` has no entries in global config yet.
+      const code = (readErr as { code?: string | number } | null)?.code
+      if (code !== 1) {
+        throw readErr
+      }
+    }
+
+    const compareKey = (v: string): string => {
+      const norm = formatGitSafeDirectoryValue(v)
+      return process.platform === 'win32' ? norm.toLowerCase() : norm
+    }
+    const targetKey = compareKey(target)
+    const alreadyTrusted = existingEntries.some((entry) => compareKey(entry) === targetKey)
+
+    if (!alreadyTrusted) {
+      await rawExecFileAsync(
+        gitExecutable,
+        ['config', '--global', '--add', 'safe.directory', target],
+        { timeout: EXEC_TIMEOUT, env: getExecEnv() }
+      )
+    }
+
+    clearDubiousOwnershipFallback(target)
+    clearGitMetaCache()
+    getHistoryListCacheController().clear()
+    getHistoryCommitDiffCacheController().clear()
+    getHistoryFileContentCacheController().clear()
+    if (scope === 'repo') {
+      const strippedTarget = stripGitSafeDirectoryPrefix(target)
+      invalidateGitDiffCache(strippedTarget, 'manual')
+      // P1-3 fix: for UNC targets (`%(prefix)///...`), mapped-drive callers
+      // (`Z:/...`) may hold cached diff/snapshot/warm-stamp entries under the
+      // drive-letter key too, so clear all diff/snapshot caches & fence warms.
+      if (target.startsWith('%(prefix)///')) {
+        getGitDiffRequestCacheController().clear()
+        singleRepoDiffCache.clear()
+        gitRepositorySnapshotService.clearAll()
+        stampAllDiffMutationInvalidations()
+      }
+      gitCatFileBatch.disposeForRepo(target)
+    } else {
+      getGitDiffRequestCacheController().clear()
+      singleRepoDiffCache.clear()
+      gitRepositorySnapshotService.clearAll()
+      stampAllDiffMutationInvalidations()
+      gitCatFileBatch.disposeForRepo(target)
+    }
+
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_TRUST_SAFE_DIRECTORY, {
+      target: target.slice(0, 512),
+      scope,
+      alreadyTrusted,
+      ok: true
+    })
+    return { success: true, target, alreadyTrusted }
+  } catch (error) {
+    const message = formatGitError(error) || String(error)
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_TRUST_SAFE_DIRECTORY, {
+      target: target.slice(0, 512),
+      scope,
+      alreadyTrusted: false,
+      ok: false
+    })
+    return { success: false, target, error: message }
+  }
+}
+
+/**
  * Non-spawning read of the cached repo-meta value for a cwd (RC-2 retry
  * path). Returns whatever is cached regardless of freshness — callers use it
  * to decide whether a force load should evict a timeout-classified entry.
@@ -1166,7 +1668,7 @@ export async function listGitlinkRelPaths(repoRoot: string, gitExecutable: strin
     const { stdout } = await execFileAsync(
       gitExecutable,
       ['ls-files', '-s', '-z'],
-      { cwd: repoRoot, timeout: EXEC_TIMEOUT, env: getExecEnv(), maxBuffer: MAX_DIFF_OUTPUT },
+      { cwd: repoRoot, timeout: getEffectiveReadOnlyTimeout(repoRoot), env: getExecEnv(), maxBuffer: MAX_LS_FILES_OUTPUT },
       {
         repoKey: normalizedRoot,
         priority: 'normal',
@@ -1271,32 +1773,87 @@ export async function getGitBranchAndStatus(
   }
 
   try {
-    const untrackedArg = options.includeUntracked ? '--untracked-files=all' : '--untracked-files=no'
-    const { stdout } = await execFileAsync(
-      meta.gitExecutable || 'git',
-      ['-c', 'core.quotepath=false', 'status', '--porcelain=2', '--branch', untrackedArg],
-      {
-        cwd: meta.repoRoot,
-        timeout: EXEC_TIMEOUT,
-        // Read-only: terminal git-status polling must NOT take .git/index.lock
-        // and rewrite the index, or the GitStateMirror watcher observes the
-        // index write, recomputes, and invalidates the (warmed) Git Diff cache
-        // — a feedback loop that defeats the warm-on-entry fast path.
-        env: getReadonlyExecEnv(),
-        maxBuffer: MAX_DIFF_OUTPUT
-      },
-      {
-        repoKey: meta.repoRoot,
-        repoConcurrencyLimit: 1,
-        priority: options.priority || 'low',
-        dedupeKey: `branch-status:${options.includeUntracked ? 'uall' : 'uno'}:${resolve(meta.repoRoot)}`,
-        label: `git status --porcelain=2 --branch ${untrackedArg}`
+    const [crossRepoExcludes, strategy] = await Promise.all([
+      getWindowsSmbRepoCrossLinkfileExcludes(meta.repoRoot),
+      resolveGitStatusStrategyForRepo({ repoRoot: meta.repoRoot, gitDir: meta.gitDir })
+    ])
+    const untrackedMode = options.includeUntracked ? strategy.untrackedMode : 'no'
+    if (strategy.tier !== 'default') {
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+        repoRoot: meta.repoRoot.slice(0, 512),
+        tier: strategy.tier,
+        untrackedMode,
+        timeoutMs: strategy.timeoutMs,
+        indexSizeBytes: strategy.indexSizeBytes,
+        retriedAfterTimeout: false
+      })
+    }
+    const buildArgs = (mode: 'all' | 'normal' | 'no') =>
+      appendGitStatusExcludePathspecs(
+        ['-c', 'core.quotepath=false', 'status', '--porcelain=2', '--branch', `--untracked-files=${mode}`],
+        crossRepoExcludes
+      )
+    const runStatus = (mode: 'all' | 'normal' | 'no', timeoutMs: number) =>
+      execFileAsync(
+        meta.gitExecutable || 'git',
+        buildArgs(mode),
+        {
+          cwd: meta.repoRoot!,
+          timeout: timeoutMs,
+          // Read-only: terminal git-status polling must NOT take .git/index.lock
+          // and rewrite the index, or the GitStateMirror watcher observes the
+          // index write, recomputes, and invalidates the (warmed) Git Diff cache
+          // — a feedback loop that defeats the warm-on-entry fast path.
+          env: getReadonlyExecEnv(),
+          maxBuffer: MAX_DIFF_OUTPUT
+        },
+        {
+          repoKey: meta.repoRoot!,
+          repoConcurrencyLimit: 1,
+          priority: options.priority || 'low',
+          dedupeKey: `branch-status:u${mode}:${resolve(meta.repoRoot!)}`,
+          label: `git status --porcelain=2 --branch --untracked-files=${mode}`
+        }
+      )
+
+    let stdout: string | Buffer
+    try {
+      ;({ stdout } = await runStatus(untrackedMode, strategy.timeoutMs))
+    } catch (error) {
+      if (isGitExecTimeoutError(error) && strategy.isRemote && untrackedMode === 'all') {
+        const retryTimeoutMs = Math.max(strategy.timeoutMs, GIT_STATUS_LARGE_REMOTE_TIMEOUT_MS)
+        performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+          repoRoot: meta.repoRoot.slice(0, 512),
+          tier: strategy.tier,
+          untrackedMode: 'normal',
+          timeoutMs: retryTimeoutMs,
+          indexSizeBytes: strategy.indexSizeBytes,
+          retriedAfterTimeout: true
+        })
+        ;({ stdout } = await runStatus('normal', retryTimeoutMs))
+      } else {
+        throw error
       }
-    )
+    }
     const output = typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
     return parsePorcelainV2BranchAndStatus(output)
-  } catch {
-    return { branch: null, status: 'unknown' }
+  } catch (error) {
+    const timedOut = isGitExecTimeoutError(error)
+    let fallbackBranch: string | null = null
+    try {
+      const refs = await readGitRefsFs({
+        repoRoot: meta.repoRoot,
+        gitDir: meta.gitDir || join(meta.repoRoot, '.git')
+      })
+      fallbackBranch = refs.branch
+    } catch {
+      // Pure-FS branch read is best-effort on status failure.
+    }
+    return {
+      branch: fallbackBranch,
+      status: 'unknown',
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {})
+    }
   }
 }
 
@@ -1661,12 +2218,15 @@ async function getGitDiffNameStatus(
   staged: boolean,
   meta?: GitTaskMeta
 ): Promise<string> {
-  const args = ['-c', 'core.quotepath=false', 'diff', '--name-status', '-z']
-  if (staged) args.push('--cached')
-  args.push('--')
+  const baseArgs = ['-c', 'core.quotepath=false', 'diff', '--name-status', '-z']
+  if (staged) baseArgs.push('--cached')
+  const crossRepoExcludes = await getWindowsSmbRepoCrossLinkfileExcludes(cwd)
+  const args = crossRepoExcludes.length > 0
+    ? appendGitStatusExcludePathspecs(baseArgs, crossRepoExcludes)
+    : [...baseArgs, '--']
   const { stdout } = await execFileAsync(gitExecutable, args, {
     cwd,
-    timeout: EXEC_TIMEOUT,
+    timeout: getEffectiveReadOnlyTimeout(cwd),
     env: getReadonlyExecEnv(),
     maxBuffer: MAX_DIFF_OUTPUT
   }, meta)
@@ -1677,14 +2237,23 @@ async function getGitDiffNumstat(
   cwd: string,
   gitExecutable: string,
   staged: boolean,
-  meta?: GitTaskMeta
+  meta?: GitTaskMeta,
+  options?: { explicitHead?: boolean }
 ): Promise<string> {
-  const args = ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z']
-  if (staged) args.push('--cached')
-  args.push('--')
+  const baseArgs = ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z']
+  if (staged) {
+    baseArgs.push('--cached')
+    if (options?.explicitHead) {
+      baseArgs.push('HEAD')
+    }
+  }
+  const crossRepoExcludes = await getWindowsSmbRepoCrossLinkfileExcludes(cwd)
+  const args = crossRepoExcludes.length > 0
+    ? appendGitStatusExcludePathspecs(baseArgs, crossRepoExcludes)
+    : [...baseArgs, '--']
   const { stdout } = await execFileAsync(gitExecutable, args, {
     cwd,
-    timeout: EXEC_TIMEOUT,
+    timeout: getEffectiveReadOnlyTimeout(cwd),
     env: getReadonlyExecEnv(),
     maxBuffer: MAX_DIFF_OUTPUT
   }, meta)
@@ -1694,7 +2263,8 @@ async function getGitDiffNumstat(
 async function getGitStatusPorcelainV2(
   cwd: string,
   gitExecutable: string,
-  meta?: GitTaskMeta
+  meta?: GitTaskMeta,
+  gitDirHint?: string | null
 ): Promise<string> {
   // `--ignore-submodules=dirty` stops the superproject status from recursively
   // walking submodule working trees (the dominant cost on large nested-submodule
@@ -1702,18 +2272,68 @@ async function getGitStatusPorcelainV2(
   // filterMeaninglessSubmoduleEntries keeps), and each submodule's own changes
   // still come from its dedicated per-submodule getSingleRepoDiff pass — so the
   // diff OUTPUT is unchanged.
-  const { stdout } = await execFileAsync(gitExecutable, buildGitStatusPorcelainArgs({
-    z: true,
-    findRenames: 50,
-    untracked: 'all',
-    ignoreSubmodules: 'dirty'
-  }), {
-    cwd,
-    timeout: EXEC_TIMEOUT,
-    env: getReadonlyExecEnv(),
-    maxBuffer: MAX_DIFF_OUTPUT
-  }, meta)
-  return typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
+  //
+  // On Windows remote/SMB `.repo` workspaces, also append read-only exclude
+  // pathspecs for cross-repo `<linkfile>` destinations AND nested `<project>`
+  // repos, and use `resolveGitStatusStrategyForRepo` for adaptive untracked mode
+  // and timeouts on large/mega remote repositories (`>= 4 MiB` / `>= 25 MiB`).
+  const [crossRepoExcludes, strategy] = await Promise.all([
+    getWindowsSmbRepoCrossLinkfileExcludes(cwd),
+    resolveGitStatusStrategyForRepo({ repoRoot: cwd, gitDir: gitDirHint })
+  ])
+  if (strategy.tier !== 'default') {
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+      repoRoot: cwd.slice(0, 512),
+      tier: strategy.tier,
+      untrackedMode: strategy.untrackedMode,
+      timeoutMs: strategy.timeoutMs,
+      indexSizeBytes: strategy.indexSizeBytes,
+      retriedAfterTimeout: false
+    })
+  }
+  const buildArgs = (untracked: 'all' | 'normal') =>
+    appendGitStatusExcludePathspecs(
+      buildGitStatusPorcelainArgs({
+        z: true,
+        findRenames: 50,
+        untracked,
+        ignoreSubmodules: 'dirty'
+      }),
+      crossRepoExcludes
+    )
+  const statusMaxBuffer = Math.max(MAX_DIFF_OUTPUT, 32 * 1024 * 1024)
+  try {
+    const { stdout } = await execFileAsync(gitExecutable, buildArgs(strategy.untrackedMode), {
+      cwd,
+      timeout: strategy.timeoutMs,
+      env: getReadonlyExecEnv(),
+      maxBuffer: statusMaxBuffer
+    }, meta)
+    return typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
+  } catch (error) {
+    // Single automatic retry with `--untracked-files=normal` if a remote
+    // `--untracked-files=all` scan timed out (e.g. thousands of untracked files
+    // in a repo with a small `.git/index`).
+    if (isGitExecTimeoutError(error) && strategy.isRemote && strategy.untrackedMode === 'all') {
+      const retryTimeoutMs = Math.max(strategy.timeoutMs, GIT_STATUS_LARGE_REMOTE_TIMEOUT_MS)
+      performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_REMOTE_STATUS_STRATEGY, {
+        repoRoot: cwd.slice(0, 512),
+        tier: strategy.tier,
+        untrackedMode: 'normal',
+        timeoutMs: retryTimeoutMs,
+        indexSizeBytes: strategy.indexSizeBytes,
+        retriedAfterTimeout: true
+      })
+      const { stdout } = await execFileAsync(gitExecutable, buildArgs('normal'), {
+        cwd,
+        timeout: retryTimeoutMs,
+        env: getReadonlyExecEnv(),
+        maxBuffer: statusMaxBuffer
+      }, meta)
+      return typeof stdout === 'string' ? stdout : stdout.toString('utf-8')
+    }
+    throw error
+  }
 }
 
 async function isGitPathStaged(
@@ -1740,7 +2360,7 @@ async function getGitRangeNameStatus(
   args.push(base, head, '--')
   const { stdout } = await execFileAsync(gitExecutable, args, {
     cwd,
-    timeout: EXEC_TIMEOUT,
+    timeout: getEffectiveReadOnlyTimeout(cwd),
     env: getExecEnv(),
     maxBuffer: MAX_DIFF_OUTPUT
   }, meta)
@@ -1760,7 +2380,7 @@ async function getGitRangeNumstat(
   args.push(base, head, '--')
   const { stdout } = await execFileAsync(gitExecutable, args, {
     cwd,
-    timeout: EXEC_TIMEOUT,
+    timeout: getEffectiveReadOnlyTimeout(cwd),
     env: getExecEnv(),
     maxBuffer: MAX_DIFF_OUTPUT
   }, meta)
@@ -1784,7 +2404,7 @@ async function getGitRangePatch(
   }
   const { stdout } = await execFileAsync(gitExecutable, args, {
     cwd,
-    timeout: EXEC_TIMEOUT,
+    timeout: getEffectiveReadOnlyTimeout(cwd),
     env: getExecEnv(),
     maxBuffer: MAX_DIFF_OUTPUT
   }, meta)
@@ -1888,19 +2508,16 @@ function filterMeaninglessSubmoduleEntries(
       continue
     }
     const flags = file.submoduleFlags
-    const commitChanged = Boolean(flags?.commitChanged)
     // After `git add modules/sub`, the parent index records the new submodule
     // pointer and the submodule worktree HEAD now matches the index, so
     // porcelain v2 reports `<c>=.` while X is non-`.` (the parent's index has
-    // the staged gitlink change). Drop those rows would hide a real
-    // parent-side change the user just staged — they could no longer review
-    // or unstage it from Git Diff. Keep submodule entries when EITHER the
-    // c-flag is set (HEAD diverged from index) OR the row carries a staged
-    // parent change. We still drop entries whose only signal is internal
-    // submodule noise (m=M / u=U with c=. and changeType !== 'staged') —
-    // those belong to the submodule's own diff section.
-    const stagedParentChange = file.changeType === 'staged'
-    const keep = commitChanged || stagedParentChange
+    // the staged gitlink change). Similarly, an unmerged submodule conflict
+    // (`changeType === 'conflict'`) is always a parent-repo change even when
+    // `<c>=.`. Keep submodule entries when EITHER the c-flag is set OR the row
+    // carries a staged or conflicted parent change; still drop entries whose
+    // only signal is internal submodule noise (`m=M` / `u=U` with `c=.` on
+    // unstaged rows) because those belong to the submodule's own diff section.
+    const keep = shouldKeepSubmoduleEntry(file)
     const flagsLabel = flags
       ? `${flags.commitChanged ? 'C' : '.'}${flags.workTreeModified ? 'M' : '.'}${flags.untrackedContent ? 'U' : '.'}`
       : '???'
@@ -1936,19 +2553,26 @@ async function getWorktreeAwareDiffFingerprint(
     return baseFingerprint
   }
 
-  const worktreePaths = Array.from(new Set(
-    parsedFiles.flatMap((file) => {
-      const paths = [file.filename]
-      if (file.originalFilename) {
-        paths.push(file.originalFilename)
-      }
-      return paths
-    })
-  )).sort()
-
-  const statTokens = await Promise.all(
-    worktreePaths.map(async (filePath) => `${filePath}:${await getStatToken(resolve(repoRoot, filePath))}`)
+  const isRemote = isRemoteNetworkPath(repoRoot)
+  const statPlan = planWorktreeFingerprintStats(parsedFiles, { isWindowsSmb: isRemote })
+  const extraOriginalPaths = parsedFiles.flatMap((file) => (file.originalFilename ? [file.originalFilename] : []))
+  const stagedOnlyPaths = parsedFiles.flatMap((file) =>
+    file.changeType === 'staged' ? [file.filename] : []
   )
+  const worktreePaths = Array.from(new Set([
+    ...statPlan.pathsToStat,
+    ...stagedOnlyPaths,
+    ...extraOriginalPaths
+  ])).sort()
+
+  const statTokens: string[] = []
+  for (let i = 0; i < worktreePaths.length; i += statPlan.batchSize) {
+    const batch = worktreePaths.slice(i, i + statPlan.batchSize)
+    const batchTokens = await Promise.all(
+      batch.map(async (filePath) => `${filePath}:${await getStatToken(resolve(repoRoot, filePath))}`)
+    )
+    statTokens.push(...batchTokens)
+  }
 
   const hash = createHash('sha1')
   hash.update(baseFingerprint)
@@ -1966,6 +2590,13 @@ async function getWorktreeAwareDiffFingerprint(
     hash.update('\0')
     hash.update(token)
   }
+  if (statPlan.untrackedStatCapped) {
+    hash.update(`\0untracked-capped:${statPlan.totalUntrackedCount}:${statPlan.untrackedStatCap ?? 0}`)
+    for (const skippedPath of statPlan.skippedUntrackedPaths) {
+      hash.update('\0untracked-path:')
+      hash.update(skippedPath)
+    }
+  }
   return hash.digest('hex')
 }
 
@@ -1979,7 +2610,7 @@ async function getSingleRepoDiff(
     priority?: 'high' | 'normal'
     presuppliedRootStatus?: { files: GitFileStatus[]; capturedAt: number }
   }
-): Promise<{ files: GitFileStatus[]; error?: string }> {
+): Promise<{ files: GitFileStatus[]; error?: string; timedOut?: boolean }> {
   const normalizedRoot = resolve(repoRoot)
   let gitDir = gitDirHint ?? null
   if (!gitDir) {
@@ -1991,10 +2622,7 @@ async function getSingleRepoDiff(
   const inFlight = options?.force ? null : singleRepoDiffInFlight.get(inFlightKey)
   if (inFlight) {
     const result = await inFlight
-    return {
-      files: cloneGitFileStatuses(result.files),
-      error: result.error
-    }
+    return cloneSingleRepoDiffOutcome(result, cloneGitFileStatuses)
   }
 
   const taskToken = Symbol(inFlightKey)
@@ -2014,10 +2642,12 @@ async function getSingleRepoDiff(
     let parsedFiles: GitFileStatus[] | null = null
     const presupplied = options?.presuppliedRootStatus
     if (presupplied) {
+      const repoStamp = lastDiffMutationInvalidateAt.get(normalizedRoot) ?? 0
+      const effectiveInvalidatedAt = Math.max(repoStamp, lastGlobalDiffMutationInvalidateAt)
       const decision = shouldReuseWarmStatus({
         capturedAt: presupplied.capturedAt,
         now: Date.now(),
-        lastInvalidatedAt: lastDiffMutationInvalidateAt.get(normalizedRoot) ?? null,
+        lastInvalidatedAt: effectiveInvalidatedAt > 0 ? effectiveInvalidatedAt : null,
         maxAgeMs: WARM_STATUS_REUSE_MAX_AGE_MS
       })
       if (decision.reuse) {
@@ -2040,11 +2670,23 @@ async function getSingleRepoDiff(
     if (!parsedFiles) {
       let statusOutput = ''
       try {
-        statusOutput = await getGitStatusPorcelainV2(repoRoot, gitExecutable, diffMeta)
+        statusOutput = await getGitStatusPorcelainV2(repoRoot, gitExecutable, diffMeta, gitDir)
       } catch (error) {
+        const timedOut = isGitExecTimeoutError(error)
+        const alternates = detectUnreachableGitAlternatesError(error, process.platform)
+        if (alternates) {
+          return {
+            files: [],
+            error: formatUnreachableAlternatesErrorMessage(alternates.alternatePath),
+            unreachableAlternatesPath: alternates.alternatePath
+          }
+        }
         return {
           files: [],
-          error: `Failed to run git status: ${formatGitError(error) || String(error)}`
+          error: timedOut
+            ? 'Git status timed out on this repository.'
+            : `Failed to run git status: ${formatGitError(error) || String(error)}`,
+          ...(timedOut ? { timedOut: true } : {})
         }
       }
       parsedFiles = parseStatusPorcelainV2Z(statusOutput)
@@ -2067,6 +2709,36 @@ async function getSingleRepoDiff(
     // one fewer EDR-taxed process on the hot path.
     const hasUnstaged = parsedFiles.some((file) => file.changeType === 'unstaged')
     const hasStaged = parsedFiles.some((file) => file.changeType === 'staged')
+    // Guard `git diff --numstat -z --cached`: when `.git/HEAD` is momentarily
+    // invalid (e.g. Windows SMB2 cache split-brain) or the repository is
+    // unborn, Git silently falls back to diffing the entire index against the
+    // empty tree (~8.4 s over SMB). Pre-check `HEAD` via zero-spawn pure FS
+    // and pass explicit `HEAD` when valid so a TOCTOU glitch fails fast instead
+    // of scanning the whole repo.
+    let skipStagedNumstat = false
+    let stagedNumstatHeadInvalid = false
+    let stagedExplicitHead = false
+    if (hasStaged) {
+      try {
+        const refs = await readGitRefsFs({ repoRoot, gitDir: gitDir || join(repoRoot, '.git') })
+        const guard = shouldSkipStagedDiffNumstat({
+          ok: refs.ok,
+          isUnborn: refs.isUnborn,
+          branchOid: refs.branchOid,
+          refStorage: refs.capabilities.refStorage,
+          objectFormat: refs.capabilities.objectFormat,
+          fallbackReason: refs.fallbackReason
+        })
+        skipStagedNumstat = guard.skip
+        stagedNumstatHeadInvalid = guard.reason === 'invalid-head'
+        stagedExplicitHead = Boolean(refs.ok && !refs.isUnborn && refs.branchOid)
+        if (stagedNumstatHeadInvalid && isRemoteNetworkPath(repoRoot)) {
+          gitCatFileBatch.disposeForRepo(repoRoot)
+        }
+      } catch {
+        // Pure-FS pre-check is best-effort; fall back to normal numstat.
+      }
+    }
     // The two numstat passes are independent read-only diffs (readonly env,
     // no index writes) — let them overlap instead of serializing behind the
     // repo-wide limit of 1. On an EDR host each spawn costs seconds, so the
@@ -2074,36 +2746,57 @@ async function getSingleRepoDiff(
     const numstatMeta: GitTaskMeta = { repoKey: repoRoot, repoConcurrencyLimit: 2, priority }
     const [unstagedNumstatResult, stagedNumstatResult] = await Promise.allSettled([
       hasUnstaged ? getGitDiffNumstat(repoRoot, gitExecutable, false, numstatMeta) : Promise.resolve(''),
-      hasStaged ? getGitDiffNumstat(repoRoot, gitExecutable, true, numstatMeta) : Promise.resolve('')
+      hasStaged && !skipStagedNumstat
+        ? getGitDiffNumstat(repoRoot, gitExecutable, true, numstatMeta, { explicitHead: stagedExplicitHead })
+        : Promise.resolve('')
     ])
 
     if (unstagedNumstatResult.status === 'rejected') {
-      console.warn('Failed to get unstaged git diff stats:', unstagedNumstatResult.reason)
+      const reason = unstagedNumstatResult.reason
+      if (
+        !detectUnreachableGitAlternatesError(reason, process.platform) &&
+        !isGitExecTimeoutError(reason)
+      ) {
+        console.warn('Failed to get unstaged git diff stats:', formatGitError(reason) || String(reason))
+      }
     }
     if (stagedNumstatResult.status === 'rejected') {
-      console.warn('Failed to get staged git diff stats:', stagedNumstatResult.reason)
+      const reason = stagedNumstatResult.reason
+      if (isHeadRevisionUnresolvableError(reason)) {
+        stagedNumstatHeadInvalid = true
+        if (isRemoteNetworkPath(repoRoot)) {
+          gitCatFileBatch.disposeForRepo(repoRoot)
+          clearSingleRepoDiffCache(repoRoot)
+        }
+      } else if (
+        !detectUnreachableGitAlternatesError(reason, process.platform) &&
+        !isGitExecTimeoutError(reason)
+      ) {
+        console.warn('Failed to get staged git diff stats:', formatGitError(reason) || String(reason))
+      }
     }
 
-    const unstagedFiles = attachDiffStats(
-      parsedFiles.filter((file) => file.changeType === 'unstaged'),
-      parseNumstatZ(unstagedNumstatResult.status === 'fulfilled' ? unstagedNumstatResult.value : '')
+    const unstagedNumstat = parseNumstatZ(
+      unstagedNumstatResult.status === 'fulfilled' ? unstagedNumstatResult.value : ''
     )
-    const stagedFiles = attachDiffStats(
-      parsedFiles.filter((file) => file.changeType === 'staged'),
-      parseNumstatZ(stagedNumstatResult.status === 'fulfilled' ? stagedNumstatResult.value : '')
+    const stagedNumstat = parseNumstatZ(
+      stagedNumstatResult.status === 'fulfilled' ? stagedNumstatResult.value : ''
     )
-    const untrackedFiles = parsedFiles.filter((file) => file.changeType === 'untracked')
 
     const value = {
-      files: [...unstagedFiles, ...stagedFiles, ...untrackedFiles].map((file) => ({
-        ...file,
+      files: assembleSingleRepoDiffFiles({
+        parsedFiles,
         repoRoot,
-        repoLabel
-      }))
+        repoLabel,
+        attachUnstagedStats: (files) => attachDiffStats(files, unstagedNumstat),
+        attachStagedStats: (files) => attachDiffStats(files, stagedNumstat)
+      })
     }
     if (singleRepoDiffInFlightTokens.get(inFlightKey) === taskToken) {
       clearSingleRepoDiffCache(repoRoot)
-      singleRepoDiffCache.set(cacheKey, { value, at: Date.now() })
+      if (!stagedNumstatHeadInvalid) {
+        singleRepoDiffCache.set(cacheKey, { value, at: Date.now() })
+      }
     }
     return value
   })()
@@ -2112,9 +2805,7 @@ async function getSingleRepoDiff(
   singleRepoDiffInFlightTokens.set(inFlightKey, taskToken)
   try {
     const result = await task
-    return {
-      files: cloneGitFileStatuses(result.files)
-    }
+    return cloneSingleRepoDiffOutcome(result, cloneGitFileStatuses)
   } finally {
     if (singleRepoDiffInFlightTokens.get(inFlightKey) === taskToken) {
       singleRepoDiffInFlight.delete(inFlightKey)
@@ -2176,7 +2867,7 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
   // backoff TTL — clear that one entry so the probe actually re-runs.
   if (options?.force === true) {
     const cachedMeta = peekGitRepoMetaCache(cwd)
-    if (cachedMeta?.probeState === 'timeout') {
+    if (cachedMeta?.probeState === 'timeout' || cachedMeta?.probeState === 'dubious-ownership') {
       clearGitMetaCache(cwd)
     }
   }
@@ -2197,22 +2888,39 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
     // Timeout ≠ not-a-repo (RC-2): surface the distinction so the renderer
     // shows "Git timed out on this directory (slow volume?)" + retry instead
     // of the misleading "not a Git repository" empty state.
+    const isDubious = meta.probeState === 'dubious-ownership'
     return {
       success: false,
       cwd,
-      isGitRepo: false,
+      isGitRepo: isDubious,
       gitInstalled: true,
       files: [],
       error: meta.probeState === 'timeout'
         ? 'Git timed out while probing this directory.'
-        : 'The current directory is not a Git repository.',
-      repoProbe: meta.probeState
+        : isDubious
+          ? 'Git detected dubious ownership in this repository.'
+          : 'The current directory is not a Git repository.',
+      repoProbe: meta.probeState,
+      ...(isDubious ? { dubiousOwnership: buildGitDubiousOwnershipInfo(cwd, false) } : {})
     }
   }
   const gitExecutable = meta.gitExecutable
 
   try {
     const repoRoot = meta.repoRoot
+    const unreachableAlternatePath = await fastCheckUnreachableAlternates(repoRoot, meta.gitDir)
+    if (unreachableAlternatePath) {
+      return {
+        success: false,
+        cwd: repoRoot,
+        isGitRepo: true,
+        gitInstalled: true,
+        files: [],
+        error: formatUnreachableAlternatesErrorMessage(unreachableAlternatePath),
+        unreachableAlternates: true,
+        unreachableAlternatesPath: unreachableAlternatePath
+      }
+    }
     const repoName = basename(repoRoot)
     const loadScope = options?.scope === 'root-only' ? 'root-only' : 'full'
     const force = options?.force === true
@@ -2275,6 +2983,44 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
     const files: GitFileStatus[] = []
     const repos: GitRepoContext[] = []
 
+    const { rootError, rootTimedOut, rootUnreachableAlternatesPath, submoduleErrors } = classifyRepoDiffFailures(
+      reposToLoad.map((repo, index) => ({
+        root: repo.root,
+        label: repo.label,
+        isSubmodule: repo.isSubmodule,
+        settled: results[index]
+      }))
+    )
+    if (rootError) {
+      const dubiousPath = extractDubiousOwnershipPath(rootError)
+      const isDubious = isDubiousOwnershipError(rootError)
+      const alternatePath =
+        rootUnreachableAlternatesPath ||
+        detectUnreachableGitAlternatesError(rootError, process.platform)?.alternatePath ||
+        null
+      return {
+        success: false,
+        cwd: repoRoot,
+        isGitRepo: true,
+        gitInstalled: true,
+        files: [],
+        error: alternatePath ? formatUnreachableAlternatesErrorMessage(alternatePath) : rootError,
+        ...(rootTimedOut ? { repoProbe: 'timeout' as const } : {}),
+        ...(isDubious
+          ? {
+              repoProbe: 'dubious-ownership' as const,
+              dubiousOwnership: buildGitDubiousOwnershipInfo(dubiousPath || repoRoot, false)
+            }
+          : {}),
+        ...(alternatePath
+          ? { unreachableAlternates: true, unreachableAlternatesPath: alternatePath }
+          : {})
+      }
+    }
+    for (const subErr of submoduleErrors) {
+      console.warn(`Submodule diff failed for ${subErr.label}:`, subErr.error)
+    }
+
     for (const repo of allRepos) {
       if (loadScope !== 'full' && repo.isSubmodule) {
         repos.push({
@@ -2319,10 +3065,6 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
           changeCount: repoFiles.length
         })
       } else {
-        const errorMessage = result.status === 'rejected'
-          ? String(result.reason)
-          : result.value.error
-        console.warn(`Submodule diff failed for ${repo.label}:`, errorMessage)
         repos.push({
           root: repo.root,
           label: repo.label,
@@ -2334,6 +3076,7 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
       }
     }
 
+    const dubiousFallbackRoot = getDubiousOwnershipFallbackRoot(repoRoot)
     return {
       success: true,
       cwd: repoRoot,
@@ -2346,18 +3089,38 @@ async function loadGitDiff(cwd: string, options?: GitDiffLoadOptions): Promise<G
       // showing the root-level diff so far". The snapshot already knows
       // whether any submodules exist (declared OR initialized) — we use
       // its derived count rather than re-reading `.gitmodules`.
-      submodulesLoading: snapshot.submodules.length > 0 && loadScope !== 'full'
+      submodulesLoading: snapshot.submodules.length > 0 && loadScope !== 'full',
+      ...(dubiousFallbackRoot
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(dubiousFallbackRoot, true) }
+        : {})
     }
   } catch (error) {
-    console.error('Failed to get git diff:', error)
+    const timedOut = isGitExecTimeoutError(error)
+    const dubious = isDubiousOwnershipError(error)
+    const alternates = detectUnreachableGitAlternatesError(error, process.platform)
     const message = formatGitError(error) || String(error)
+    if (!timedOut && !dubious && !alternates) {
+      console.error('Failed to get git diff:', message)
+    }
     return {
       success: false,
       cwd,
       isGitRepo: true,
       gitInstalled: true,
       files: [],
-      error: `Failed to load Git Diff: ${message}`
+      error: alternates
+        ? formatUnreachableAlternatesErrorMessage(alternates.alternatePath)
+        : `Failed to load Git Diff: ${message}`,
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {}),
+      ...(dubious
+        ? {
+            repoProbe: 'dubious-ownership' as const,
+            dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || cwd, false)
+          }
+        : {}),
+      ...(alternates
+        ? { unreachableAlternates: true, unreachableAlternatesPath: alternates.alternatePath }
+        : {})
     }
   }
 }
@@ -2377,7 +3140,7 @@ export async function getGitHistory(
   // page and never hit this.
   if (skip === 0) {
     const cachedMeta = peekGitRepoMetaCache(cwd)
-    if (cachedMeta?.probeState === 'timeout') {
+    if (cachedMeta?.probeState === 'timeout' || cachedMeta?.probeState === 'dubious-ownership') {
       clearGitMetaCache(cwd)
     }
   }
@@ -2397,38 +3160,38 @@ export async function getGitHistory(
   if (!repoMeta.isRepo || !repoMeta.repoRoot) {
     // Timeout ≠ not-a-repo (RC-2): let the History surface render the
     // "probe timed out" state instead of the misleading "not a repo".
+    const isDubious = repoMeta.probeState === 'dubious-ownership'
     return {
       success: false,
       cwd,
-      isGitRepo: false,
+      isGitRepo: isDubious,
       gitInstalled: true,
       commits: [],
       error: repoMeta.probeState === 'timeout'
         ? 'Git timed out while probing this directory.'
-        : 'The current directory is not a Git repository.',
-      repoProbe: repoMeta.probeState
+        : isDubious
+          ? 'Git detected dubious ownership in this repository.'
+          : 'The current directory is not a Git repository.',
+      repoProbe: repoMeta.probeState,
+      ...(isDubious ? { dubiousOwnership: buildGitDubiousOwnershipInfo(cwd, false) } : {})
     }
   }
   const gitExecutable = repoMeta.gitExecutable
   const repoRoot = repoMeta.repoRoot
 
-  // L8 History list cache (prewarm decision ⑦): key resolve(cwd)::branchOid::
-  // refsDigest::limit::skip. branchOid moves on a new commit; refsDigest moves on
-  // a ref-only change (push/fetch advancing origin/<branch> with HEAD unchanged) —
-  // both supplied by main from the GitStateMirror snapshot, structurally
-  // invalidating the page without an extra spawn so the `%D` decorations stay
-  // fresh. Only SUCCESSFUL loads are cached (cachedHistoryRequest skips failures
-  // so a transient git error never pins the 30 min entry).
+  // L8 History list cache (prewarm decision ⑦, P0-8e fix): key by canonical
+  // `repoRoot` (not raw `cwd`) so `<linkfile>` aliases, subdirs, and the root
+  // share one cache entry and never split-brain.
   return cachedHistoryRequest(
     getHistoryListCacheController(),
-    buildHistoryListCacheKey(cwd, branchOid, refsDigest, limit, skip),
-    () => loadGitHistoryUncached(cwd, repoRoot, gitExecutable, limit, skip),
+    buildHistoryListCacheKey(repoRoot, branchOid, refsDigest, limit, skip),
+    () => loadGitHistoryUncached(cwd, repoRoot, gitExecutable, limit, skip, repoMeta.gitDir),
     {
       onCacheHit: (ageMs) => performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_HISTORY_LIST_CACHE_HIT, {
-        cwd: resolve(cwd), branchOid: branchOid ?? null, refsDigest: refsDigest ?? null, limit, skip, ageMs
+        cwd: resolve(repoRoot), branchOid: branchOid ?? null, refsDigest: refsDigest ?? null, limit, skip, ageMs
       }),
       onMiss: () => performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_HISTORY_LIST_CACHE_MISS, {
-        cwd: resolve(cwd), branchOid: branchOid ?? null, refsDigest: refsDigest ?? null, limit, skip
+        cwd: resolve(repoRoot), branchOid: branchOid ?? null, refsDigest: refsDigest ?? null, limit, skip
       })
     }
   )
@@ -2439,8 +3202,22 @@ async function loadGitHistoryUncached(
   repoRoot: string,
   gitExecutable: string,
   limit: number,
-  skip: number
+  skip: number,
+  gitDir?: string | null
 ): Promise<GitHistoryResult> {
+  const unreachableAlternatePath = await fastCheckUnreachableAlternates(repoRoot, gitDir)
+  if (unreachableAlternatePath) {
+    return {
+      success: false,
+      cwd,
+      isGitRepo: true,
+      gitInstalled: true,
+      commits: [],
+      error: formatUnreachableAlternatesErrorMessage(unreachableAlternatePath),
+      unreachableAlternates: true,
+      unreachableAlternatesPath: unreachableAlternatePath
+    }
+  }
   try {
     const meta: GitTaskMeta = { repoKey: repoRoot, priority: 'high' }
 
@@ -2467,15 +3244,16 @@ async function loadGitHistoryUncached(
       `--skip=${Math.max(0, skip)}`
     ]
 
+    const historyTimeout = getEffectiveReadOnlyTimeout(repoRoot)
     const [countResult, logResult] = await Promise.all([
       execFileAsync(gitExecutable, ['rev-list', '--count', 'HEAD'], {
         cwd: repoRoot,
-        timeout: EXEC_TIMEOUT,
+        timeout: historyTimeout,
         env: getExecEnv()
       }, meta).catch(() => null),
       execFileAsync(gitExecutable, logArgs, {
         cwd: repoRoot,
-        timeout: EXEC_TIMEOUT,
+        timeout: historyTimeout,
         env: getExecEnv(),
         maxBuffer: MAX_DIFF_OUTPUT
       }, meta)
@@ -2521,6 +3299,7 @@ async function loadGitHistoryUncached(
       ]
     }
 
+    const dubiousFallbackRoot = getDubiousOwnershipFallbackRoot(repoRoot)
     return {
       success: true,
       cwd: repoRoot,
@@ -2529,17 +3308,35 @@ async function loadGitHistoryUncached(
       commits,
       totalCount,
       repos,
-      superprojectRoot: superprojectRoot || undefined
+      superprojectRoot: superprojectRoot || undefined,
+      ...(dubiousFallbackRoot
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(dubiousFallbackRoot, true) }
+        : {})
     }
   } catch (error) {
     const message = formatGitError(error) || String(error)
+    const dubious = isDubiousOwnershipError(error)
+    const timedOut = isGitExecTimeoutError(error)
+    const alternatePath = await detectUnreachableAlternatesOnError(error, repoRoot, gitDir)
     return {
       success: false,
       cwd,
       isGitRepo: true,
       gitInstalled: true,
       commits: [],
-      error: `Failed to load Git History: ${message}`
+      error: alternatePath
+        ? formatUnreachableAlternatesErrorMessage(alternatePath)
+        : `Failed to load Git History: ${message}`,
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {}),
+      ...(dubious
+        ? {
+            repoProbe: 'dubious-ownership' as const,
+            dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false)
+          }
+        : {}),
+      ...(alternatePath
+        ? { unreachableAlternates: true, unreachableAlternatesPath: alternatePath }
+        : {})
     }
   }
 }
@@ -2569,20 +3366,30 @@ export async function getGitHistoryDiff(
   // (uncached) checkGitRepository `rev-parse --is-inside-work-tree` was redundant.
   // The downstream repo-root resolution reads the same cached meta — no re-spawn.
   const repoMeta = await getGitRepoMeta(cwd)
-  if (!repoMeta.isRepo) {
+  if (!repoMeta.isRepo || !repoMeta.repoRoot) {
+    // P1-3 fix: preserve `timeout` and `dubious-ownership` probe states instead
+    // of flattening them to "not a Git repository".
+    const isDubious = repoMeta.probeState === 'dubious-ownership'
     return {
       success: false,
       cwd,
-      isGitRepo: false,
+      isGitRepo: isDubious,
       gitInstalled: true,
       base: options.base,
       head: options.head,
       patch: '',
       files: [],
-      error: 'The current directory is not a Git repository.'
+      error: repoMeta.probeState === 'timeout'
+        ? 'Git timed out while probing this directory.'
+        : isDubious
+          ? 'Git detected dubious ownership in this repository.'
+          : 'The current directory is not a Git repository.',
+      repoProbe: repoMeta.probeState,
+      ...(isDubious ? { dubiousOwnership: buildGitDubiousOwnershipInfo(cwd, false) } : {})
     }
   }
 
+  const repoRoot = repoMeta.repoRoot
   const { base, head } = options
   if (!base || !head) {
     return {
@@ -2598,19 +3405,18 @@ export async function getGitHistoryDiff(
     }
   }
 
-  // L9 commit-diff cache (prewarm decision ⑦): key resolve(cwd)::<stable options>.
-  // A committed diff is IMMUTABLE, so this only evicts on capacity (24 h TTL +
-  // FIFO past 128 entries) and never goes stale. Only successful loads cache.
+  // L9 commit-diff cache (prewarm decision ⑦, P0-8e fix): key by canonical
+  // `repoRoot` so `<linkfile>` aliases and subdirs share one cache entry.
   return cachedHistoryRequest(
     getHistoryCommitDiffCacheController(),
-    buildHistoryCommitDiffCacheKey(cwd, options),
-    () => loadGitHistoryDiffUncached(cwd, gitExecutable, options),
+    buildHistoryCommitDiffCacheKey(repoRoot, options),
+    () => loadGitHistoryDiffUncached(repoRoot, gitExecutable, options, repoMeta.gitDir),
     {
       onCacheHit: (ageMs) => performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_HISTORY_COMMIT_DIFF_CACHE_HIT, {
-        cwd: resolve(cwd), base, head, ageMs
+        cwd: resolve(repoRoot), base, head, ageMs
       }),
       onMiss: () => performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_HISTORY_COMMIT_DIFF_CACHE_MISS, {
-        cwd: resolve(cwd), base, head
+        cwd: resolve(repoRoot), base, head
       })
     }
   )
@@ -2619,11 +3425,28 @@ export async function getGitHistoryDiff(
 async function loadGitHistoryDiffUncached(
   cwd: string,
   gitExecutable: string,
-  options: GitHistoryDiffOptions
+  options: GitHistoryDiffOptions,
+  gitDir?: string | null
 ): Promise<GitHistoryDiffResult> {
   const { base, head, filePath, hideWhitespace = false, includeFiles = true } = options
   try {
     const repoRoot = (await getGitRoot(cwd, gitExecutable)) || cwd
+    const unreachableAlternatePath = await fastCheckUnreachableAlternates(repoRoot, gitDir)
+    if (unreachableAlternatePath) {
+      return {
+        success: false,
+        cwd: repoRoot,
+        isGitRepo: true,
+        gitInstalled: true,
+        base,
+        head,
+        patch: '',
+        files: [],
+        error: formatUnreachableAlternatesErrorMessage(unreachableAlternatePath),
+        unreachableAlternates: true,
+        unreachableAlternatesPath: unreachableAlternatePath
+      }
+    }
     const meta: GitTaskMeta = { repoKey: repoRoot, priority: 'high' }
     let files: GitHistoryFile[] = []
     if (includeFiles) {
@@ -2669,6 +3492,9 @@ async function loadGitHistoryDiffUncached(
     }
   } catch (error) {
     const message = formatGitError(error) || String(error)
+    const dubious = isDubiousOwnershipError(error)
+    const timedOut = isGitExecTimeoutError(error)
+    const alternatePath = await detectUnreachableAlternatesOnError(error, cwd, gitDir)
     return {
       success: false,
       cwd,
@@ -2678,7 +3504,19 @@ async function loadGitHistoryDiffUncached(
       head: options.head,
       patch: '',
       files: [],
-      error: `Failed to load Git History diff: ${message}`
+      error: alternatePath
+        ? formatUnreachableAlternatesErrorMessage(alternatePath)
+        : `Failed to load Git History diff: ${message}`,
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {}),
+      ...(dubious
+        ? {
+            repoProbe: 'dubious-ownership' as const,
+            dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || cwd, false)
+          }
+        : {}),
+      ...(alternatePath
+        ? { unreachableAlternates: true, unreachableAlternatesPath: alternatePath }
+        : {})
     }
   }
 }
@@ -2724,12 +3562,12 @@ export async function prewarmHistoryCommitDiffs(
       // the catch below turns into `{ warmed: 0 }`, falling back to the correct
       // per-commit `getGitHistoryDiff` (no regression on old git).
       ['-c', 'core.quotepath=false', 'log', '--raw', '--numstat', '--diff-merges=first-parent', '--format=%x1e%H%x1f%P', '-n', String(n), ref],
-      { cwd: meta.repoRoot, timeout: EXEC_TIMEOUT, env: getExecEnv(), maxBuffer: MAX_DIFF_OUTPUT },
+      { cwd: meta.repoRoot, timeout: getEffectiveReadOnlyTimeout(meta.repoRoot), env: getExecEnv(), maxBuffer: MAX_DIFF_OUTPUT },
       {
         // Low-priority background lane so this never blocks a foreground enter.
         repoKey: `${meta.repoRoot}::history-precompute`,
         priority: 'low',
-        dedupeKey: `history-batch:${resolve(cwd)}:${branchOid ?? 'nohead'}:${n}`,
+        dedupeKey: `history-batch:${resolve(meta.repoRoot)}:${branchOid ?? 'nohead'}:${n}`,
         label: 'git log --raw --numstat (history prewarm batch)'
       }
     )
@@ -2772,7 +3610,7 @@ export async function prewarmHistoryCommitDiffs(
       patch: '',
       files
     }
-    controller.prime(buildHistoryCommitDiffCacheKey(cwd, options), result)
+    controller.prime(buildHistoryCommitDiffCacheKey(meta.repoRoot, options), result)
     warmed += 1
     // Diagnostic breadcrumb: a merge commit (2+ parents) was primed with its
     // first-parent diff. Lets a future "merge file list empty again" trace confirm
@@ -2793,6 +3631,7 @@ export async function prewarmHistoryCommitDiffs(
 type GitReaderResult = {
   content: string
   isBinary: boolean
+  isDirectory?: boolean
   sizeBytes?: number
   requiresLargeFileConfirmation?: boolean
   imageDataUrl?: string
@@ -2866,6 +3705,14 @@ async function readWorkingFile(
   const isPdf = isPdfFilename(filename)
   const isEpub = isEpubFilename(filename)
   const fileStat = await stat(fullPath)
+  // C02 fix: guard against directories (e.g. nested repos or untracked dir
+  // entries from `--untracked-files=normal`) so `readFile()` never throws EISDIR.
+  if (fileStat.isDirectory()) {
+    return { content: '', isBinary: true, isDirectory: true, sizeBytes: 0 }
+  }
+  if (!fileStat.isFile()) {
+    return { content: '', isBinary: true, sizeBytes: 0 }
+  }
   if (requiresGitLargeFileConfirmation(fileStat.size, options)) {
     return buildGitLargeFileReaderResult(fileStat.size)
   }
@@ -2984,9 +3831,18 @@ async function readGitFileByRef(
   // straight to the per-call path below, where native spawns are cheap. Both
   // immutable AND index refs route through the batch now; index refs carry the
   // freshness token resolved above.
+  const isRemoteRepo = isRemoteNetworkPath(cwd)
+  const isHeadRef = isHeadObjectRef(ref)
   if (gitCatFileBatch.isSupportedPlatform()) {
     try {
-      const batch = await gitCatFileBatch.readObject(cwd, gitExecutable, ref, options, indexGeneration)
+      const batch = await gitCatFileBatch.readObject(
+        cwd,
+        gitExecutable,
+        ref,
+        options,
+        indexGeneration,
+        { retryMissingHeadOnRemote: isHeadRef && isRemoteRepo }
+      )
       if (batch.largeFile) {
         return buildGitLargeFileReaderResult(batch.sizeBytes)
       }
@@ -3028,7 +3884,11 @@ async function readGitFileByRef(
         return buildGitLargeFileReaderResult(size)
       }
     } catch (error) {
-      throw new Error(`Failed to read Git file metadata: ${String(error)}`)
+      if (isHeadRef && isRemoteRepo && isInvalidHeadObjectError(error)) {
+        gitCatFileBatch.disposeForRepo(cwd)
+        clearSingleRepoDiffCache(cwd)
+      }
+      throw new Error(`Failed to read Git file metadata: ${String(error)}`, { cause: error })
     }
     const blobResult = await execFileAsync(gitExecutable, ['cat-file', 'blob', ref], {
       cwd,
@@ -3129,7 +3989,10 @@ export async function getGitHistoryFileContent(
   // A1 reuse (see getGitHistoryDiff): one cached getGitRepoMeta instead of a
   // separate uncached checkGitRepository spawn.
   const repoMeta = await getGitRepoMeta(cwd)
-  if (!repoMeta.isRepo) {
+  if (!repoMeta.isRepo || !repoMeta.repoRoot) {
+    // P1-3 fix: preserve `timeout` and `dubious-ownership` probe states instead
+    // of flattening them to "not a Git repository".
+    const isDubious = repoMeta.probeState === 'dubious-ownership'
     return {
       success: false,
       cwd,
@@ -3139,10 +4002,17 @@ export async function getGitHistoryFileContent(
       originalContent: '',
       modifiedContent: '',
       isBinary: false,
-      error: 'The current directory is not a Git repository.'
+      error: repoMeta.probeState === 'timeout'
+        ? 'Git timed out while probing this directory.'
+        : isDubious
+          ? 'Git detected dubious ownership in this repository.'
+          : 'The current directory is not a Git repository.',
+      repoProbe: repoMeta.probeState,
+      ...(isDubious ? { dubiousOwnership: buildGitDubiousOwnershipInfo(cwd, false) } : {})
     }
   }
 
+  const repoRoot = repoMeta.repoRoot
   const { base, head } = options
   if (!base || !head) {
     return {
@@ -3158,25 +4028,40 @@ export async function getGitHistoryFileContent(
     }
   }
 
-  // History file-content cache (immutable, on-demand — decision ⑦; NOT
-  // prewarmed). Key resolve(cwd)::<stable options>. Only successful loads cache;
-  // the large-file-confirmation / invalid-path {success:false} results pass
-  // through verbatim and are never pinned.
+  // History file-content cache (immutable, on-demand — decision ⑦, P0-8e fix):
+  // key by canonical `repoRoot` so `<linkfile>` aliases share one entry.
   return cachedHistoryRequest(
     getHistoryFileContentCacheController(),
-    buildHistoryFileContentCacheKey(cwd, options),
-    () => loadGitHistoryFileContentUncached(cwd, gitExecutable, options)
+    buildHistoryFileContentCacheKey(repoRoot, options),
+    () => loadGitHistoryFileContentUncached(repoRoot, gitExecutable, options, repoMeta.gitDir)
   )
 }
 
 async function loadGitHistoryFileContentUncached(
   cwd: string,
   gitExecutable: string,
-  options: GitHistoryFileContentOptions
+  options: GitHistoryFileContentOptions,
+  gitDir?: string | null
 ): Promise<GitHistoryFileContentResult> {
   const filename = options.file.filename
   const { base, head, file } = options
   const repoRoot = (await getGitRoot(cwd, gitExecutable)) || cwd
+  const unreachableAlternatePath = await fastCheckUnreachableAlternates(repoRoot, gitDir)
+  if (unreachableAlternatePath) {
+    return {
+      success: false,
+      cwd: repoRoot,
+      base,
+      head,
+      filename,
+      originalContent: '',
+      modifiedContent: '',
+      isBinary: false,
+      error: formatUnreachableAlternatesErrorMessage(unreachableAlternatePath),
+      unreachableAlternates: true,
+      unreachableAlternatesPath: unreachableAlternatePath
+    }
+  }
   const originalTarget = file.originalFilename || filename
   const isImage = isSupportedImageFile(filename) || isSupportedImageFile(originalTarget)
   const isPdf = isPdfFilename(filename) || isPdfFilename(originalTarget)
@@ -3298,6 +4183,10 @@ async function loadGitHistoryFileContentUncached(
       ...(modifiedPreviewSize !== undefined ? { modifiedPreviewSize } : {})
     }
   } catch (error) {
+    const message = formatGitError(error) || String(error)
+    const dubious = isDubiousOwnershipError(error)
+    const timedOut = isGitExecTimeoutError(error)
+    const alternatePath = await detectUnreachableAlternatesOnError(error, repoRoot, gitDir)
     return {
       success: false,
       cwd: repoRoot,
@@ -3307,7 +4196,19 @@ async function loadGitHistoryFileContentUncached(
       originalContent: '',
       modifiedContent: '',
       isBinary,
-      error: `Failed to read file: ${String(error)}`
+      error: alternatePath
+        ? formatUnreachableAlternatesErrorMessage(alternatePath)
+        : `Failed to read file: ${message}`,
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {}),
+      ...(dubious
+        ? {
+            repoProbe: 'dubious-ownership' as const,
+            dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false)
+          }
+        : {}),
+      ...(alternatePath
+        ? { unreachableAlternates: true, unreachableAlternatesPath: alternatePath }
+        : {})
     }
   }
 }
@@ -3418,8 +4319,16 @@ async function getSubmoduleEntryContent(
           // (GIT_OPTIONAL_LOCKS=0): this `git status` must not take
           // .git/index.lock and rewrite the submodule index, or the mirror
           // watcher observes the write and invalidates the diff cache.
-          const statusResult = await execFileAsync(gitExecutable, ['status', '--porcelain'], {
-            cwd: subFullPath, timeout: EXEC_TIMEOUT, env: getReadonlyExecEnv()
+          const [subExcludes, subStrategy] = await Promise.all([
+            getWindowsSmbRepoCrossLinkfileExcludes(subFullPath),
+            resolveGitStatusStrategyForRepo({ repoRoot: subFullPath })
+          ])
+          const subStatusArgs = appendGitStatusExcludePathspecs(
+            ['status', '--porcelain', `--untracked-files=${subStrategy.untrackedMode}`],
+            subExcludes
+          )
+          const statusResult = await execFileAsync(gitExecutable, subStatusArgs, {
+            cwd: subFullPath, timeout: subStrategy.timeoutMs, env: getReadonlyExecEnv()
           })
           const statusOut = typeof statusResult.stdout === 'string' ? statusResult.stdout : statusResult.stdout.toString('utf-8')
           if (statusOut.trim()) {
@@ -3444,6 +4353,35 @@ async function getSubmoduleEntryContent(
       originalContent: '', modifiedContent: '', isBinary: false,
       error: `Failed to read submodule content: ${String(error)}`
     }
+  }
+}
+
+const STALE_HEAD_SPLIT_BRAIN_RETRY_DELAY_MS = 250
+const STALE_HEAD_SPLIT_BRAIN_FALLBACK_MESSAGE =
+  'Remote repository HEAD metadata is temporarily out of sync (network share cache lag). Wait a few seconds and click Refresh.'
+
+async function inspectRepoHeadRefsForContent(repoRoot: string): Promise<{
+  ok: boolean
+  isUnborn: boolean
+  branchOid: string | null
+  refStorage?: 'files' | 'reftable' | 'unknown'
+  objectFormat?: 'sha1' | 'sha256' | 'unknown'
+  fallbackReason?: string | null
+} | null> {
+  try {
+    const meta = await getGitRepoMeta(repoRoot)
+    const gitDir = meta.gitDir || join(meta.repoRoot || repoRoot, '.git')
+    const refs = await readGitRefsFs({ repoRoot, gitDir })
+    return {
+      ok: refs.ok,
+      isUnborn: refs.isUnborn,
+      branchOid: refs.branchOid,
+      refStorage: refs.capabilities.refStorage,
+      objectFormat: refs.capabilities.objectFormat,
+      fallbackReason: refs.fallbackReason
+    }
+  } catch {
+    return null
   }
 }
 
@@ -3478,6 +4416,9 @@ export async function getGitFileContent(
     // checkGitRepository spawn; getGitRoot below then reads the same cache.
     const repoMeta = await getGitRepoMeta(effectiveCwd)
     if (!repoMeta.isRepo) {
+      // P1-3 fix: preserve `timeout` and `dubious-ownership` probe states
+      // instead of flattening them to "not a Git repository".
+      const isDubious = repoMeta.probeState === 'dubious-ownership'
       return {
         success: false,
         cwd: effectiveCwd,
@@ -3485,7 +4426,13 @@ export async function getGitFileContent(
         originalContent: '',
         modifiedContent: '',
         isBinary: false,
-        error: 'The current directory is not a Git repository.'
+        error: repoMeta.probeState === 'timeout'
+          ? 'Git timed out while probing this directory.'
+          : isDubious
+            ? 'Git detected dubious ownership in this repository.'
+            : 'The current directory is not a Git repository.',
+        repoProbe: repoMeta.probeState,
+        ...(isDubious ? { dubiousOwnership: buildGitDubiousOwnershipInfo(effectiveCwd, false) } : {})
       }
     }
   }
@@ -3504,6 +4451,52 @@ export async function getGitFileContent(
   // Handle submodule entries: show Subproject commit hash diff
   if (file.isSubmoduleEntry) {
     return getSubmoduleEntryContent(repoRoot, gitExecutable, filename, file.status, changeType)
+  }
+
+  // C02 fix: guard directory entries (e.g. trailing `/` from
+  // `--untracked-files=normal` or nested repo dirs) and unflagged gitlinks
+  // (`160000`) BEFORE attempting `readFile()` or `cat-file`, so clicking a
+  // directory entry never throws `EISDIR`.
+  if (filename.endsWith('/')) {
+    return {
+      success: true,
+      cwd: repoRoot,
+      filename,
+      originalContent: '',
+      modifiedContent: '',
+      isBinary: true,
+      isDirectory: true
+    }
+  }
+  if (file.status !== 'D') {
+    const candidatePath = resolvePathInRepo(repoRoot, filename)
+    if (candidatePath) {
+      try {
+        const candidateStat = await stat(candidatePath)
+        if (candidateStat.isDirectory()) {
+          if (changeType !== 'untracked') {
+            const gitPath = toGitPath(repoRoot, filename)
+            if (gitPath) {
+              const mode = await resolveIndexFileMode(repoRoot, gitExecutable, gitPath, filename)
+              if (mode === '160000') {
+                return getSubmoduleEntryContent(repoRoot, gitExecutable, filename, file.status, changeType)
+              }
+            }
+          }
+          return {
+            success: true,
+            cwd: repoRoot,
+            filename,
+            originalContent: '',
+            modifiedContent: '',
+            isBinary: true,
+            isDirectory: true
+          }
+        }
+      } catch {
+        // Missing or inaccessible working-tree path; let the normal branch handle it.
+      }
+    }
   }
 
   let originalContent = ''
@@ -3535,6 +4528,24 @@ export async function getGitFileContent(
     if (r.previewSize !== undefined) modifiedPreviewSize = r.previewSize
   }
 
+  if (changeType !== 'untracked') {
+    const cachedGitDir = peekGitRepoMetaCache(repoRoot)?.gitDir ?? peekGitRepoMetaCache(cwd)?.gitDir
+    const unreachableAlternatePath = await fastCheckUnreachableAlternates(repoRoot, cachedGitDir)
+    if (unreachableAlternatePath) {
+      return {
+        success: false,
+        cwd: repoRoot,
+        filename,
+        originalContent: '',
+        modifiedContent: '',
+        isBinary: false,
+        error: formatUnreachableAlternatesErrorMessage(unreachableAlternatePath),
+        unreachableAlternates: true,
+        unreachableAlternatesPath: unreachableAlternatePath
+      }
+    }
+  }
+
   try {
     if (changeType === 'staged') {
       if (file.status !== 'A' && file.status !== '?') {
@@ -3550,15 +4561,60 @@ export async function getGitFileContent(
             error: 'Invalid file path.'
           }
         }
-        const originalResult = await readGitHeadFile(repoRoot, gitExecutable, gitPath, originalTarget, options, readMeta)
-        if (isGitLargeFilePromptResult(originalResult)) {
-          return buildGitLargeFileContentResult(repoRoot, filename, originalResult.sizeBytes ?? 0)
+        let originalResult: GitReaderResult | null = null
+        try {
+          originalResult = await readGitHeadFile(repoRoot, gitExecutable, gitPath, originalTarget, options, readMeta)
+        } catch (headError) {
+          if (!isInvalidHeadObjectError(headError)) {
+            throw headError
+          }
+          const refs = await inspectRepoHeadRefsForContent(repoRoot)
+          const classification = classifyStagedHeadInvalidError({
+            isRemote: isRemoteNetworkPath(repoRoot),
+            fileStatus: file.status,
+            refs
+          })
+          if (classification === 'unborn-empty-original') {
+            // Genuinely unborn repository (zero commits): treat HEAD original
+            // content as empty so staged initial-commit files diff cleanly.
+            originalContent = ''
+          } else {
+            // Transient remote SMB stale-HEAD split-brain: recycle batch daemon,
+            // evict cached diff, pause briefly, and retry once cleanly.
+            gitCatFileBatch.disposeForRepo(repoRoot)
+            clearSingleRepoDiffCache(repoRoot)
+            await new Promise((r) => setTimeout(r, STALE_HEAD_SPLIT_BRAIN_RETRY_DELAY_MS))
+            try {
+              originalResult = await readGitHeadFile(repoRoot, gitExecutable, gitPath, originalTarget, options, readMeta)
+            } catch (retryError) {
+              if (isInvalidHeadObjectError(retryError)) {
+                gitCatFileBatch.disposeForRepo(repoRoot)
+                clearSingleRepoDiffCache(repoRoot)
+                return {
+                  success: false,
+                  cwd: repoRoot,
+                  filename,
+                  originalContent: '',
+                  modifiedContent: '',
+                  isBinary: false,
+                  staleHeadSplitBrain: true,
+                  error: STALE_HEAD_SPLIT_BRAIN_FALLBACK_MESSAGE
+                }
+              }
+              throw retryError
+            }
+          }
         }
-        originalContent = originalResult.content
-        if (originalResult.isBinary) {
-          isBinary = true
+        if (originalResult) {
+          if (isGitLargeFilePromptResult(originalResult)) {
+            return buildGitLargeFileContentResult(repoRoot, filename, originalResult.sizeBytes ?? 0)
+          }
+          originalContent = originalResult.content
+          if (originalResult.isBinary) {
+            isBinary = true
+          }
+          captureOriginal(originalResult)
         }
-        captureOriginal(originalResult)
       }
 
       if (file.status !== 'D') {
@@ -3646,15 +4702,26 @@ export async function getGitFileContent(
             error: 'Invalid file path.'
           }
         }
-        const workingResult = await readWorkingFile(fullPath, filename, options)
-        if (isGitLargeFilePromptResult(workingResult)) {
-          return buildGitLargeFileContentResult(repoRoot, filename, workingResult.sizeBytes ?? 0)
+        try {
+          const workingResult = await readWorkingFile(fullPath, filename, options)
+          if (isGitLargeFilePromptResult(workingResult)) {
+            return buildGitLargeFileContentResult(repoRoot, filename, workingResult.sizeBytes ?? 0)
+          }
+          modifiedContent = workingResult.content
+          if (workingResult.isBinary) {
+            isBinary = true
+          }
+          captureModified(workingResult)
+        } catch (readError) {
+          const code = (readError as NodeJS.ErrnoException | null)?.code
+          if (changeType === 'conflict' && (code === 'ENOENT' || code === 'ENOTDIR')) {
+            // Both-deleted (DD) or delete-side unmerged conflicts legitimately
+            // have no working-tree file on disk.
+            modifiedContent = ''
+          } else {
+            throw readError
+          }
         }
-        modifiedContent = workingResult.content
-        if (workingResult.isBinary) {
-          isBinary = true
-        }
-        captureModified(workingResult)
       }
     }
 
@@ -3679,6 +4746,55 @@ export async function getGitFileContent(
       ...(modifiedPreviewSize !== undefined ? { modifiedPreviewSize } : {})
     }
   } catch (error) {
+    const cachedGitDir = peekGitRepoMetaCache(repoRoot)?.gitDir ?? peekGitRepoMetaCache(cwd)?.gitDir
+    const directAlternates = detectUnreachableGitAlternatesError(error, process.platform)
+    if (directAlternates) {
+      return {
+        success: false,
+        cwd: repoRoot,
+        filename,
+        originalContent: '',
+        modifiedContent: '',
+        isBinary,
+        error: formatUnreachableAlternatesErrorMessage(directAlternates.alternatePath),
+        unreachableAlternates: true,
+        unreachableAlternatesPath: directAlternates.alternatePath
+      }
+    }
+    if (isInvalidHeadObjectError(error)) {
+      const alternatesFromFs = await detectUnreachableAlternatesOnError(error, repoRoot, cachedGitDir)
+      if (alternatesFromFs) {
+        return {
+          success: false,
+          cwd: repoRoot,
+          filename,
+          originalContent: '',
+          modifiedContent: '',
+          isBinary,
+          error: formatUnreachableAlternatesErrorMessage(alternatesFromFs),
+          unreachableAlternates: true,
+          unreachableAlternatesPath: alternatesFromFs
+        }
+      }
+      if (isRemoteNetworkPath(repoRoot)) {
+        gitCatFileBatch.disposeForRepo(repoRoot)
+        clearSingleRepoDiffCache(repoRoot)
+      }
+      return {
+        success: false,
+        cwd: repoRoot,
+        filename,
+        originalContent: '',
+        modifiedContent: '',
+        isBinary,
+        staleHeadSplitBrain: true,
+        error: STALE_HEAD_SPLIT_BRAIN_FALLBACK_MESSAGE
+      }
+    }
+    const message = formatGitError(error) || String(error)
+    const dubious = isDubiousOwnershipError(error)
+    const timedOut = isGitExecTimeoutError(error)
+    const alternatePath = await detectUnreachableAlternatesOnError(error, repoRoot, cachedGitDir)
     return {
       success: false,
       cwd: repoRoot,
@@ -3686,7 +4802,19 @@ export async function getGitFileContent(
       originalContent: '',
       modifiedContent: '',
       isBinary,
-      error: `Failed to read file: ${String(error)}`
+      error: alternatePath
+        ? formatUnreachableAlternatesErrorMessage(alternatePath)
+        : `Failed to read file: ${message}`,
+      ...(timedOut ? { repoProbe: 'timeout' as const } : {}),
+      ...(dubious
+        ? {
+            repoProbe: 'dubious-ownership' as const,
+            dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false)
+          }
+        : {}),
+      ...(alternatePath
+        ? { unreachableAlternates: true, unreachableAlternatesPath: alternatePath }
+        : {})
     }
   }
 }
@@ -3801,7 +4929,15 @@ export async function updateGitIndexContent(
     })
     return { success: true, filename }
   } catch (error) {
-    return { success: false, filename, error: `Failed to update the Git index: ${formatGitError(error) || String(error)}` }
+    const dubious = isDubiousOwnershipError(error)
+    return {
+      success: false,
+      filename,
+      error: `Failed to update the Git index: ${formatGitError(error) || String(error)}`,
+      ...(dubious
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false) }
+        : {})
+    }
   } finally {
     try {
       await rm(tempDir, { recursive: true, force: true })
@@ -3858,7 +4994,15 @@ export async function stageGitFile(
     }
     return { success: true, filename }
   } catch (error) {
-    return { success: false, filename, error: `Failed to stage file: ${formatGitError(error) || String(error)}` }
+    const dubious = isDubiousOwnershipError(error)
+    return {
+      success: false,
+      filename,
+      error: `Failed to stage file: ${formatGitError(error) || String(error)}`,
+      ...(dubious
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false) }
+        : {})
+    }
   }
 }
 
@@ -3885,7 +5029,15 @@ export async function unstageGitFile(
     })
     return { success: true, filename }
   } catch (error) {
-    return { success: false, filename, error: `Failed to unstage file: ${formatGitError(error) || String(error)}` }
+    const dubious = isDubiousOwnershipError(error)
+    return {
+      success: false,
+      filename,
+      error: `Failed to unstage file: ${formatGitError(error) || String(error)}`,
+      ...(dubious
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false) }
+        : {})
+    }
   }
 }
 
@@ -3940,10 +5092,14 @@ export async function discardGitFile(
     })
     return { success: true, filename: file.filename }
   } catch (error) {
+    const dubious = isDubiousOwnershipError(error)
     return {
       success: false,
       filename: file.filename,
-      error: `Failed to discard changes: ${formatGitError(error) || String(error)}`
+      error: `Failed to discard changes: ${formatGitError(error) || String(error)}`,
+      ...(dubious
+        ? { dubiousOwnership: buildGitDubiousOwnershipInfo(extractDubiousOwnershipPath(error) || repoRoot, false) }
+        : {})
     }
   }
 }

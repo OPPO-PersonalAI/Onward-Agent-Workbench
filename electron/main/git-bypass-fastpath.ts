@@ -100,6 +100,11 @@ export interface GitRepoMetaFastPathResult {
   meta: GitRepoMetaFastPathShape
   source: 'fs-fastpath' | 'cli-fallback'
   fallbackReason: string | null
+  smbLinkfileRemap?: {
+    remappedPath: string
+    projectPath: string
+    remainingSubpath: string
+  }
 }
 
 export interface ResolveGitRepoMetaFastPathParams {
@@ -137,7 +142,8 @@ export async function resolveGitRepoMetaFastPath(
           probeState: 'ok'
         },
         source: 'fs-fastpath',
-        fallbackReason: null
+        fallbackReason: null,
+        ...(discovered.smbLinkfileRemap ? { smbLinkfileRemap: discovered.smbLinkfileRemap } : {})
       }
     }
     return {
@@ -195,7 +201,7 @@ export function resolveTerminalGitInfoFromMirrorSnapshot(
       status: null
     }
   }
-  if (snapshot.status === null || snapshot.status === 'unknown') {
+  if (snapshot.statusLoading === true || snapshot.status === null || snapshot.status === 'unknown') {
     return null
   }
   return {

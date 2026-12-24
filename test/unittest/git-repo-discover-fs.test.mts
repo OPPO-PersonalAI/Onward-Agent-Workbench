@@ -34,6 +34,7 @@ import {
   normalizeGitFsPath,
   parseCoreDiscoveryConfig,
   parseGitdirFileContent,
+  realpathPreservingWindowsDrive,
   resolveGitRelativePath
 } from '../../electron/main/git-repo-discover-fs.ts'
 
@@ -148,6 +149,9 @@ test('GRD-U02: linked worktrees (absolute & relative gitdir, and from bare repo)
     }
 
     // Rewrite linked worktree `.git` file to a RELATIVE `gitdir:` pointer and verify parity.
+    // Remove first because Git on Windows marks `.git` files Hidden, which causes
+    // `writeFileSync(..., 'w')` to throw EPERM when overwriting in place.
+    rmSync(join(wtDir, '.git'), { force: true })
     writeFileSync(join(wtDir, '.git'), 'gitdir: ../main/.git/worktrees/wt-feature\n', 'utf8')
     const relWtRes = await discoverGitRepoFs(wtSub, { env: GIT_TEST_ENV })
     assert.equal(relWtRes.ok && relWtRes.isRepo, true)
@@ -330,12 +334,13 @@ test('GRD-U07: missing cwd, malformed gitfiles, dangling targets, and external c
     assert.equal(missingRes.ok, false)
     if (!missingRes.ok) assert.equal(missingRes.fallback, 'error')
 
-    // File passed as cwd
+    // File passed as cwd outside any git repo (C10a fix): walks from dirname
+    // and resolves cleanly to isRepo: false instead of falling back to git -C <file>
     const filePath = join(base, 'not-a-dir.txt')
     writeFileSync(filePath, 'hi\n', 'utf8')
     const fileRes = await discoverGitRepoFs(filePath, { env: GIT_TEST_ENV })
-    assert.equal(fileRes.ok, false)
-    if (!fileRes.ok) assert.equal(fileRes.fallback, 'error')
+    assert.equal(fileRes.ok, true)
+    if (fileRes.ok) assert.equal(fileRes.isRepo, false)
 
     // Malformed `.git` file
     const badGitfileDir = join(base, 'bad-gitfile')
@@ -480,4 +485,151 @@ test('GRD-U09: static worker-thread import safety audit for Wave 1 modules', () 
     .split(/\r?\n/)
     .filter((line) => /^\s*import\s+(?!type\b)/.test(line))
   assert.deepEqual(nonTypeImports, [])
+})
+
+test('GRD-U10: realpathPreservingWindowsDrive preserves mapped/subst drive letters instead of expanding to UNC', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'onward-discover-drive-'))
+  try {
+    const repoDir = join(base, 'repo')
+    initCommitRepo(repoDir)
+
+    // Cross-platform parity: realpathPreservingWindowsDrive matches realpathSync on local dirs.
+    assert.equal(
+      normalizeGitFsPath(await realpathPreservingWindowsDrive(repoDir)),
+      normalizeGitFsPath(realpathSync(repoDir))
+    )
+
+    // On win32, also test against a real local `subst` virtual drive (always removed in finally).
+    if (process.platform === 'win32') {
+      const usedLetters = new Set<string>()
+      for (const letter of ['W', 'V', 'U', 'T', 'S', 'R', 'Q', 'P']) {
+        try {
+          execFileSync('cmd.exe', ['/c', `if exist ${letter}:\\ exit 0 else exit 1`], { stdio: 'ignore' })
+          usedLetters.add(letter)
+        } catch {
+          // Drive letter is unused
+        }
+      }
+      const freeLetter = ['W', 'V', 'U', 'T', 'S', 'R', 'Q', 'P'].find((l) => !usedLetters.has(l))
+      if (freeLetter) {
+        const driveSpec = `${freeLetter}:`
+        let mounted = false
+        try {
+          execFileSync('subst', [driveSpec, base], { stdio: 'ignore' })
+          mounted = true
+          const substRepo = `${driveSpec}\\repo`
+          const preserved = await realpathPreservingWindowsDrive(substRepo, 'win32')
+          assert.ok(
+            preserved.toUpperCase().startsWith(`${driveSpec}\\`),
+            `expected realpathPreservingWindowsDrive to keep ${driveSpec}\\ prefix, got: ${preserved}`
+          )
+          const discovered = await discoverGitRepoFs(substRepo, { env: GIT_TEST_ENV, platform: 'win32' })
+          assert.equal(discovered.ok && discovered.isRepo, true)
+          if (discovered.ok && discovered.isRepo) {
+            assert.equal(discovered.repoRoot.toUpperCase(), `${driveSpec}/REPO`)
+            assert.equal(discovered.gitDir.toUpperCase(), `${driveSpec}/REPO/.GIT`)
+          }
+        } finally {
+          if (mounted) {
+            try { execFileSync('subst', [driveSpec, '/D'], { stdio: 'ignore' }) } catch { /* ignore */ }
+          }
+        }
+      }
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('GRD-U11: C14 extended-length UNC (\\\\?\\UNC\\ / //?/UNC/) strips to canonical //host/share in normalizeGitFsPath and discoverGitRepoFs', async () => {
+  assert.equal(
+    normalizeGitFsPath('\\\\?\\UNC\\fileserver\\share\\code\\frameworks\\', 'win32'),
+    '//fileserver/share/code/frameworks'
+  )
+  assert.equal(
+    normalizeGitFsPath('//?/UNC/fileserver/share/code/frameworks/', 'win32'),
+    '//fileserver/share/code/frameworks'
+  )
+  assert.equal(
+    normalizeGitFsPath('\\\\?\\C:\\Work\\Repo\\', 'win32'),
+    'C:/Work/Repo'
+  )
+
+  const base = mkdtempSync(join(tmpdir(), 'onward-discover-extunc-'))
+  try {
+    const repoDir = join(base, 'repo')
+    initCommitRepo(repoDir)
+    const normalizedReal = normalizeGitFsPath(realpathSync(repoDir), 'win32')
+    const discovered = await discoverGitRepoFs(repoDir, {
+      env: GIT_TEST_ENV,
+      platform: 'win32',
+      realpathFn: async (p) => {
+        if (p === repoDir) {
+          return `\\\\?\\${realpathSync(repoDir)}`
+        }
+        return realpathSync(p)
+      }
+    })
+    assert.equal(discovered.ok && discovered.isRepo, true)
+    if (discovered.ok && discovered.isRepo) {
+      assert.equal(discovered.repoRoot.startsWith('//?/'), false)
+      assert.equal(discovered.repoRoot.toLowerCase(), normalizedReal.toLowerCase())
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('GRD-U12: C10a single-file input resolves enclosing repo and remaps single-file SMB <linkfile> before dirname', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'onward-discover-file-input-'))
+  try {
+    // 1. Regular file inside a repo resolves to that repo's root
+    const repoDir = join(base, 'repo-a')
+    mkdirSync(join(repoDir, 'src'), { recursive: true })
+    initCommitRepo(repoDir, 'src/app.ts', 'export const x = 1\n')
+    const fileInRepo = join(repoDir, 'src', 'app.ts')
+    const inRepoRes = await discoverGitRepoFs(fileInRepo, { env: GIT_TEST_ENV })
+    assert.equal(inRepoRes.ok && inRepoRes.isRepo, true)
+    if (inRepoRes.ok && inRepoRes.isRepo) {
+      assert.equal(inRepoRes.repoRoot, normalizeGitFsPath(realpathSync(repoDir)))
+    }
+
+    // 2. Single-file SMB <linkfile> at workspace root (non-git parent) remaps
+    //    on the file path itself BEFORE taking dirname, discovering owning <project>
+    const ws = join(base, 'repo-ws')
+    const buildRepo = join(ws, 'tools', 'build')
+    mkdirSync(join(ws, '.repo'), { recursive: true })
+    mkdirSync(join(buildRepo, 'scripts'), { recursive: true })
+    initCommitRepo(buildRepo, 'scripts/compile.sh', '#!/bin/sh\necho ok\n')
+    const rootLinkFile = join(ws, 'compile.sh')
+    writeFileSync(rootLinkFile, '#!/bin/sh\necho ok\n', 'utf8')
+    writeFileSync(
+      join(ws, '.repo', 'manifest.xml'),
+      `<manifest>
+        <project name="acme/build" path="tools/build">
+          <linkfile src="scripts/compile.sh" dest="compile.sh"/>
+        </project>
+      </manifest>\n`,
+      'utf8'
+    )
+
+    const { resolveWindowsSmbRepoLinkfileTarget } = await import('../../electron/main/git-smb-repo-linkfile.ts')
+    const remappedRes = await discoverGitRepoFs(rootLinkFile, {
+      env: GIT_TEST_ENV,
+      platform: 'win32',
+      resolveSmbLinkfileFn: (p) =>
+        resolveWindowsSmbRepoLinkfileTarget(p, { platform: 'win32', isSmbPath: () => true })
+    })
+    assert.equal(remappedRes.ok && remappedRes.isRepo, true)
+    if (remappedRes.ok && remappedRes.isRepo) {
+      assert.equal(
+        remappedRes.repoRoot.toLowerCase(),
+        normalizeGitFsPath(realpathSync(buildRepo), 'win32').toLowerCase()
+      )
+      assert.ok(remappedRes.smbLinkfileRemap)
+      assert.equal(remappedRes.smbLinkfileRemap?.projectPath, 'tools/build')
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
 })

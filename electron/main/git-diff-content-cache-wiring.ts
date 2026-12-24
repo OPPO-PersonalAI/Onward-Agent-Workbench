@@ -343,6 +343,10 @@ export function installContentCacheInvalidatorOnce(): void {
       invalidateContentCacheForProject(cwd, 'project-queue-evicted', { schedulePrecompute: false })
       return
     }
+    if (detail?.skipPrewarm) {
+      invalidateContentCacheForProject(cwd, mapInvalidationReason(reason), { schedulePrecompute: false })
+      return
+    }
     if (reason === 'mirror') {
       // FS-watcher-driven churn: re-validate per file instead of wiping the
       // whole bucket, so an unrelated file changing (e.g. a background tool

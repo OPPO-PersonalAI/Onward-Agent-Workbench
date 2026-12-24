@@ -20,6 +20,7 @@ import {
   resolveRepoRoot,
   saveGitFileContent,
   stageGitFile,
+  trustGitSafeDirectory,
   unstageGitFile,
   updateGitIndexContent,
   type GitFileContentRequestOptions,
@@ -31,8 +32,13 @@ import {
   gitRepositorySnapshotService,
   snapshotToLegacySubmoduleInfos
 } from './git-repository-snapshot-service'
+import { gitCatFileBatch } from './git-cat-file-batch'
+import { gitRuntimeManager } from './git-runtime-manager'
+import { warmRemoteNetworkDriveCache } from './git-smb-compat'
 import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
+
+void warmRemoteNetworkDriveCache()
 
 type GitIpcWorkerMethod =
   | 'checkInstalled'
@@ -49,6 +55,7 @@ type GitIpcWorkerMethod =
   | 'discardFile'
   | 'getSubmodules'
   | 'updateIndexContent'
+  | 'trustSafeDirectory'
   | 'warmDiffCache'
   | 'inspectListCacheStats'
   | 'poisonRepoProbeForAutotest'
@@ -73,7 +80,8 @@ type WorkerResponse = {
  * of a numeric `id` and the presence of a string `event` discriminator.
  */
 type WorkerControlEnvelope =
-  | { event: 'invalidate-diff-cache'; cwd: string; reason: string }
+  | { event: 'invalidate-diff-cache'; cwd: string; reason: string; refsChanged?: boolean }
+  | { event: 'shutdown' }
 
 function isWorkerControlEnvelope(value: unknown): value is WorkerControlEnvelope {
   if (!value || typeof value !== 'object') return false
@@ -159,6 +167,8 @@ async function dispatch(method: GitIpcWorkerMethod, payload: Record<string, unkn
     }
     case 'updateIndexContent':
       return await updateGitIndexContent(cwd, stringPayload(payload, 'filename'), stringPayload(payload, 'content'))
+    case 'trustSafeDirectory':
+      return await trustGitSafeDirectory(stringPayload(payload, 'target'))
     case 'warmDiffCache':
       try {
         // Warm BOTH scopes the subpage-entry two-phase load asks for. The
@@ -207,9 +217,34 @@ parentPort?.on('message', async (incoming: WorkerRequest | WorkerControlEnvelope
   // pending request slot in the client, otherwise a watcher storm could
   // exhaust the request id space.
   if (isWorkerControlEnvelope(incoming)) {
+    if (incoming.event === 'shutdown') {
+      try {
+        gitRuntimeManager.beginShutdown('Git IPC worker shutting down')
+      } catch {
+        // Continue cleanup even if a shutdown hook throws.
+      }
+      try {
+        gitCatFileBatch.disposeAll()
+      } catch {
+        // Best-effort batch daemon teardown.
+      }
+      try {
+        parentPort?.postMessage({ event: 'shutdown-ack' })
+      } catch {
+        // Parent port may already be closing.
+      }
+      try {
+        parentPort?.close()
+      } catch {
+        // Ignore close errors during worker exit.
+      }
+      return
+    }
     if (incoming.event === 'invalidate-diff-cache') {
       try {
-        invalidateGitDiffCache(incoming.cwd, incoming.reason)
+        invalidateGitDiffCache(incoming.cwd, incoming.reason, {
+          refsChanged: incoming.refsChanged
+        })
       } catch {
         // Worker invalidation must never bring down the worker — if the
         // cache delete throws (e.g. a future cache structure change), the
@@ -233,4 +268,12 @@ parentPort?.on('message', async (incoming: WorkerRequest | WorkerControlEnvelope
   }
 
   parentPort?.postMessage(response)
+})
+
+parentPort?.on('close', () => {
+  try {
+    gitCatFileBatch.disposeAll()
+  } catch {
+    // Best-effort cleanup if the parent port closes without a shutdown envelope.
+  }
 })

@@ -19,8 +19,10 @@
  * safe to put in a user-attached trace.
  */
 
+import { isDubiousOwnershipError } from '../shared/git-safe-directory.ts'
+
 /** What git was actually complaining about, as far as stderr reveals. */
-export type FetchFailureReason = 'timeout' | 'auth' | 'no-remote' | 'network' | 'other'
+export type FetchFailureReason = 'timeout' | 'auth' | 'no-remote' | 'network' | 'dubious-ownership' | 'other'
 
 /**
  * Transport class of a repo's `origin`.
@@ -38,6 +40,9 @@ export const STDERR_TAIL_MAX = 240
 
 /** Classify a fetch failure from git's stderr so the diagnostic trace is actionable. */
 export function classifyFetchFailure(stderr: string): FetchFailureReason {
+  if (isDubiousOwnershipError(stderr)) {
+    return 'dubious-ownership'
+  }
   const s = stderr.toLowerCase()
   if (/authentication failed|could not read username|could not read password|permission denied|publickey|invalid username or password|terminal prompts disabled/.test(s)) {
     return 'auth'

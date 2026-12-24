@@ -52,6 +52,10 @@ export function normaliseGitDiffInvalidationTargets(
  */
 export interface GitDiffInvalidationDetail {
   files?: string[]
+  /** True when HEAD / branch / refs moved (prompts remote `cat-file --batch` recycle). */
+  refsChanged?: boolean
+  /** True when caches should be wiped without scheduling an immediate prewarm/refetch storm. */
+  skipPrewarm?: boolean
 }
 
 export interface GitDiffWatcherHealthStats {

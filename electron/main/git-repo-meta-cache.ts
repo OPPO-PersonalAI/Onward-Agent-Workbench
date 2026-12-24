@@ -37,6 +37,8 @@ export interface CachedRepoMetaEntry {
   dotGit: DotGitStatSnapshot
   /** True when cwd is strictly inside repoRoot (so a nested `git init` in cwd would change repoRoot). */
   isSubdir: boolean
+  /** True when cwd differs from repoRoot (including external symlink / SMB linkfile aliases). */
+  isExternalAlias?: boolean
   cachedAt: number
 }
 
@@ -46,7 +48,19 @@ export type RepoMetaCacheValidation =
 
 /** Normalize path separators and strip trailing slashes for safe equality checks across platforms. */
 export function normalizeRepoMetaPath(rawPath: string, platform: string = process.platform): string {
-  let normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '')
+  let normalized = rawPath.replace(/\\/g, '/')
+  if (platform === 'win32') {
+    const extUncMatch = /^\/\/\?\/UNC\/(.+)$/i.exec(normalized)
+    if (extUncMatch) {
+      normalized = `//${extUncMatch[1]}`
+    } else {
+      const extDriveMatch = /^\/\/\?\/([A-Za-z]:(?:\/.*)?)$/.exec(normalized)
+      if (extDriveMatch) {
+        normalized = extDriveMatch[1]
+      }
+    }
+  }
+  normalized = normalized.replace(/\/+$/, '')
   if (platform === 'win32') normalized = normalized.toLowerCase()
   return normalized
 }
@@ -132,9 +146,10 @@ export class GitRepoMetaCache {
     const cached = this.entries.get(cwd)
     if (!cached) return { hit: false, invalidatedReason: 'missing' }
 
+    const needsCwdCheck = cached.isSubdir || Boolean(cached.isExternalAlias)
     const [dotGit, cwdExists, nestedDotGitExists] = await Promise.all([
       this.statDotGitFn(cached.dotGitPath),
-      cached.isSubdir ? this.pathExistsFn(cwd) : Promise.resolve(true),
+      needsCwdCheck ? this.pathExistsFn(cwd) : Promise.resolve(true),
       cached.isSubdir ? this.pathExistsFn(join(cwd, '.git')) : Promise.resolve(false)
     ])
 
@@ -159,7 +174,12 @@ export class GitRepoMetaCache {
       this.entries.delete(cwd)
       return false
     }
-    const isSubdir = normalizeRepoMetaPath(cwd, this.platform) !== normalizeRepoMetaPath(repoRoot, this.platform)
+    const normCwd = normalizeRepoMetaPath(cwd, this.platform)
+    const normRoot = normalizeRepoMetaPath(repoRoot, this.platform)
+    const isSameAsRoot = normCwd === normRoot
+    const rootPrefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`
+    const isSubdir = !isSameAsRoot && normCwd.startsWith(rootPrefix)
+    const isExternalAlias = !isSameAsRoot && !isSubdir
     this.entries.set(cwd, {
       cwd,
       repoRoot,
@@ -167,6 +187,7 @@ export class GitRepoMetaCache {
       dotGitPath,
       dotGit,
       isSubdir,
+      ...(isExternalAlias ? { isExternalAlias: true } : {}),
       cachedAt: this.nowFn()
     })
     return true

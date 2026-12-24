@@ -106,3 +106,26 @@ test('classifier: spawn failures (string code / nothing) → error', () => {
   assert.equal(classifyRepoProbeError({ code: 'ENOENT' }), 'error')
   assert.equal(classifyRepoProbeError({}), 'error')
 })
+
+test('classifier: exit 128 with dubious ownership stderr → dubious-ownership (never not-repo)', () => {
+  assert.equal(
+    classifyRepoProbeError({
+      killed: false,
+      signal: null,
+      code: 128,
+      stderr: "fatal: detected dubious ownership in repository at 'Z:/code/repo'\n"
+    }),
+    'dubious-ownership'
+  )
+  assert.equal(
+    classifyRepoProbeError({
+      code: 128,
+      message: "Command failed: fatal: detected dubious ownership in repository at '//srv/share/repo'"
+    }),
+    'dubious-ownership'
+  )
+  // A dubious-ownership entry uses the short negative TTL (not the 30 s timeout backoff).
+  const dubiousEntry = { value: { isRepo: false, probeState: 'dubious-ownership' as const }, at: 0 }
+  assert.equal(isMetaCacheEntryFresh(dubiousEntry, 500, TTL), true)
+  assert.equal(isMetaCacheEntryFresh(dubiousEntry, 1500, TTL), false)
+})

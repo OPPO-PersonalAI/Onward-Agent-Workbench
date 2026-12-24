@@ -70,6 +70,12 @@ import {
   type GitRepoCapabilities
 } from './git-refs-reader-fs.ts'
 import { normalizeGitFsPath } from './git-repo-discover-fs.ts'
+import {
+  isRemoteNetworkPath,
+  shouldDisableCoreFileModeForRemotePath
+} from './git-smb-compat.ts'
+import { getWindowsSmbRepoCrossLinkfileExcludes } from './git-smb-repo-linkfile.ts'
+import { isPathCoveredByRepoExcludes } from '../shared/repo-manifest-linkfile.ts'
 import { extractPorcelainV2StagedOids } from './git-state-mirror-change-fingerprint.ts'
 import {
   collectXyCategories,
@@ -127,6 +133,12 @@ export interface GitFastStatusEngineOptions {
   fullCliCeilingMs?: number | null
   /** Platform override for deterministic cross-platform unit tests. */
   platform?: NodeJS.Platform
+  /** Override remote network mount detection for deterministic unit tests. */
+  isSmbRepo?: (repoRoot: string) => boolean
+  /** Override synthesized-filemode remote mount detection (SMB/CIFS/WebDAV/AFP) for unit tests. */
+  shouldDisableFileMode?: (repoRoot: string) => boolean
+  /** Override remote SMB cross-repo `<linkfile>` exclude lookup (for unit tests). */
+  getCrossRepoExcludes?: (repoRoot: string) => Promise<string[]>
   /** Clock override for deterministic unit tests. */
   now?: () => number
 }
@@ -192,6 +204,35 @@ export function normalizeEngineRepoKey(
 ): string {
   const norm = normalizeGitFsPath(repoRoot, platform)
   return platform === 'win32' ? norm.toLowerCase() : norm
+}
+
+/**
+ * Evaluates whether `.git/index` is inside the racy-git guard window.
+ *
+ * For normal clocks (`nowMs >= indexMtimeMs`), guards the standard
+ * `[0, racyGitGuardMs)` window. For remote filesystems (e.g. SMB/Samba) whose
+ * server clock is ahead of the local clock (`nowMs < indexMtimeMs`), continues
+ * guarding near-zero skew (`|delta| < racyGitGuardMs`) and the first
+ * `racyGitGuardMs` after the last CLI anchor (`lastFullCliAt`) so genuine
+ * same-quantum edits still verify without permanently disabling `ts-fast`.
+ */
+export function isIndexMtimeRacy(
+  indexMtimeMs: number,
+  nowMs: number,
+  racyGitGuardMs: number,
+  lastFullCliAt?: number
+): boolean {
+  const indexAgeMs = nowMs - indexMtimeMs
+  if (indexAgeMs >= 0) {
+    return indexAgeMs < racyGitGuardMs
+  }
+  if (Math.abs(indexAgeMs) < racyGitGuardMs) {
+    return true
+  }
+  if (lastFullCliAt === undefined) {
+    return true
+  }
+  return nowMs - lastFullCliAt < racyGitGuardMs
 }
 
 /**
@@ -410,6 +451,7 @@ function toAnchoredIndexEntry(entry: GitIndexEntry): AnchoredIndexEntry {
 export function assembleParsedStatus(params: {
   repoRoot: string
   branch: string | null
+  isDetached?: boolean
   porcelainBranchOid: string | null
   ahead: number | undefined
   behind: number | undefined
@@ -421,6 +463,7 @@ export function assembleParsedStatus(params: {
   const {
     repoRoot,
     branch,
+    isDetached,
     porcelainBranchOid,
     ahead,
     behind,
@@ -492,6 +535,7 @@ export function assembleParsedStatus(params: {
 
   return {
     branch,
+    ...(isDetached !== undefined ? { isDetached } : {}),
     branchOid: porcelainBranchOid,
     ahead,
     behind,
@@ -728,6 +772,9 @@ export class GitFastStatusEngine implements GitStatusEngine {
   private readonly maxUntargetedTrackedFiles: number
   private readonly fullCliCeilingMs: number | null
   private readonly platform: NodeJS.Platform
+  private readonly isSmbRepoFn: (repoRoot: string) => boolean
+  private readonly shouldDisableFileModeFn: (repoRoot: string) => boolean
+  private readonly getCrossRepoExcludesFn: (repoRoot: string) => Promise<string[]>
   private readonly nowFn: () => number
 
   private readonly baselines = new Map<string, InternalBaseline>()
@@ -752,6 +799,14 @@ export class GitFastStatusEngine implements GitStatusEngine {
       options.maxUntargetedTrackedFiles ?? FAST_STATUS_DEFAULT_MAX_UNTARGETED_TRACKED_FILES
     this.fullCliCeilingMs = options.fullCliCeilingMs ?? null
     this.platform = options.platform ?? process.platform
+    this.isSmbRepoFn =
+      options.isSmbRepo ?? ((root: string) => isRemoteNetworkPath(root, { platform: this.platform }))
+    this.shouldDisableFileModeFn =
+      options.shouldDisableFileMode ??
+      ((root: string) => shouldDisableCoreFileModeForRemotePath(root, { platform: this.platform }))
+    this.getCrossRepoExcludesFn =
+      options.getCrossRepoExcludes ??
+      ((root: string) => getWindowsSmbRepoCrossLinkfileExcludes(root, { platform: this.platform }))
     this.nowFn = options.now ?? (() => Date.now())
   }
 
@@ -896,10 +951,13 @@ export class GitFastStatusEngine implements GitStatusEngine {
     }
 
     // 5. Decide targeted watcher fast-path vs untargeted reconcile path.
+    const minimalCheckstat = this.isSmbRepoFn(repoRoot)
+    const disableRemoteFileMode = this.shouldDisableFileModeFn(repoRoot)
     const pathsToEvaluate = new Set<string>()
 
     if (hasHints && ctx.changedPathsHint) {
       let sawNonGitHint = false
+      let crossRepoExcludes: string[] | null = null
       for (const rawHint of ctx.changedPathsHint) {
         const rel = toRepoRelativeHintPath(rawHint, repoRoot, this.platform)
         if (rel === null || rel === '') {
@@ -911,6 +969,30 @@ export class GitFastStatusEngine implements GitStatusEngine {
           // active-op sentinels were already checked above.
           continue
         }
+        if (!baseline.trackedEntries.has(rel)) {
+          // On remote SMB/network repos (Windows, macOS, Linux), ignore watcher
+          // hints inside foreign cross-repo `.repo/manifest.xml` `<linkfile>`
+          // destinations (dereferenced by Samba, not part of this repository's
+          // working tree).
+          if (minimalCheckstat) {
+            if (crossRepoExcludes === null) {
+              crossRepoExcludes = await this.getCrossRepoExcludesFn(repoRoot)
+            }
+            if (isPathCoveredByRepoExcludes(rel, crossRepoExcludes, this.platform)) {
+              continue
+            }
+          }
+          const ruleKind = isIgnoreOrAttributesHint(rel)
+          if (ruleKind === 'gitignore') {
+            return await fallbackToAuthoritative('gitignore-changed', true)
+          }
+          if (ruleKind === 'gitattributes') {
+            return await fallbackToAuthoritative('gitattributes-filter', true)
+          }
+          // Untracked file created/edited/deleted or directory event -> let CLI
+          // evaluate `.gitignore` / nested ignore rules with 100% fidelity.
+          return await fallbackToAuthoritative('untracked-changed', true)
+        }
         sawNonGitHint = true
         const ruleKind = isIgnoreOrAttributesHint(rel)
         if (ruleKind === 'gitignore') {
@@ -918,11 +1000,6 @@ export class GitFastStatusEngine implements GitStatusEngine {
         }
         if (ruleKind === 'gitattributes') {
           return await fallbackToAuthoritative('gitattributes-filter', true)
-        }
-        if (!baseline.trackedEntries.has(rel)) {
-          // Untracked file created/edited/deleted or directory event -> let CLI
-          // evaluate `.gitignore` / nested ignore rules with 100% fidelity.
-          return await fallbackToAuthoritative('untracked-changed', true)
         }
         pathsToEvaluate.add(rel)
       }
@@ -953,6 +1030,10 @@ export class GitFastStatusEngine implements GitStatusEngine {
     }
 
     // 6. Evaluate candidate tracked files in bounded parallel batches via `lstat` + SHA-1.
+    // On remote network mounts (Windows SMB/UNC, non-UNC DRIVE_REMOTE, or POSIX
+    // SMB/NFS/SSHFS) of Linux-cloned repos, timestamp quantization differs from
+    // Linux ext4 1ns `.git/index` mtimeNsec; match `core.checkstat=minimal`
+    // (whole-second mtime + size, keeping the racy-git guard).
     const effectiveCaps: GitRepoCapabilities = baseline.hasNestedTransformAttributes
       ? { ...refs.capabilities, hasTransformAttributes: true }
       : refs.capabilities
@@ -975,8 +1056,11 @@ export class GitFastStatusEngine implements GitStatusEngine {
             repoRoot,
             entry,
             baseline.indexMtimeMs,
+            baseline.lastFullCliAt,
             effectiveCaps,
-            nowMs
+            nowMs,
+            minimalCheckstat,
+            disableRemoteFileMode
           )
         )
       )
@@ -1001,6 +1085,7 @@ export class GitFastStatusEngine implements GitStatusEngine {
     const parsed = assembleParsedStatus({
       repoRoot,
       branch: refs.branch,
+      isDetached: refs.isDetached,
       porcelainBranchOid: refs.porcelainBranchOid,
       ahead: resolvedAhead,
       behind: resolvedBehind,
@@ -1107,10 +1192,9 @@ export class GitFastStatusEngine implements GitStatusEngine {
     pathsToEvaluate: Set<string>
   ): Promise<StatusFallbackReason | null> {
     // Untargeted racy-git guard: if `.git/index` was written within the guard
-    // window (or has future clock skew), an unhinted tracked file could have
-    // been edited in the same timestamp quantum -> verify with CLI.
-    const indexAgeMs = nowMs - baseline.indexMtimeMs
-    if (indexAgeMs < this.racyGitGuardMs) {
+    // window (or within the SMB future-skew guard window), an unhinted tracked
+    // file could have been edited in the same timestamp quantum -> verify via CLI.
+    if (isIndexMtimeRacy(baseline.indexMtimeMs, nowMs, this.racyGitGuardMs, baseline.lastFullCliAt)) {
       return 'racy-git'
     }
 
@@ -1157,8 +1241,11 @@ export class GitFastStatusEngine implements GitStatusEngine {
     repoRoot: string,
     entry: AnchoredIndexEntry,
     indexMtimeMs: number,
+    lastFullCliAt: number,
     refsCaps: GitRepoCapabilities,
-    nowMs: number
+    nowMs: number,
+    minimalCheckstat: boolean,
+    disableRemoteFileMode: boolean
   ): Promise<TrackedFileEvalOutcome> {
     if (entry.assumeValid) {
       return { kind: 'clean' }
@@ -1190,7 +1277,14 @@ export class GitFastStatusEngine implements GitStatusEngine {
         // CLI so exact `parseStatusPorcelainV2Z` semantics are preserved.
         return { kind: 'fallback', reason: 'other' }
       }
-      const statClean = this.isStatCleanNonRacy(st, entry, indexMtimeMs, nowMs)
+      const statClean = this.isStatCleanNonRacy(
+        st,
+        entry,
+        indexMtimeMs,
+        lastFullCliAt,
+        nowMs,
+        minimalCheckstat
+      )
       if (statClean) {
         return { kind: 'clean' }
       }
@@ -1218,9 +1312,10 @@ export class GitFastStatusEngine implements GitStatusEngine {
       return { kind: 'fallback', reason: 'other' }
     }
 
-    // Executable bit check (honors `core.fileMode`; always false on Windows).
+    // Executable bit check (honors `core.fileMode`; disabled on Windows and on
+    // remote SMB/CIFS/WebDAV/AFP mounts whose permission bits are synthesized).
     const trustFileMode =
-      this.platform === 'win32' ? false : (refsCaps.coreFileMode ?? true)
+      this.platform === 'win32' || disableRemoteFileMode ? false : (refsCaps.coreFileMode ?? true)
     if (trustFileMode) {
       const worktreeExec = (Number(st.mode) & 0o100) !== 0
       const indexExec = entry.mode === GIT_MODE_EXECUTABLE
@@ -1230,7 +1325,7 @@ export class GitFastStatusEngine implements GitStatusEngine {
     }
 
     // Fast stat-match shortcut (valid only when NOT racy-git).
-    if (this.isStatCleanNonRacy(st, entry, indexMtimeMs, nowMs)) {
+    if (this.isStatCleanNonRacy(st, entry, indexMtimeMs, lastFullCliAt, nowMs, minimalCheckstat)) {
       return { kind: 'clean' }
     }
 
@@ -1262,14 +1357,16 @@ export class GitFastStatusEngine implements GitStatusEngine {
     st: { mtimeNs: bigint; size: bigint },
     entry: AnchoredIndexEntry,
     indexMtimeMs: number,
-    nowMs: number
+    lastFullCliAt: number,
+    nowMs: number,
+    minimalCheckstat = false
   ): boolean {
     // Racy-git guard: do not trust stat cache if index was just written or the
     // entry's mtime is at or after the index's mtime (same-second race).
     const entryMtimeMs = entry.mtimeSec * 1000 + Math.floor(entry.mtimeNsec / 1_000_000)
     const indexMtimeSec = Math.floor(indexMtimeMs / 1000)
     if (
-      nowMs - indexMtimeMs < this.racyGitGuardMs ||
+      isIndexMtimeRacy(indexMtimeMs, nowMs, this.racyGitGuardMs, lastFullCliAt) ||
       entryMtimeMs >= indexMtimeMs ||
       entry.mtimeSec >= indexMtimeSec
     ) {
@@ -1289,7 +1386,7 @@ export class GitFastStatusEngine implements GitStatusEngine {
     if (stMtimeSec !== entry.mtimeSec) {
       return false
     }
-    if (entry.mtimeNsec !== 0 && stMtimeNsec !== entry.mtimeNsec) {
+    if (!minimalCheckstat && entry.mtimeNsec !== 0 && stMtimeNsec !== entry.mtimeNsec) {
       return false
     }
     return true
@@ -1379,6 +1476,12 @@ export class GitFastStatusEngine implements GitStatusEngine {
       startEpoch
     })
 
+    const invalidHeadDetected =
+      !refs.ok &&
+      refs.capabilities.refStorage !== 'reftable' &&
+      refs.capabilities.objectFormat !== 'sha256' &&
+      refs.fallbackReason !== 'packed-refs-too-large'
+
     return {
       parsed,
       engine: 'cli-fallback',
@@ -1387,7 +1490,8 @@ export class GitFastStatusEngine implements GitStatusEngine {
       durationMs: Math.max(0, this.nowFn() - startedAt),
       rawPorcelainV2Z: rawStdout,
       stagedOids: anchor.stagedOids,
-      capabilities: anchor.capabilities
+      capabilities: anchor.capabilities,
+      ...(invalidHeadDetected ? { invalidHeadDetected: true } : {})
     }
   }
 

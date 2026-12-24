@@ -102,8 +102,9 @@ test('GRM-U01: evaluateCachedRepoMeta decision table covers hit and every invali
   )
 })
 
-test('GRM-U02: normalizeRepoMetaPath handles Windows slashes and case insensitivity', () => {
+test('GRM-U02: normalizeRepoMetaPath handles Windows slashes, extended UNC, and case insensitivity', () => {
   assert.equal(normalizeRepoMetaPath('C:\\Work\\Repo\\', 'win32'), 'c:/work/repo')
+  assert.equal(normalizeRepoMetaPath('\\\\?\\UNC\\fileserver\\share\\Repo\\', 'win32'), '//fileserver/share/repo')
   assert.equal(normalizeRepoMetaPath('/Work/Repo/', 'darwin'), '/Work/Repo')
 })
 

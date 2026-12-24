@@ -33,8 +33,12 @@
  *          `core.worktree` overrides.
  */
 
-import { promises as fs } from 'fs'
+import { promises as fs, realpath as fsRealpathCallback } from 'fs'
 import { posix, win32 } from 'path'
+import { promisify } from 'util'
+import { resolveWindowsSmbRepoLinkfileTarget } from './git-smb-repo-linkfile.ts'
+
+const realpathCallbackAsync = promisify(fsRealpathCallback)
 
 /** Maximum parent-directory hops to guard against pathological path/symlink loops. */
 const MAX_WALK_DEPTH = 256
@@ -66,6 +70,12 @@ export type GitRepoDiscoverResult =
       isWorktree: boolean
       isInsideGitDir: false
       dotGitKind: 'dir' | 'file'
+      /** Populated ONLY on win32 SMB when `.repo/manifest.xml` `<linkfile>` remapped `cwd`. */
+      smbLinkfileRemap?: {
+        remappedPath: string
+        projectPath: string
+        remainingSubpath: string
+      }
     }
   | {
       ok: true
@@ -92,6 +102,10 @@ export interface DiscoverGitRepoFsOptions {
   env?: NodeJS.ProcessEnv
   /** Override `process.platform` (for unit testing path rules). */
   platform?: NodeJS.Platform
+  /** Override async `realpath` implementation (for deterministic testing). */
+  realpathFn?: (targetPath: string) => Promise<string>
+  /** Override Windows SMB `.repo/manifest.xml` linkfile resolver (for testing). */
+  resolveSmbLinkfileFn?: typeof resolveWindowsSmbRepoLinkfileTarget
 }
 
 // ---------------------------------------------------------------------------
@@ -107,8 +121,23 @@ export function normalizeGitFsPath(
   rawPath: string,
   platform: NodeJS.Platform = process.platform
 ): string {
-  const replaced = rawPath.replace(/\\/g, '/')
+  let replaced = rawPath.replace(/\\/g, '/')
   if (!replaced) return ''
+
+  if (platform === 'win32') {
+    // Strip Win32 extended-length UNC prefix (`\\?\UNC\host\share\...` or
+    // `//?/UNC/host/share/...`) so `discoverGitRepoFs` never returns
+    // `//?/UNC/...` in `repoRoot` / `gitDir` / `commonDir` (C14 fix).
+    const extUncMatch = /^\/\/\?\/UNC\/(.+)$/i.exec(replaced)
+    if (extUncMatch) {
+      replaced = `//${extUncMatch[1]}`
+    } else {
+      const extDriveMatch = /^\/\/\?\/([A-Za-z]:(?:\/.*)?)$/.exec(replaced)
+      if (extDriveMatch) {
+        replaced = extDriveMatch[1]
+      }
+    }
+  }
 
   // UNC path: `//server/share/...` (only treat leading `//` as UNC on win32 or
   // when explicitly structured as `//host/share`).
@@ -352,9 +381,34 @@ function formatFsError(error: unknown): string {
   return String(error)
 }
 
-async function safeRealpath(targetPath: string, platform: NodeJS.Platform): Promise<string> {
+/**
+ * Resolves symlinks/junctions while preserving Windows mapped/subst drive
+ * letters (`Z:\...`). On `win32`, `fs.promises.realpath` invokes native
+ * `GetFinalPathNameByHandleW`, which rewrites mapped network drives to UNC
+ * paths (`\\server\share\...`) and splits identity from `fs.realpathSync` and
+ * `git rev-parse --show-toplevel` (both preserve `Z:\...`). Node's JS
+ * component-walk `fs.realpath` (callback API) resolves junctions/symlinks
+ * without rewriting mapped drive letters.
+ */
+export async function realpathPreservingWindowsDrive(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<string> {
+  if (platform === 'win32') {
+    return await realpathCallbackAsync(targetPath)
+  }
+  return await fs.realpath(targetPath)
+}
+
+async function safeRealpath(
+  targetPath: string,
+  platform: NodeJS.Platform,
+  realpathFn?: (targetPath: string) => Promise<string>
+): Promise<string> {
   try {
-    const real = await fs.realpath(targetPath)
+    const real = realpathFn
+      ? await realpathFn(targetPath)
+      : await realpathPreservingWindowsDrive(targetPath, platform)
     return normalizeGitFsPath(real, platform)
   } catch {
     const abs = platform === 'win32' ? win32.resolve(targetPath) : posix.resolve(targetPath)
@@ -386,7 +440,8 @@ async function isDirectoryPath(targetPath: string): Promise<boolean> {
  */
 async function resolveCommonDirStrict(
   gitDir: string,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  realpathFn?: (targetPath: string) => Promise<string>
 ): Promise<{ ok: true; commonDir: string; hadCommonDirFile: boolean } | { ok: false; detail: string }> {
   const commonDirFile = joinGitFsPath(gitDir, 'commondir', platform)
   let raw: string
@@ -411,7 +466,7 @@ async function resolveCommonDirStrict(
   if (!(await isDirectoryPath(resolved))) {
     return { ok: false, detail: `commondir target is not a directory: ${resolved}` }
   }
-  const canonical = await safeRealpath(resolved, platform)
+  const canonical = await safeRealpath(resolved, platform, realpathFn)
   return { ok: true, commonDir: canonical, hadCommonDirFile: true }
 }
 
@@ -422,7 +477,8 @@ async function resolveCommonDirStrict(
  */
 async function isValidGitDirectory(
   candidateDir: string,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  realpathFn?: (targetPath: string) => Promise<string>
 ): Promise<boolean> {
   const headPath = joinGitFsPath(candidateDir, 'HEAD', platform)
   let headContent: string | null
@@ -446,7 +502,7 @@ async function isValidGitDirectory(
 
   // Linked worktree gitdir (`<main>/.git/worktrees/<name>`): has HEAD + commondir
   // pointing to the shared `.git` which owns `objects/`.
-  const common = await resolveCommonDirStrict(candidateDir, platform)
+  const common = await resolveCommonDirStrict(candidateDir, platform, realpathFn)
   if (common.ok && common.hadCommonDirFile) {
     return await isDirectoryPath(joinGitFsPath(common.commonDir, 'objects', platform))
   }
@@ -482,6 +538,7 @@ export async function discoverGitRepoFs(
 ): Promise<GitRepoDiscoverResult> {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
+  const realpathFn = options.realpathFn
 
   const envOverride = detectGitEnvOverride(env, platform)
   if (envOverride) {
@@ -526,11 +583,12 @@ export async function discoverGitRepoFs(
     }
   }
 
-  if (!cwdStat.isDirectory()) {
+  const isInputFile = cwdStat.isFile()
+  if (!cwdStat.isDirectory() && !isInputFile) {
     return {
       ok: false,
       fallback: 'error',
-      detail: 'cwd is not a directory',
+      detail: 'cwd is not a directory or regular file',
       repoRoot: null,
       gitDir: null,
       commonDir: null,
@@ -539,7 +597,7 @@ export async function discoverGitRepoFs(
     }
   }
 
-  let current = await safeRealpath(cwd, platform)
+  let current = await safeRealpath(cwd, platform, realpathFn)
   if (!current) {
     return {
       ok: false,
@@ -551,6 +609,46 @@ export async function discoverGitRepoFs(
       isWorktree: false,
       isInsideGitDir: false
     }
+  }
+
+  // Option 1A (cross-platform remote/SMB `.repo/manifest.xml` `<linkfile>`
+  // read-only remap): When Samba exposes a Google `repo` Unix symlink
+  // (directory OR single file like `source_code/compile.sh`) as a plain entry,
+  // walk upward for `.repo/manifest.xml` and remap `current` to the owning
+  // project's target BEFORE taking `dirname` (for files) or searching for
+  // `.git`. Self-gates on `isRemoteNetworkPath` (plus `!lstat.isSymbolicLink()`
+  // on POSIX), so local disks and native NFS/SSHFS symlinks return `null`.
+  let smbLinkfileRemap:
+    | { remappedPath: string; projectPath: string; remainingSubpath: string }
+    | undefined
+  const resolveLinkfile = options.resolveSmbLinkfileFn ?? resolveWindowsSmbRepoLinkfileTarget
+  const remapped = await resolveLinkfile(current, { platform })
+  if (remapped) {
+    smbLinkfileRemap = {
+      remappedPath: remapped.remappedPath,
+      projectPath: remapped.linkfile.projectPath,
+      remainingSubpath: remapped.remainingSubpath
+    }
+    current = await safeRealpath(remapped.remappedPath, platform, realpathFn)
+  }
+
+  // C10a fix: if the input (or its remapped linkfile target) is a regular file,
+  // start the upward `.git` walk from its parent directory so callers passing a
+  // file path never fall through to `git -C <file>` (`ENOENT`).
+  if (isInputFile && !(await isDirectoryPath(current))) {
+    const parentDir = getParentDirPath(current, platform)
+    if (!parentDir) {
+      return {
+        ok: true,
+        isRepo: false,
+        repoRoot: null,
+        gitDir: null,
+        commonDir: null,
+        isWorktree: false,
+        isInsideGitDir: false
+      }
+    }
+    current = parentDir
   }
 
   for (let depth = 0; depth < MAX_WALK_DEPTH; depth += 1) {
@@ -581,7 +679,7 @@ export async function discoverGitRepoFs(
 
       if (dotGitStat.isDirectory()) {
         dotGitKind = 'dir'
-        if (!(await isValidGitDirectory(dotGitPath, platform))) {
+        if (!(await isValidGitDirectory(dotGitPath, platform, realpathFn))) {
           return {
             ok: false,
             fallback: 'error',
@@ -593,7 +691,7 @@ export async function discoverGitRepoFs(
             isInsideGitDir: false
           }
         }
-        resolvedGitDir = await safeRealpath(dotGitPath, platform)
+        resolvedGitDir = await safeRealpath(dotGitPath, platform, realpathFn)
       } else if (dotGitStat.isFile()) {
         dotGitKind = 'file'
         let rawContent: string | null
@@ -637,7 +735,7 @@ export async function discoverGitRepoFs(
           }
         }
         const targetAbs = resolveGitRelativePath(current, rawTarget, platform)
-        if (!(await isValidGitDirectory(targetAbs, platform))) {
+        if (!(await isValidGitDirectory(targetAbs, platform, realpathFn))) {
           return {
             ok: false,
             fallback: 'error',
@@ -649,7 +747,7 @@ export async function discoverGitRepoFs(
             isInsideGitDir: false
           }
         }
-        resolvedGitDir = await safeRealpath(targetAbs, platform)
+        resolvedGitDir = await safeRealpath(targetAbs, platform, realpathFn)
       } else {
         return {
           ok: false,
@@ -663,7 +761,7 @@ export async function discoverGitRepoFs(
         }
       }
 
-      const commonRes = await resolveCommonDirStrict(resolvedGitDir, platform)
+      const commonRes = await resolveCommonDirStrict(resolvedGitDir, platform, realpathFn)
       if (!commonRes.ok) {
         return {
           ok: false,
@@ -693,7 +791,8 @@ export async function discoverGitRepoFs(
       if (coreCfg.coreWorktree) {
         const resolvedWorktree = await safeRealpath(
           resolveGitRelativePath(resolvedGitDir, coreCfg.coreWorktree, platform),
-          platform
+          platform,
+          realpathFn
         )
         if (!comparePathsEqual(resolvedWorktree, current, platform)) {
           return {
@@ -729,14 +828,15 @@ export async function discoverGitRepoFs(
         commonDir,
         isWorktree,
         isInsideGitDir: false,
-        dotGitKind
+        dotGitKind,
+        ...(smbLinkfileRemap ? { smbLinkfileRemap } : {})
       }
     }
 
     // 2. Check if `current` ITSELF is a git directory (inside `.git/` or inside
     //    a bare repository).
-    if (await isValidGitDirectory(current, platform)) {
-      const commonRes = await resolveCommonDirStrict(current, platform)
+    if (await isValidGitDirectory(current, platform, realpathFn)) {
+      const commonRes = await resolveCommonDirStrict(current, platform, realpathFn)
       const commonDir = commonRes.ok ? commonRes.commonDir : current
       const isWorktree =
         commonRes.ok &&

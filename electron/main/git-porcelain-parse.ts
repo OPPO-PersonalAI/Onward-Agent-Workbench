@@ -103,6 +103,8 @@ export function getFieldAfterSpaceCount(record: string, spacesBeforeField: numbe
 
 export interface ParsedStatus {
   branch: string | null
+  /** True when `# branch.head` reported a detached HEAD (`(detached)` / `HEAD`). */
+  isDetached?: boolean
   /**
    * Full HEAD object id from `# branch.oid`. Already parsed for the
    * detached-HEAD short-sha fallback below; surfaced here as the History
@@ -144,6 +146,7 @@ export interface ParsedStatus {
 export function parseStatusPorcelainV2Z(output: string, repoRoot: string): ParsedStatus {
   const files: GitFileStatus[] = []
   let branch: string | null = null
+  let isDetached: boolean | undefined
   let branchOid: string | null = null
   let ahead: number | undefined
   let behind: number | undefined
@@ -275,11 +278,25 @@ export function parseStatusPorcelainV2Z(output: string, repoRoot: string): Parse
     i += type === '2' ? 2 : 1
   }
 
-  if (branch === '(detached)' || branch === '(initial)' || branch === 'HEAD') {
+  if (branch === '(detached)' || branch === 'HEAD') {
+    isDetached = true
     branch = branchOid ? branchOid.slice(0, 7) : null
+  } else if (branch === '(initial)') {
+    isDetached = false
+    branch = branchOid ? branchOid.slice(0, 7) : null
+  } else if (branch !== null) {
+    isDetached = false
   }
 
-  return { branch, branchOid, ahead, behind, status: deriveTerminalGitStatus(categories), files }
+  return {
+    branch,
+    ...(isDetached !== undefined ? { isDetached } : {}),
+    branchOid,
+    ahead,
+    behind,
+    status: deriveTerminalGitStatus(categories),
+    files
+  }
 }
 
 /**

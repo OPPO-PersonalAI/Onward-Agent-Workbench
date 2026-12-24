@@ -180,6 +180,7 @@ export class GitRuntimeManager {
   private inflightByRepo = new Map<string, number>()
   private draining = false
   private shuttingDown = false
+  private shutdownHooks = new Set<() => void>()
 
   private readonly kindMetrics: Record<GitTaskKind, KindMetrics> = {
     git: { scheduled: 0, completed: 0, failed: 0, latencies: createLatencyBucket() },
@@ -190,6 +191,25 @@ export class GitRuntimeManager {
   private readonly titleRefreshLatency = createLatencyBucket()
   private readonly cwdProbeLatency = createLatencyBucket()
   private updatedAt = Date.now()
+
+  /**
+   * Register a synchronous cleanup callback invoked when `beginShutdown()`
+   * fires (e.g. disposing persistent `git cat-file --batch` daemons so local
+   * and remote `git.exe` children immediately release Windows folder handles).
+   */
+  registerShutdownHook(hook: () => void): () => void {
+    this.shutdownHooks.add(hook)
+    if (this.shuttingDown) {
+      try {
+        hook()
+      } catch {
+        // Shutdown hooks must never throw back into callers.
+      }
+    }
+    return () => {
+      this.shutdownHooks.delete(hook)
+    }
+  }
 
   beginShutdown(reason = 'Application is shutting down'): number {
     this.shuttingDown = true
@@ -207,6 +227,13 @@ export class GitRuntimeManager {
     }
     if (queued.length > 0) {
       this.updatedAt = Date.now()
+    }
+    for (const hook of [...this.shutdownHooks]) {
+      try {
+        hook()
+      } catch {
+        // Keep running remaining shutdown hooks even if one throws.
+      }
     }
     return queued.length
   }

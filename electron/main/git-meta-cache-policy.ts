@@ -30,7 +30,9 @@
  * monopolising the git lane while a transient stall still recovers.
  */
 
-export type RepoProbeState = 'ok' | 'not-repo' | 'timeout' | 'error'
+import { isDubiousOwnershipError } from '../shared/git-safe-directory.ts'
+
+export type RepoProbeState = 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
 
 export interface MetaCacheEntryLike {
   value: { isRepo: boolean; probeState?: RepoProbeState }
@@ -79,9 +81,14 @@ export function classifyRepoProbeError(err: {
   killed?: boolean
   signal?: string | null
   code?: string | number | null
-}): Extract<RepoProbeState, 'timeout' | 'not-repo' | 'error'> {
+  stderr?: string | Buffer | null
+  message?: string | null
+}): Extract<RepoProbeState, 'timeout' | 'not-repo' | 'dubious-ownership' | 'error'> {
   if (err.killed === true || err.signal === 'SIGTERM' || err.signal === 'SIGKILL') {
     return 'timeout'
+  }
+  if (isDubiousOwnershipError(err)) {
+    return 'dubious-ownership'
   }
   if (typeof err.code === 'number') {
     // git itself answered with a non-zero exit → the directory is genuinely

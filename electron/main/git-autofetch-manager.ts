@@ -38,18 +38,18 @@
 
 import { execFile } from 'child_process'
 import { readdir, stat } from 'fs/promises'
-import { join, resolve as resolvePath } from 'path'
+import { join } from 'path'
 import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import { getExecEnv, resolveGitExecutable } from './git-utils'
 import { gitStateMirrorRouter } from './git-state-mirror-router'
 import {
   classifyFetchFailure,
-  classifyRemoteScheme,
   sanitizeGitStderr,
   type FetchFailureReason,
   type RemoteScheme
 } from './git-fetch-failure-classify'
+import { probeRemoteOriginScheme, probeRepoPackDir } from './git-autofetch-probes'
 import {
   GitAutofetchScheduler,
   GIT_AUTOFETCH_DEFAULT_INTERVAL_MS,
@@ -486,8 +486,10 @@ class GitAutofetchManager {
   }
 
   /**
-   * Transport class of `repoRoot`'s `origin`, cached forever per repo. Only the
-   * CLASS is retained — the URL, host and user never leave this function.
+   * Transport class of `repoRoot`'s `origin`, cached per repo once
+   * authoritatively resolved. Only the CLASS is retained — the URL, host and
+   * user never leave this function. Never caches `'none'` when the probe fails
+   * due to dubious ownership, timeout, or transient I/O errors (P1-1 fix).
    */
   private async resolveRemoteScheme(repoRoot: string): Promise<RemoteScheme> {
     const cached = this.remoteSchemeCache.get(repoRoot)
@@ -495,45 +497,34 @@ class GitAutofetchManager {
     if (!this.gitPathPromise) this.gitPathPromise = resolveGitExecutable()
     const gitPath = await this.gitPathPromise
     if (!gitPath) return 'other'
-    const scheme = await new Promise<RemoteScheme>((resolve) => {
-      execFile(
-        gitPath,
-        ['-C', repoRoot, 'config', '--get', 'remote.origin.url'],
-        {
-          env: getExecEnv(),
-          timeout: REMOTE_URL_TIMEOUT_MS,
-          windowsHide: true,
-          maxBuffer: 64 * 1024
-        },
-        (error, stdout) => resolve(error ? 'none' : classifyRemoteScheme(String(stdout ?? '')))
-      )
+    const outcome = await probeRemoteOriginScheme({
+      gitPath,
+      repoRoot,
+      timeoutMs: REMOTE_URL_TIMEOUT_MS,
+      env: getExecEnv()
     })
-    this.remoteSchemeCache.set(repoRoot, scheme)
-    return scheme
+    if (outcome.cacheable) {
+      this.remoteSchemeCache.set(repoRoot, outcome.scheme)
+    }
+    return outcome.scheme
   }
 
   /**
    * Count leftover `tmp_pack_*` files in the repo's pack directory. Resolved via
-   * `git rev-parse --git-path` so linked worktrees and `GIT_COMMON_DIR` layouts
-   * point at the shared object store. Returns null on any error — this is
-   * diagnostic enrichment, never a reason to fail the failure event.
+   * hardened read-only `git rev-parse --git-path` so linked worktrees,
+   * `GIT_COMMON_DIR`, and untrusted SMB repos point at the shared object store.
+   * Returns null on any error — this is diagnostic enrichment, never a reason
+   * to fail the failure event.
    */
   private async probeTmpPacks(repoRoot: string): Promise<{ count: number; bytes: number } | null> {
     if (!this.gitPathPromise) this.gitPathPromise = resolveGitExecutable()
     const gitPath = await this.gitPathPromise
     if (!gitPath) return null
-    const packDir = await new Promise<string | null>((resolve) => {
-      execFile(
-        gitPath,
-        // No `--path-format=absolute` (git >= 2.31 only): the output may be
-        // relative to repoRoot, so resolve it ourselves on every git version.
-        ['-C', repoRoot, 'rev-parse', '--git-path', 'objects/pack'],
-        { env: getExecEnv(), timeout: PACK_DIR_TIMEOUT_MS, windowsHide: true, maxBuffer: 64 * 1024 },
-        (error, stdout) => {
-          const out = error ? '' : String(stdout ?? '').trim()
-          resolve(out ? resolvePath(repoRoot, out) : null)
-        }
-      )
+    const packDir = await probeRepoPackDir({
+      gitPath,
+      repoRoot,
+      timeoutMs: PACK_DIR_TIMEOUT_MS,
+      env: getExecEnv()
     })
     if (!packDir) return null
     try {
