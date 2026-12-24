@@ -194,3 +194,188 @@ new file mode 100644
 +  if (released != napi_ok && released != napi_closing) ReportStatus("release", released);
 +}
 +} // namespace onward_pty
+diff --git a/lib/windowsConoutConnection.js b/lib/windowsConoutConnection.js
+--- a/lib/windowsConoutConnection.js
++++ b/lib/windowsConoutConnection.js
+@@ -56,6 +56,7 @@ var ConoutConnection = /** @class */ (function () {
+         this._conoutPipeName = _conoutPipeName;
+         this._useConptyDll = _useConptyDll;
+         this._isDisposed = false;
++        this._isDestroyed = false;
+         this._isReady = false;
+         this._onReady = new eventEmitter2_1.EventEmitter2();
+         this._onError = new eventEmitter2_1.EventEmitter2();
+@@ -96,7 +97,7 @@ var ConoutConnection = /** @class */ (function () {
+         configurable: true
+     });
+     ConoutConnection.prototype.dispose = function () {
+-        if (!this._useConptyDll && this._isDisposed) {
++        if (this._isDisposed) {
+             return;
+         }
+         this._isDisposed = true;
+@@ -108,16 +109,32 @@ var ConoutConnection = /** @class */ (function () {
+     };
+     ConoutConnection.prototype._drainDataAndClose = function () {
+         var _this = this;
++        if (this._isDestroyed) {
++            return;
++        }
+         if (this._drainTimeout) {
+             clearTimeout(this._drainTimeout);
+         }
+-        this._drainTimeout = setTimeout(function () { return _this._destroySocket(); }, FLUSH_DATA_INTERVAL);
++        this._drainTimeout = setTimeout(function () {
++            _this._drainTimeout = undefined;
++            _this._destroySocket();
++        }, FLUSH_DATA_INTERVAL);
+     };
+     ConoutConnection.prototype._destroySocket = function () {
+         return __awaiter(this, void 0, void 0, function () {
+             return __generator(this, function (_a) {
+                 switch (_a.label) {
+-                    case 0: return [4 /*yield*/, this._worker.terminate()];
++                    case 0:
++                        if (this._isDestroyed) {
++                            return [2 /*return*/];
++                        }
++                        this._isDestroyed = true;
++                        this._isDisposed = true;
++                        if (this._drainTimeout) {
++                            clearTimeout(this._drainTimeout);
++                            this._drainTimeout = undefined;
++                        }
++                        return [4 /*yield*/, this._worker.terminate()];
+                     case 1:
+                         _a.sent();
+                         return [2 /*return*/];
+diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
+--- a/lib/windowsPtyAgent.js
++++ b/lib/windowsPtyAgent.js
+@@ -37,6 +37,7 @@ var WindowsPtyAgent = /** @class */ (function () {
+         var _this = this;
+         this._useConptyDll = _useConptyDll;
+         this._innerPid = 0;
++        this._isKilled = false;
+         this._onError = new eventEmitter2_1.EventEmitter2();
+         if (!conptyNative) {
+             conptyNative = (0, utils_1.loadNativeModule)('conpty').module;
+@@ -83,6 +84,15 @@ var WindowsPtyAgent = /** @class */ (function () {
+         this._outSocket.on('connect', function () {
+             _this._outSocket.emit('ready_datapipe');
+         });
++        this._outSocket.once('close', function () {
++            if (_this._closeTimeout) {
++                clearTimeout(_this._closeTimeout);
++                _this._closeTimeout = undefined;
++            }
++            if (_this._useConptyDll) {
++                void _this._conoutSocketWorker._destroySocket();
++            }
++        });
+         var inSocketFD = fs.openSync(term.conin, 'w');
+         this._inSocket = new net_1.Socket({
+             fd: inSocketFD,
+@@ -191,10 +201,19 @@ var WindowsPtyAgent = /** @class */ (function () {
+         return this._ptyNative.reparent(this._pty, handle, this._useConptyDll);
+     };
+     WindowsPtyAgent.prototype.kill = function () {
+-        var _this = this;
++        var alreadyKilled = this._isKilled;
++        this._isKilled = true;
+         // Prevent deferred connection from completing after kill
+         this._clearConnectionTimeout();
+         this._pendingPtyInfo = undefined;
++        if (this._closeTimeout) {
++            clearTimeout(this._closeTimeout);
++            this._closeTimeout = undefined;
++        }
++        if (this._useConptyDll && alreadyKilled) {
++            this._conoutSocketWorker.dispose();
++            return;
++        }
+         // Tell the agent to kill the pty, this releases handles to the process
+         if (!this._useConptyDll) {
+             this._inSocket.readable = false;
+@@ -213,12 +232,14 @@ var WindowsPtyAgent = /** @class */ (function () {
+             this._conoutSocketWorker.dispose();
+         }
+         else {
+-            // Close the input write handle to signal the end of session.
++            // Close the input write handle to signal the end of session, then
++            // unconditionally dispose the conout worker so idle shells and
++            // repeated kill() calls never leak worker threads or stall teardown.
++            this._inSocket.readable = false;
++            this._outSocket.readable = false;
+             this._inSocket.destroy();
+             this._ptyNative.kill(this._pty, this._useConptyDll);
+-            this._outSocket.on('data', function () {
+-                _this._conoutSocketWorker.dispose();
+-            });
++            this._conoutSocketWorker.dispose();
+         }
+     };
+     WindowsPtyAgent.prototype._getConsoleProcessList = function () {
+@@ -255,14 +276,39 @@ var WindowsPtyAgent = /** @class */ (function () {
+     WindowsPtyAgent.prototype._$onProcessExit = function (exitCode) {
+         var _this = this;
+         this._exitCode = exitCode;
+-        if (!this._useConptyDll) {
+-            this._flushDataAndCleanUp();
++        if (this._useConptyDll && (this._outSocket.destroyed || this._isKilled)) {
++            if (this._closeTimeout) {
++                clearTimeout(this._closeTimeout);
++                this._closeTimeout = undefined;
++            }
++            if (this._outSocket.destroyed) {
++                void this._conoutSocketWorker._destroySocket();
++            }
++            else {
++                this._conoutSocketWorker.dispose();
++            }
++            return;
++        }
++        this._flushDataAndCleanUp();
++        if (!this._isKilled) {
+             this._outSocket.on('data', function () { return _this._flushDataAndCleanUp(); });
+         }
+     };
+     WindowsPtyAgent.prototype._flushDataAndCleanUp = function () {
+         var _this = this;
+-        if (this._useConptyDll) {
++        if (this._outSocket.destroyed || (this._useConptyDll && this._isKilled)) {
++            if (this._closeTimeout) {
++                clearTimeout(this._closeTimeout);
++                this._closeTimeout = undefined;
++            }
++            if (this._useConptyDll) {
++                if (this._outSocket.destroyed) {
++                    void this._conoutSocketWorker._destroySocket();
++                }
++                else {
++                    this._conoutSocketWorker.dispose();
++                }
++            }
+             return;
+         }
+         if (this._closeTimeout) {
+@@ -271,12 +317,17 @@ var WindowsPtyAgent = /** @class */ (function () {
+         this._closeTimeout = setTimeout(function () { return _this._cleanUpProcess(); }, FLUSH_DATA_INTERVAL);
+     };
+     WindowsPtyAgent.prototype._cleanUpProcess = function () {
+-        if (this._useConptyDll) {
+-            return;
++        if (this._closeTimeout) {
++            clearTimeout(this._closeTimeout);
++            this._closeTimeout = undefined;
+         }
+         this._inSocket.readable = false;
+         this._outSocket.readable = false;
++        if (this._useConptyDll) {
++            this._inSocket.destroy();
++        }
+         this._outSocket.destroy();
++        this._conoutSocketWorker.dispose();
+     };
+     return WindowsPtyAgent;
+ }());

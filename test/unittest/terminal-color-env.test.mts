@@ -183,7 +183,9 @@ test('TCE-U-07 user overrides take precedence after sanitization and Windows Con
 
   assert.equal(shouldUseWindowsConptyDll('win32', { ONWARD_WINDOWS_USE_CONPTY_DLL: '1' }), true)
   assert.equal(shouldUseWindowsConptyDll('win32', { ONWARD_WINDOWS_USE_CONPTY_DLL: '0' }), false)
-  assert.equal(shouldUseWindowsConptyDll('win32', {}), false)
+  assert.equal(shouldUseWindowsConptyDll('win32', {}), true)
   assert.equal(shouldUseWindowsConptyDll('darwin', { ONWARD_WINDOWS_USE_CONPTY_DLL: '1' }), false)
+  assert.equal(shouldUseWindowsConptyDll('darwin', {}), false)
   assert.equal(shouldUseWindowsConptyDll('linux', { ONWARD_WINDOWS_USE_CONPTY_DLL: '1' }), false)
+  assert.equal(shouldUseWindowsConptyDll('linux', {}), false)
 })

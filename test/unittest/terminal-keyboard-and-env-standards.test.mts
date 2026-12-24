@@ -221,6 +221,7 @@ function loadMainModules(platform: NodeJS.Platform = 'darwin') {
     ['fs', { existsSync: forbidden, mkdirSync: forbidden, writeFileSync: forbidden }],
     [path.join(ROOT, 'electron/main/performance-trace.ts'), { performanceTrace: trace }],
     [path.join(ROOT, 'electron/main/api-server.ts'), { getApiPort: forbidden }],
+    [path.join(ROOT, 'electron/main/windows-conpty-runtime-info.ts'), { getActiveWindowsConptyRuntimeInfo: () => null }],
     ...['terminal-env', 'terminal-cwd-validation', 'powershell-inline-integration', 'process-table', 'quit-activity']
       .map(name => [path.join(ROOT, `electron/main/${name}.ts`), {}] as [string, unknown])
   ])

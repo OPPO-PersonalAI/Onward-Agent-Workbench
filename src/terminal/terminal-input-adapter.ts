@@ -9,6 +9,7 @@ import { terminalClipboardPayload, type TerminalClipboard } from './terminal-cli
 type Trace = (kind: 'protocol' | 'keys' | 'clipboard', detail: Record<string, unknown>) => void
 export interface TerminalInputServices {
   platform: string
+  kittyEnabled?: boolean
   readClipboard: () => Promise<TerminalClipboard>
   copyText: (text: string) => Promise<unknown>
   trace: Trace
@@ -27,26 +28,36 @@ export class TerminalInputAdapter {
   private counts = { encoded: 0, releases: 0, composed: 0, legacy: 0 }
   private timer: ReturnType<typeof setTimeout> | null = null
 
+  readonly kittyEnabled: boolean
+
   constructor(private terminal: Terminal, private services: TerminalInputServices) {
-    services.trace('protocol', { reason: 'installed', flags: 0, supportedFlags: 7 })
-    for (const prefix of ['?', '>', '<', '=']) {
-      this.subscriptions.push(terminal.parser.registerCsiHandler({ prefix, final: 'u' }, params => {
-        const before = this.protocol.flags
-        const reply = this.protocol.command(prefix, params)
-        if (before !== this.protocol.flags) this.held.clear()
-        if (reply) terminal.input(reply, false)
-        services.trace('protocol', { reason: reply ? 'query-replied' : 'mode-command', prefix,
-          flags: this.protocol.flags, previousFlags: before, depth: this.protocol.depth, buffer: this.protocol.buffer })
-        return true
+    this.kittyEnabled = services.kittyEnabled !== false
+    services.trace('protocol', {
+      reason: this.kittyEnabled ? 'installed' : 'disabled-by-platform-profile',
+      flags: 0,
+      supportedFlags: this.kittyEnabled ? 7 : 0,
+      kittyEnabled: this.kittyEnabled
+    })
+    if (this.kittyEnabled) {
+      for (const prefix of ['?', '>', '<', '=']) {
+        this.subscriptions.push(terminal.parser.registerCsiHandler({ prefix, final: 'u' }, params => {
+          const before = this.protocol.flags
+          const reply = this.protocol.command(prefix, params)
+          if (before !== this.protocol.flags) this.held.clear()
+          if (reply) terminal.input(reply, false)
+          services.trace('protocol', { reason: reply ? 'query-replied' : 'mode-command', prefix,
+            flags: this.protocol.flags, previousFlags: before, depth: this.protocol.depth, buffer: this.protocol.buffer })
+          return true
+        }))
+      }
+      this.subscriptions.push(terminal.buffer.onBufferChange(buffer => {
+        this.protocol.buffer = buffer.type
+        this.held.clear()
+        services.trace('protocol', { reason: 'buffer-switched', buffer: buffer.type, flags: this.protocol.flags })
       }))
+      this.subscriptions.push(terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { this.resetProtocol('decstr'); return false }))
     }
-    this.subscriptions.push(terminal.buffer.onBufferChange(buffer => {
-      this.protocol.buffer = buffer.type
-      this.held.clear()
-      services.trace('protocol', { reason: 'buffer-switched', buffer: buffer.type, flags: this.protocol.flags })
-    }))
     this.subscriptions.push(terminal.parser.registerEscHandler({ final: 'c' }, () => { this.reset('ris'); return false }))
-    this.subscriptions.push(terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => { this.resetProtocol('decstr'); return false }))
     terminal.attachCustomKeyEventHandler(event => this.handleKey(event))
   }
 

@@ -73,3 +73,26 @@ test('NPS-U-04 Windows native source carries registry synchronization and idempo
   assert.match(source, /lock_guard<std::mutex>/)
   assert.match(source, /hpc = nullptr/)
 })
+
+test('NPS-U-05 Windows useConptyDll lifecycle patch fixes natural exit, idle kill, and idempotent dispose', () => {
+  const patch = readFileSync(patchFile, 'utf8')
+  assert.match(patch, /windowsConoutConnection\.js/, 'windowsConoutConnection hunk missing from patch')
+  assert.match(patch, /windowsPtyAgent\.js/, 'windowsPtyAgent hunk missing from patch')
+
+  const conout = readFileSync(join(installedRoot, 'lib', 'windowsConoutConnection.js'), 'utf8')
+  assert.match(conout, /this\._isDestroyed = false/, 'missing idempotent destroy guard')
+  assert.doesNotMatch(conout, /if \(!this\._useConptyDll && this\._isDisposed\)/, 'non-idempotent useConptyDll dispose guard returned')
+  assert.match(conout, /if \(this\._isDisposed\) \{\s*return;/, 'idempotent dispose guard missing')
+
+  const agent = readFileSync(join(installedRoot, 'lib', 'windowsPtyAgent.js'), 'utf8')
+  assert.match(agent, /this\._outSocket\.once\('close'/, 'missing outSocket close immediate worker destroy')
+  assert.match(agent, /this\._isKilled = true/, 'missing _isKilled guard in kill()')
+  const killSection = agent.slice(agent.indexOf('WindowsPtyAgent.prototype.kill'), agent.indexOf('WindowsPtyAgent.prototype._getConsoleProcessList'))
+  assert.doesNotMatch(killSection, /this\._outSocket\.on\('data'/, 'idle-kill data-event deadlock returned in kill()')
+  assert.match(killSection, /if \(this\._useConptyDll && alreadyKilled\)/, 'kill() must be idempotent under useConptyDll')
+  const exitSection = agent.slice(agent.indexOf('WindowsPtyAgent.prototype._$onProcessExit'), agent.indexOf('return WindowsPtyAgent;'))
+  assert.doesNotMatch(exitSection, /if \(!this\._useConptyDll\)/, 'useConptyDll natural-exit worker leak returned')
+  assert.match(exitSection, /this\._useConptyDll && \(this\._outSocket\.destroyed \|\| this\._isKilled\)/, '_$onProcessExit must not re-arm _closeTimeout after kill()')
+  assert.match(exitSection, /this\._outSocket\.destroyed \|\| \(this\._useConptyDll && this\._isKilled\)/, '_flushDataAndCleanUp must not re-arm _closeTimeout on late data after kill()')
+  assert.match(exitSection, /this\._conoutSocketWorker\.dispose\(\)/, '_cleanUpProcess must dispose conout worker')
+})

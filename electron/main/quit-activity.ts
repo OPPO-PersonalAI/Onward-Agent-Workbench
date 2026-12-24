@@ -257,3 +257,47 @@ export function verifyEscalationTargets(
     .map((target) => target.pid)
 }
 
+/**
+ * Collect Windows descendant process rows for the given shell root PIDs,
+ * excluding `selfPid` (never allow the host process to target itself).
+ */
+export function selectWindowsDescendantRows(
+  table: ProcessTableRow[],
+  shellPids: Iterable<number>,
+  selfPid: number = -1
+): ProcessTableRow[] {
+  const byPid = new Map<number, ProcessTableRow>()
+  for (const row of table) byPid.set(row.pid, row)
+  const rows: ProcessTableRow[] = []
+  for (const pid of collectAllDescendantPids(table, shellPids)) {
+    if (pid === selfPid) continue
+    const row = byPid.get(pid)
+    if (row) rows.push(row)
+  }
+  return rows
+}
+
+/**
+ * Re-verify surviving Windows descendant targets against a fresh process table
+ * right before termination so a PID recycled by an unrelated process is never
+ * terminated.
+ */
+export function verifyWindowsDescendantTargets(
+  targets: ProcessTableRow[],
+  freshTable: ProcessTableRow[],
+  selfPid: number = -1
+): number[] {
+  const byPid = new Map<number, ProcessTableRow>()
+  for (const row of freshTable) byPid.set(row.pid, row)
+  return targets
+    .filter((target) => {
+      if (target.pid <= 1 || target.pid === selfPid) return false
+      const row = byPid.get(target.pid)
+      return Boolean(
+        row &&
+        row.name.trim().toLowerCase() === target.name.trim().toLowerCase()
+      )
+    })
+    .map((target) => target.pid)
+}
+

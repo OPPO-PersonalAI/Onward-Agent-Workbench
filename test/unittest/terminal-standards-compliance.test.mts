@@ -288,6 +288,10 @@ function loadSessionManagerForTest() {
   const perfTraceNames = { PERF_TRACE_EVENT }
   const terminalThemes = loadTsModule('src/themes/terminal-themes.ts', {})
   const resizeScheduler = loadTsModule('src/terminal/terminal-resize-scheduler.ts', {})
+  const wheelDiagnostic = loadTsModule('src/terminal/terminal-wheel-diagnostic.ts', {})
+  const mouseHoverGate = loadTsModule('src/terminal/terminal-mouse-hover-gate.ts', {})
+  const terminalHiddenTrim = loadTsModule('electron/shared/terminal-hidden-trim.ts', {})
+  const releaseDebugGates = loadTsModule('electron/shared/release-debug-gates.ts', {})
   const terminalStandardsMod = loadTsModule('src/terminal/terminal-standards.ts', {
     '@xterm/addon-unicode11': { Unicode11Addon }
   })
@@ -367,7 +371,11 @@ function loadSessionManagerForTest() {
       './terminal-input-adapter': { TerminalInputAdapter: StubInputAdapter },
       './terminal-renderer-surface-policy': {},
       './terminal-resize-scheduler': resizeScheduler,
-      './terminal-standards': terminalStandardsMod
+      './terminal-wheel-diagnostic': wheelDiagnostic,
+      './terminal-mouse-hover-gate': mouseHoverGate,
+      './terminal-standards': terminalStandardsMod,
+      '../../electron/shared/terminal-hidden-trim.ts': terminalHiddenTrim,
+      '../../electron/shared/release-debug-gates': releaseDebugGates
     },
     { window: windowStub, navigator: { userAgent: 'Node unit test' } }
   )

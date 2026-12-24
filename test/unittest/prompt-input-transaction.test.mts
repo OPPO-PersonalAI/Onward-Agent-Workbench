@@ -12,6 +12,10 @@ import ts from 'typescript'
 import * as contract from '../../src/utils/prompt-input.ts'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names.ts'
 import { IPC } from '../../electron/shared/ipc-channels.ts'
+import * as rootCauseDiag from '../../electron/shared/root-cause-diag.ts'
+import * as terminalDiagWritePreview from '../../electron/shared/terminal-diag-write-preview.ts'
+import * as terminalPlatformProfile from '../../electron/shared/terminal-platform-profile.ts'
+import * as windowsConinSelfHeal from '../../electron/main/windows-conin-self-heal.ts'
 import type { PromptInputPayload, PromptInputResult } from '../../src/utils/prompt-input.ts'
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url))
@@ -76,7 +80,7 @@ function harness(platform: typeof PLATFORMS[number]) {
   }
   const mocks = new Map<string, unknown>([
     ['node-pty', { spawn: forbidden }],
-    ['os', { platform: () => platform, homedir: forbidden, tmpdir: forbidden }],
+    ['os', { platform: () => platform, homedir: forbidden, tmpdir: forbidden, hostname: forbidden }],
     ['path', path],
     ['child_process', { execFileSync: forbidden }],
     ['fs', { mkdirSync: forbidden, writeFileSync: forbidden, existsSync: forbidden }],
@@ -86,12 +90,20 @@ function harness(platform: typeof PLATFORMS[number]) {
     } }],
     ['./api-server', { getApiPort: forbidden }],
     ['./performance-trace', { performanceTrace: trace }],
-    ['./terminal-env', {}], ['./terminal-cwd-validation', {}], ['./powershell-inline-integration', {}],
-    ['./process-table', {}], ['./quit-activity', {}],
+    ['./process-table', {}], ['./process-table.ts', {}],
+    ['./quit-activity', {}], ['./quit-activity.ts', {}],
+    ['./terminal-env', {}], ['./terminal-env.ts', {}],
+    ['./terminal-cwd-validation', {}], ['./powershell-inline-integration', {}],
     ['../../src/utils/terminal-cwd-osc', {}],
+    ['../../src/utils/terminal-command', {}], ['../../src/utils/terminal-command.ts', {}],
     ['../../src/utils/prompt-input', contract],
-    ['../../src/utils/perf-trace-names', { PERF_TRACE_EVENT }],
+    ['../../src/utils/perf-trace-names', { PERF_TRACE_EVENT }], ['../../src/utils/perf-trace-names.ts', { PERF_TRACE_EVENT }],
     ['../shared/ipc-channels', { IPC }],
+    ['../shared/root-cause-diag.ts', rootCauseDiag],
+    ['../shared/terminal-diag-write-preview.ts', terminalDiagWritePreview],
+    ['../shared/terminal-platform-profile.ts', terminalPlatformProfile],
+    ['./windows-conpty-runtime-info.ts', { getActiveWindowsConptyRuntimeInfo: () => null }],
+    ['./windows-conin-self-heal.ts', windowsConinSelfHeal],
     ['./prompt-input-shortcuts', { isPromptShortcutContext: forbidden, promptInputShortcuts: {} }]
   ])
 
@@ -120,6 +132,13 @@ function harness(platform: typeof PLATFORMS[number]) {
     )
     return module.exports
   }
+
+  const posixAdapterExports = load('electron/main/pty-platform-posix.ts')
+  mocks.set('./pty-platform-posix.ts', posixAdapterExports)
+  const win32AdapterExports = load('electron/main/pty-platform-win32.ts')
+  mocks.set('./pty-platform-win32.ts', win32AdapterExports)
+  const adapterExports = load('electron/main/pty-platform-adapter.ts')
+  mocks.set('./pty-platform-adapter.ts', adapterExports)
 
   const managerExports = load('electron/main/pty-manager.ts')
   const manager = managerExports.ptyManager as Manager

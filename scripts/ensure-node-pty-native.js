@@ -5,6 +5,7 @@ const { join, dirname } = require('node:path')
 const { readFileSync, mkdirSync, mkdtempSync, cpSync, writeFileSync, rmSync, readdirSync, statSync } = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const { matchesArchitecture } = require('./ensure-windows-process-tree')
+const { stageWindowsConptyRuntime } = require('./ensure-windows-conpty-runtime')
 
 function copyCompanionBinary(source, destination) {
   const sourceStat = statSync(source, { bigint: true })
@@ -50,17 +51,17 @@ async function main() {
     } finally { rmSync(staging, { recursive: true, force: true }) }
     if (!matchesArchitecture(readFileSync(binary), arch) || (arch === process.arch && !valid())) throw new Error('Patched ConPTY binary validation failed')
   }
-  // Loading from build/Release also changes the bundled ConPTY DLL lookup.
-  const conpty = join(moduleRoot, 'third_party', 'conpty')
-  const versions = readdirSync(conpty)
-  if (versions.length !== 1) throw new Error('Ambiguous bundled ConPTY version')
-  for (const name of ['conpty.dll', 'OpenConsole.exe']) {
-    const source = join(conpty, versions[0], `win10-${arch}`, name)
-    if (!matchesArchitecture(readFileSync(source), arch)) throw new Error(`Invalid ConPTY ${arch} artifact: ${name}`)
-    mkdirSync(join(dirname(binary), 'conpty'), { recursive: true })
-    copyCompanionBinary(source, join(dirname(binary), 'conpty', name))
-  }
-  console.log(`[node-pty] Patched ConPTY and companion binaries ready: win32-${arch}`)
+  // Stage Onward's independently hosted, SHA-256 locked ConPTY runtime
+  // (`vendor/conpty/manifest.json` -> `conpty.dll` + `OpenConsole.exe`) next to
+  // `build/Release/conpty.node`, decoupled from `node-pty/third_party/conpty/`.
+  const staged = stageWindowsConptyRuntime({
+    repoRoot: root,
+    targetDir: join(dirname(binary), 'conpty'),
+    arch
+  })
+  console.log(
+    `[node-pty] Patched ConPTY and Onward-managed companion binaries (${staged.version}) ready: win32-${arch}`
+  )
 }
 module.exports = { copyCompanionBinary }
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

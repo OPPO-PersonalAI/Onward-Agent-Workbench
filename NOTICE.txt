@@ -7,3 +7,7 @@ Licensed under the Apache License, Version 2.0.
 Prompt action artwork uses Microsoft Fluent Emoji (MIT).
 Emoji search annotations derive from Emojibase (MIT) and Unicode/CLDR data.
 Their full notices are distributed in resources/emoji/ThirdPartyNotices.txt.
+
+Windows ConPTY runtime binaries (conpty.dll, OpenConsole.exe) derive from
+Microsoft Windows Terminal (MIT License). The full license notice is included
+in vendor/conpty/LICENSE-Microsoft-Terminal.txt.

@@ -4,9 +4,8 @@
  */
 
 import * as pty from 'node-pty'
-import { platform, homedir, tmpdir } from 'os'
+import { homedir, tmpdir, hostname } from 'os'
 import { join, delimiter, basename, resolve as pathResolve } from 'path'
-import { execFileSync } from 'child_process'
 import { mkdirSync, writeFileSync, existsSync } from 'fs'
 import { app } from 'electron'
 import { getApiPort } from './api-server'
@@ -15,23 +14,23 @@ import { performanceTrace } from './performance-trace'
 import {
   readTerminalEnvValue,
   sanitizeTerminalEnvWithReport,
-  shouldUseWindowsConptyDll,
-  resolveUserZdotdirForShellIntegration,
-  isolateWindowsShellArgsForAutotest
+  resolveUserZdotdirForShellIntegration
 } from './terminal-env'
+import { resolveTerminalPlatformProfile } from '../shared/terminal-platform-profile.ts'
 import { resolveExistingTerminalCwd } from './terminal-cwd-validation'
 import { buildPowerShellInlineIntegrationCommand } from './powershell-inline-integration'
 import { parseOsc633Cwd, parseOsc7Cwd, parseOsc9Cwd } from '../../src/utils/terminal-cwd-osc'
 import { terminalKeyToSequence, type PromptInputPayload, type PromptInputResult } from '../../src/utils/prompt-input'
-import { listProcessTable, listProcessTableDetailed } from './process-table'
+import { isRootCauseDiagEnabled } from '../shared/root-cause-diag.ts'
+import { formatDiagWritePreview, shouldCaptureDiagWritePreview } from '../shared/terminal-diag-write-preview.ts'
 import {
-  collectAllDescendantPids,
-  selectHangupEscalationTargets,
-  verifyEscalationTargets,
-  type DetailedProcessRow,
-  type HangupEscalationTarget,
-  type ProcessTableRow
-} from './quit-activity'
+  createPtyPlatformAdapter,
+  type PtyPlatformAdapter,
+  type PtyShellKind,
+  type ShellIntegrationMode
+} from './pty-platform-adapter.ts'
+
+export type { PtyShellKind, ShellIntegrationMode } from './pty-platform-adapter.ts'
 
 export interface PtyOptions {
   cols?: number
@@ -42,29 +41,34 @@ export interface PtyOptions {
   args?: string[]
 }
 
-const AUTOTEST_WINDOWS_CLEAN_SHELL = platform() === 'win32' && process.env.ONWARD_AUTOTEST === '1' &&
-  process.env.ONWARD_AUTOTEST_WINDOWS_CLEAN_SHELL === '1'
-if (AUTOTEST_WINDOWS_CLEAN_SHELL) console.log('[Autotest] Isolated Windows shell startup enabled')
-
-export const WINDOWS_USE_CONPTY_DLL =
-  typeof shouldUseWindowsConptyDll === 'function'
-    ? shouldUseWindowsConptyDll(platform(), process.env)
-    : platform() === 'win32' && process.env.ONWARD_WINDOWS_USE_CONPTY_DLL === '1'
-if (WINDOWS_USE_CONPTY_DLL) {
+const initialPlatformProfile = resolveTerminalPlatformProfile({
+  platform: process.platform,
+  env: process.env
+})
+export const WINDOWS_USE_CONPTY_DLL = initialPlatformProfile.windowsUseConptyDll
+if (process.platform === 'win32' && !WINDOWS_USE_CONPTY_DLL) {
+  console.log('[PTY] Windows ConPTY bundled DLL disabled (ONWARD_WINDOWS_USE_CONPTY_DLL=0); using inbox conhost.exe')
+} else if (process.platform === 'win32' && process.env.ONWARD_WINDOWS_USE_CONPTY_DLL === '1') {
   console.log('[PTY] Windows ConPTY bundled DLL mode active (ONWARD_WINDOWS_USE_CONPTY_DLL=1)')
+}
+if (
+  process.platform === 'win32' &&
+  process.env.ONWARD_AUTOTEST === '1' &&
+  process.env.ONWARD_AUTOTEST_WINDOWS_CLEAN_SHELL === '1'
+) {
+  console.log('[Autotest] Isolated Windows shell startup enabled')
 }
 
 type PtyExitEvent = { exitCode: number; signal?: number }
 type PtySequencePhase = 'content' | 'enter'
-export type PtyShellKind = 'posix' | 'powershell' | 'cmd' | 'unknown'
-/** How shell integration was injected into a spawned shell (trace field). */
-export type ShellIntegrationMode =
-  | 'ps-inline-command'
-  | 'bash-rcfile'
-  | 'zsh-zdotdir'
-  | 'fish-vendor-conf'
-  | 'cmd-prompt-env'
-  | 'none'
+
+export interface AltScreenRepaintResult {
+  triggered: boolean
+  strategy: 'resize-nudge' | 'skipped'
+  reason?: string
+  cols?: number
+  rows?: number
+}
 
 interface PtyRecord {
   pty: pty.IPty
@@ -78,15 +82,16 @@ interface PtyRecord {
   queuedWrites: number
   inputWaits: Set<() => void>
   disposed: boolean
+  cols: number
+  rows: number
+  resizeGeneration: number
+  altRepaintTimer: ReturnType<typeof setTimeout> | null
+  lastAltRepaintAt: number
 }
 
-// Chunked write constants for Windows ConPTY pipe buffer safety.
-// macOS/Linux can write large payloads directly without the extra pacing.
-const WINDOWS_CHUNK_SIZE = 8 * 1024
-const WINDOWS_CHUNK_DELAY_MS = 1
+const ALT_SCREEN_REPAINT_COOLDOWN_MS = 1000
+const ALT_SCREEN_REPAINT_NUDGE_DELAY_MS = 16
 const SMALL_WRITE_THRESHOLD = 1024
-// Match the existing Prompt send-and-execute settle contract on each platform.
-const PROMPT_INPUT_SETTLE_MS = process.platform === 'win32' ? 500 : 150
 
 /** Prompt text cannot impersonate terminal keys or break out of a paste frame. */
 export function isValidPromptInputContent(content: string): boolean {
@@ -169,7 +174,7 @@ export function buildPtySpawnEnv(
   augmentedEnv: NodeJS.ProcessEnv,
   shellIntegrationEnv: Record<string, string> = {},
   bridgeEnv: Record<string, string> = {},
-  targetPlatform: NodeJS.Platform = platform()
+  targetPlatform: NodeJS.Platform = process.platform
 ): { [key: string]: string } {
   const isWindows = targetPlatform === 'win32'
   const env: NodeJS.ProcessEnv = {}
@@ -244,6 +249,7 @@ export class PtyManager {
   private instances: Map<string, PtyRecord> = new Map()
   private cachedShell: string | null = null
   private cwdMap: Map<string, string> = new Map()
+  private readonly platformAdapter: PtyPlatformAdapter
 
   // OSC 9;9 (ConEmu-style CWD report): \x1b]9;9;PATH\x07 or \x1b]9;9;PATH\x1b\\
   private static readonly OSC_CWD_RE = /\x1b\]9;9;(.+?)(?:\x07|\x1b\\)/
@@ -253,42 +259,36 @@ export class PtyManager {
   private static readonly OSC_7_RE = /\x1b\]7;(file:\/\/[^\x07\x1b]*)(?:\x07|\x1b\\)/
   private oscCwdDetectedHandler: ((id: string, cwd: string) => void) | null = null
 
-  private getDefaultShell(): string {
-    if (this.cachedShell) return this.cachedShell
-    if (platform() === 'win32') {
-      this.cachedShell = this.resolveWindowsShell()
-    } else {
-      this.cachedShell = process.env.SHELL || '/bin/bash'
-    }
-    return this.cachedShell
+  constructor(adapter?: PtyPlatformAdapter) {
+    this.platformAdapter = adapter ?? createPtyPlatformAdapter({
+      platform: process.platform,
+      env: process.env,
+      resolvePtyPid: (terminalId) => {
+        const record = this.instances.get(terminalId)
+        if (!record || record.disposed || record.exited) return null
+        const pid = record.pty.pid
+        return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null
+      },
+      recordTrace: (eventName, payload, context) => {
+        performanceTrace.record(eventName, payload, context)
+      },
+      isPidAlive: (pid) => this.isPidAlive(pid),
+      waitForPidsExit: (pids, timeoutMs) => this.waitForPidsExit(pids, timeoutMs)
+    })
   }
 
-  // Prefer PowerShell on Windows, fall back to cmd.exe
-  private resolveWindowsShell(): string {
-    // Try pwsh.exe (PowerShell 7+) first, then powershell.exe (Windows PowerShell 5.x)
-    for (const candidate of ['pwsh.exe', 'powershell.exe']) {
-      try {
-        const resolved = execFileSync('where', [candidate], {
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 3000
-        })
-          .toString()
-          .trim()
-          .split(/\r?\n/)[0]
-        if (resolved) return resolved
-      } catch {
-        continue
-      }
-    }
-    return process.env.COMSPEC || 'cmd.exe'
+  private getDefaultShell(): string {
+    if (this.cachedShell) return this.cachedShell
+    this.cachedShell = this.platformAdapter.resolveDefaultShell()
+    return this.cachedShell
   }
 
   create(id: string, options: PtyOptions = {}): pty.IPty {
     const shell = this.getDefaultShell()
     const { cols = 80, rows = 24, cwd, env, command, args } = options
     const execCommand = command || shell
-    let execArgs = command ? (args || []) : []
-    const shellKind = this.detectShellKind(execCommand)
+    let execArgs = command ? (args || []) : this.platformAdapter.getDefaultShellArgs(false)
+    const shellKind = this.platformAdapter.detectShellKind(execCommand)
     let inheritedEnv: NodeJS.ProcessEnv
     if (env) {
       inheritedEnv = { ...env }
@@ -308,30 +308,9 @@ export class PtyManager {
         termNormalized: envReport.termNormalized,
         termProgram: envReport.termProgram,
         userOverrideCount: 0,
-        ...(platform() === 'win32' ? { useConptyDll: WINDOWS_USE_CONPTY_DLL } : {})
+        ...this.platformAdapter.getEnvSanitizedTraceExtra()
       })
     }
-
-    // On macOS/Linux, launch the default shell as a login shell so that
-    // profile files (.zprofile, .bash_profile, .profile) are sourced.
-    // This matches Terminal.app / iTerm2 behavior and ensures PATH includes
-    // Homebrew, nvm, pyenv, rbenv, etc. — critical when Electron is launched
-    // from Finder/Dock where process.env.PATH is minimal (/usr/bin:/bin).
-    if (!command && platform() !== 'win32') {
-      execArgs = ['-l']
-    }
-
-    // Windows PowerShell CWD tracking is handled by the INLINE -Command
-    // prompt wrapper injected below (OSC 633 + OSC 7), the same richer path
-    // macOS/Linux use. RC-1 (2026-07 bundles): the previous pwsh.ps1
-    // dot-source was blocked by ExecutionPolicy / AppLocker / MOTW on
-    // locked-down machines — an inline -Command string is exempt from every
-    // script-FILE execution gate (see powershell-inline-integration.ts).
-    // The even older OSC 9;9 `-EncodedCommand` prompt was removed before
-    // that: PowerShell swallows everything after a `-Command` string as that
-    // command's arguments, so when both were emitted the `-EncodedCommand`
-    // was dead AND the two mechanisms produced a conflicting arg list.
-    // cmd.exe still uses the PROMPT env var below (no .ps1 involvement).
 
     // Inject Onward Bridge API environment variables
     const apiPort = getApiPort()
@@ -345,13 +324,13 @@ export class PtyManager {
       // app may not be ready yet, ignore
     }
 
-    // For cmd.exe on Windows, set PROMPT to emit OSC 9;9 CWD report
+    // Platform-specific default shell integration (e.g. cmd.exe OSC 9;9 PROMPT on Windows)
     const shellIntegrationEnv: Record<string, string> = {}
     let integrationMode: ShellIntegrationMode = 'none'
-    if (platform() === 'win32' && !command && this.isCmdShell(shell)) {
-      // $e = ESC, $P = current path, $e\ = ST (string terminator), $G = >
-      shellIntegrationEnv.PROMPT = '$e]9;9;$P$e\\$P$G'
-      integrationMode = 'cmd-prompt-env'
+    const platformIntegration = this.platformAdapter.getPlatformShellIntegration(shell, Boolean(command))
+    if (platformIntegration) {
+      Object.assign(shellIntegrationEnv, platformIntegration.env)
+      integrationMode = platformIntegration.mode
     }
 
     // Onward shell integration: emit OSC 633 + OSC 7 on every prompt so the
@@ -381,34 +360,45 @@ export class PtyManager {
       }
     }
 
-    if (AUTOTEST_WINDOWS_CLEAN_SHELL) execArgs = isolateWindowsShellArgsForAutotest(shellKind, execArgs)
     const initialCwd = cwd || process.env.HOME || process.env.USERPROFILE || process.cwd()
+    const preparedSpawn = this.platformAdapter.prepareSpawnCommand({
+      shellKind,
+      execArgs,
+      cwd: initialCwd
+    })
+    const spawnArgs = preparedSpawn.spawnArgs
+    const spawnCwd = preparedSpawn.spawnCwd
+    if (Object.keys(preparedSpawn.extraEnv).length > 0) {
+      Object.assign(shellIntegrationEnv, preparedSpawn.extraEnv)
+    }
+    const spawnArgsCount = Array.isArray(spawnArgs) ? spawnArgs.length : execArgs.length + 2
 
     const spawnStartMs = Date.now()
     const spawnStartUs = performanceTrace.nowUs()
     const ptyTermName = readTerminalEnvValue(inheritedEnv, 'TERM')?.trim() || 'xterm-256color'
     let ptyProcess: pty.IPty
     try {
-      ptyProcess = pty.spawn(execCommand, execArgs, {
+      ptyProcess = pty.spawn(execCommand, spawnArgs, {
         name: ptyTermName,
         cols,
         rows,
-        cwd: initialCwd,
-        ...(WINDOWS_USE_CONPTY_DLL ? { useConptyDll: true } : {}),
+        cwd: spawnCwd,
+        ...this.platformAdapter.getSpawnOptionsExtra(),
         env: buildPtySpawnEnv(
           this.getAugmentedEnv(inheritedEnv),
           shellIntegrationEnv,
-          bridgeEnv
+          bridgeEnv,
+          this.platformAdapter.platform
         )
       })
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_SPAWN, {
         terminalId: id,
         shellKind,
         shellBasename: basename(execCommand),
-        argsLen: execArgs.length,
+        argsLen: spawnArgsCount,
         cols,
         rows,
-        platform: platform(),
+        platform: this.platformAdapter.platform,
         durationMs: Date.now() - spawnStartMs,
         // Field-semantics fix (2026-07 bundles): the old flag counted env
         // KEYS only, so args-based injection (PowerShell) always reported
@@ -416,7 +406,7 @@ export class PtyManager {
         // `integrationMode` names the mechanism.
         hasShellIntegration: integrationMode !== 'none',
         integrationMode,
-        ...(platform() === 'win32' ? { useConptyDll: WINDOWS_USE_CONPTY_DLL } : {})
+        ...this.platformAdapter.getSpawnTraceExtra()
       })
       performanceTrace.recordComplete('pty.spawn', spawnStartUs, {
         terminalId: id,
@@ -424,7 +414,7 @@ export class PtyManager {
         rows,
         commandKind: command ? 'custom' : 'default-shell',
         shellKind,
-        argsCount: execArgs.length,
+        argsCount: spawnArgsCount,
         cwdProvided: Boolean(cwd),
         result: 'success'
       }, 'pty')
@@ -435,7 +425,7 @@ export class PtyManager {
         rows,
         commandKind: command ? 'custom' : 'default-shell',
         shellKind,
-        argsCount: execArgs.length,
+        argsCount: spawnArgsCount,
         cwdProvided: Boolean(cwd),
         result: 'error',
         errorType: error instanceof Error ? error.name : typeof error
@@ -462,11 +452,21 @@ export class PtyManager {
       writeQueue: Promise.resolve(),
       queuedWrites: 0,
       inputWaits: new Set(),
-      disposed: false
+      disposed: false,
+      cols,
+      rows,
+      resizeGeneration: 0,
+      altRepaintTimer: null,
+      lastAltRepaintAt: 0
     }
 
     record.exitDisposable = ptyProcess.onExit((event) => {
       record.exited = true
+      if (record.altRepaintTimer !== null) {
+        clearTimeout(record.altRepaintTimer)
+        record.altRepaintTimer = null
+      }
+      this.platformAdapter.onTerminalDispose(id)
       this.cancelInputWaits(record)
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_EXIT, {
         terminalId: id,
@@ -479,16 +479,22 @@ export class PtyManager {
     })
 
     this.instances.set(id, record)
+    this.platformAdapter.onTerminalCreate(id)
     return ptyProcess
   }
 
   write(id: string, data: string): boolean | Promise<boolean> {
     const record = this.instances.get(id)
     if (!record || record.disposed || record.exited) return false
+    const rcdPreview = isRootCauseDiagEnabled() && shouldCaptureDiagWritePreview(data)
+      ? formatDiagWritePreview(data)
+      : undefined
+    const recordCompleteOpts = rcdPreview ? { allowPreFilteredPreview: true } : undefined
     const traceArgs = {
       terminalId: id,
       writeMode: data.length <= SMALL_WRITE_THRESHOLD && record.queuedWrites === 0 ? 'direct' : 'queued',
       includesEnter: data.includes('\r') || data.includes('\n'),
+      ...(rcdPreview ? { preview: rcdPreview } : {}),
       ...performanceTrace.summarizeText('payload', data)
     }
 
@@ -498,18 +504,21 @@ export class PtyManager {
       try {
         // Short input (keystrokes, short commands): pass through directly
         record.pty.write(data)
+        this.platformAdapter.onTerminalWrite(id, data)
         performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_WRITE, {
           path: 'small',
           bytes: data.length,
+          ...(rcdPreview ? { preview: rcdPreview } : {}),
           durationMs: Date.now() - startMs,
           ok: true
         }, { terminalId: id })
-        performanceTrace.recordComplete('pty.write', startUs, { ...traceArgs, result: 'success' }, 'pty')
+        performanceTrace.recordComplete('pty.write', startUs, { ...traceArgs, result: 'success' }, 'pty', recordCompleteOpts)
         return true
       } catch (error) {
         performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_WRITE, {
           path: 'small',
           bytes: data.length,
+          ...(rcdPreview ? { preview: rcdPreview } : {}),
           durationMs: Date.now() - startMs,
           ok: false,
           error: String(error)
@@ -518,7 +527,7 @@ export class PtyManager {
           ...traceArgs,
           result: 'error',
           errorType: error instanceof Error ? error.name : typeof error
-        }, 'pty')
+        }, 'pty', recordCompleteOpts)
         console.warn('[PTY] write failed:', { id, error: String(error) })
         return false
       }
@@ -532,22 +541,24 @@ export class PtyManager {
     const startUs = performanceTrace.nowUs()
     const task = this.enqueueWrite(record, async () => {
       await this.writeLargeData(record, data)
+      this.platformAdapter.onTerminalWrite(id, data)
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_WRITE, {
         path: data.length <= SMALL_WRITE_THRESHOLD ? 'transaction-buffered' : 'large',
         bytes: data.length,
+        ...(rcdPreview ? { preview: rcdPreview } : {}),
         durationMs: Date.now() - largeStartMs,
         ok: true
       }, { terminalId: id })
     })
     return task.then(() => {
-      performanceTrace.recordComplete('pty.write', startUs, { ...traceArgs, result: 'success' }, 'pty')
+      performanceTrace.recordComplete('pty.write', startUs, { ...traceArgs, result: 'success' }, 'pty', recordCompleteOpts)
       return true
     }).catch((error) => {
       performanceTrace.recordComplete('pty.write', startUs, {
         ...traceArgs,
         result: 'error',
         errorType: error instanceof Error ? error.name : typeof error
-      }, 'pty')
+      }, 'pty', recordCompleteOpts)
       throw error
     })
   }
@@ -674,7 +685,7 @@ export class PtyManager {
         }
         phase = 'key'
         if (suffix) {
-          if (contentDelivered) await this.waitForInput(record, PROMPT_INPUT_SETTLE_MS)
+          if (contentDelivered) await this.waitForInput(record, this.platformAdapter.promptInputSettleMs)
           this.assertWritable(record)
           onBeforeWritePhase?.('key')
           record.pty.write(suffix)
@@ -728,24 +739,25 @@ export class PtyManager {
   private async writeLargeData(record: PtyRecord, data: string): Promise<void> {
     this.assertWritable(record)
     if (data.length === 0) return
-    if (data.length <= SMALL_WRITE_THRESHOLD || platform() !== 'win32') {
+    const chunkSize = this.platformAdapter.largeWriteChunkSize
+    if (data.length <= SMALL_WRITE_THRESHOLD || chunkSize === null) {
       record.pty.write(data)
       return
     }
-    await this.writeChunked(record, data)
+    await this.writeChunked(record, data, chunkSize, this.platformAdapter.largeWriteChunkDelayMs)
   }
 
-  private async writeChunked(record: PtyRecord, data: string): Promise<void> {
+  private async writeChunked(record: PtyRecord, data: string, chunkSize: number, delayMs: number): Promise<void> {
     for (let offset = 0; offset < data.length;) {
       this.assertWritable(record)
-      let end = Math.min(offset + WINDOWS_CHUNK_SIZE, data.length)
-      // Never split a UTF-16 surrogate pair across separate ConPTY writes.
+      let end = Math.min(offset + chunkSize, data.length)
+      // Never split a UTF-16 surrogate pair across separate writes.
       if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end -= 1
       const chunk = data.slice(offset, end)
       record.pty.write(chunk)
       offset = end
-      if (offset < data.length) {
-        await this.waitForInput(record, WINDOWS_CHUNK_DELAY_MS)
+      if (offset < data.length && delayMs > 0) {
+        await this.waitForInput(record, delayMs)
       }
     }
   }
@@ -754,8 +766,16 @@ export class PtyManager {
     const record = this.instances.get(id)
     if (record && !record.disposed && !record.exited) {
       const startUs = performanceTrace.nowUs()
+      record.resizeGeneration += 1
+      if (record.altRepaintTimer !== null) {
+        clearTimeout(record.altRepaintTimer)
+        record.altRepaintTimer = null
+      }
       try {
         record.pty.resize(cols, rows)
+        record.cols = cols
+        record.rows = rows
+        this.platformAdapter.onTerminalResize(id, cols, rows)
         performanceTrace.recordComplete('pty.resize', startUs, { terminalId: id, cols, rows, result: 'success' }, 'pty')
         return true
       } catch (error) {
@@ -771,6 +791,94 @@ export class PtyManager {
       }
     }
     return false
+  }
+
+  /**
+   * Request a full-screen repaint from an alternate-screen TUI whose hidden
+   * output buffer experienced a lossy head trim. Uses a unified, guarded
+   * `rows - 1 -> 16 ms -> rows` PTY resize nudge across Windows, macOS, and
+   * Linux:
+   *   - On POSIX, `ioctl(TIOCSWINSZ)` delivers kernel `SIGWINCH` directly to
+   *     the controlling TTY's real foreground process group (`tpgid`) WITH an
+   *     observable dimension transition (whereas `process.kill(-shellPid,
+   *     'SIGWINCH')` misses foreground job groups and same-size `SIGWINCH` is
+   *     ignored by Node's `tty.WriteStream._refreshSize()`).
+   *   - On Windows, ConPTY forwards the window-size event to the foreground
+   *     console TUI.
+   * Guarded by per-terminal cooldown and `resizeGeneration` race protection so
+   * real user resizes always win and normal tab switches never nudge geometry.
+   */
+  requestAltScreenRepaint(id: string): AltScreenRepaintResult {
+    const record = this.instances.get(id)
+    if (!record || record.disposed || record.exited) {
+      return { triggered: false, strategy: 'skipped', reason: 'unavailable' }
+    }
+
+    const now = Date.now()
+    if (record.lastAltRepaintAt > 0 && now - record.lastAltRepaintAt < ALT_SCREEN_REPAINT_COOLDOWN_MS) {
+      return {
+        triggered: false,
+        strategy: 'skipped',
+        reason: 'cooldown',
+        cols: record.cols,
+        rows: record.rows
+      }
+    }
+
+    const cols = record.cols
+    const rows = record.rows
+    if (cols < 2 || rows < 3) {
+      return {
+        triggered: false,
+        strategy: 'skipped',
+        reason: 'rows-too-small',
+        cols,
+        rows
+      }
+    }
+
+    if (record.altRepaintTimer !== null) {
+      clearTimeout(record.altRepaintTimer)
+      record.altRepaintTimer = null
+    }
+
+    const expectedGeneration = record.resizeGeneration
+    try {
+      record.pty.resize(cols, rows - 1)
+    } catch {
+      return {
+        triggered: false,
+        strategy: 'skipped',
+        reason: 'nudge-resize-failed',
+        cols,
+        rows
+      }
+    }
+
+    record.lastAltRepaintAt = now
+    record.altRepaintTimer = setTimeout(() => {
+      record.altRepaintTimer = null
+      if (record.disposed || record.exited || record.resizeGeneration !== expectedGeneration) {
+        return
+      }
+      try {
+        record.pty.resize(cols, rows)
+      } catch (error) {
+        console.warn('[PTY] alt-screen repaint restore resize failed:', {
+          id,
+          cols,
+          rows,
+          error: String(error)
+        })
+      }
+    }, ALT_SCREEN_REPAINT_NUDGE_DELAY_MS)
+
+    return {
+      triggered: true,
+      strategy: 'resize-nudge',
+      cols,
+      rows
+    }
   }
   // Parse cwd-bearing OSC reports from the PTY data stream (main-side).
   //
@@ -800,7 +908,16 @@ export class PtyManager {
     }
     const m7 = PtyManager.OSC_7_RE.exec(data)
     if (!m633 && m7) {
-      rawCwd = parseOsc7Cwd(m7[1])
+      let localHostname: string | undefined
+      try {
+        localHostname = hostname()
+      } catch {
+        localHostname = undefined
+      }
+      rawCwd = parseOsc7Cwd(m7[1], {
+        platform: process.platform,
+        localHostname
+      })
       dialect = 'osc7'
     }
     if (!dialect) return
@@ -819,6 +936,22 @@ export class PtyManager {
         rawCwd: (rawCwd ?? '').slice(0, 512)
       })
     }
+  }
+
+  /**
+   * Feed PTY output chunk and current alternate-screen state into the active
+   * platform lifecycle adapter (Windows CONIN$ self-heal; no-op on macOS/Linux).
+   */
+  observeOutput(id: string, data: string, altScreen?: boolean): void {
+    this.platformAdapter.onTerminalOutput(id, data, altScreen)
+  }
+
+  /**
+   * Cache a known-healthy Windows TUI `CONIN$` mode (with `0x0200` set) so
+   * surgical self-heal restores the exact prior mode instead of falling back.
+   */
+  recordHealthyWindowsConin(id: string, conin: number | null): void {
+    this.platformAdapter.recordHealthyInputMode(id, conin)
   }
 
   /**
@@ -843,7 +976,7 @@ export class PtyManager {
   getShellKind(id: string): PtyShellKind {
     const record = this.instances.get(id)
     if (record) return record.shellKind
-    return platform() === 'win32' ? 'unknown' : 'posix'
+    return this.platformAdapter.detectShellKind('')
   }
 
   dispose(id: string): boolean {
@@ -851,12 +984,18 @@ export class PtyManager {
     if (record) {
       const startUs = performanceTrace.nowUs()
       record.disposed = true
+      if (record.altRepaintTimer !== null) {
+        clearTimeout(record.altRepaintTimer)
+        record.altRepaintTimer = null
+      }
+      this.platformAdapter.onTerminalDispose(id)
       this.cancelInputWaits(record)
       this.disposeExternalListeners(record)
-      this.killRecord(record)
-      record.exitDisposable.dispose()
       this.instances.delete(id)
       this.cwdMap.delete(id)
+      this.platformAdapter.disposeTerminal(id, record, (target, escalate, terminalIdOverride) => {
+        this.killRecord(target as PtyRecord, escalate, terminalIdOverride)
+      })
       performanceTrace.markTaskIdle(id, 'dispose')
       performanceTrace.recordComplete('pty.dispose', startUs, { terminalId: id, result: 'success' }, 'pty')
       return true
@@ -871,6 +1010,18 @@ export class PtyManager {
   hasLiveTerminal(id: string): boolean {
     const record = this.instances.get(id)
     return Boolean(record && !record.disposed && !record.exited)
+  }
+
+  listLiveTerminalPids(): Array<{ terminalId: string; ptyPid: number }> {
+    const result: Array<{ terminalId: string; ptyPid: number }> = []
+    for (const [terminalId, record] of this.instances) {
+      if (record.disposed || record.exited) continue
+      const ptyPid = record.pty.pid
+      if (typeof ptyPid === 'number' && Number.isInteger(ptyPid) && ptyPid > 0) {
+        result.push({ terminalId, ptyPid })
+      }
+    }
+    return result
   }
 
   registerListeners(id: string, disposables: pty.IDisposable[]): boolean {
@@ -889,43 +1040,11 @@ export class PtyManager {
     const env = { ...baseEnv }
     const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH'
     const current = env[pathKey] || ''
-    const extras: string[] = []
-
-    if (platform() === 'win32') {
-      const appData = process.env.APPDATA || ''
-      if (appData) extras.push(join(appData, 'npm'))
-      extras.push('C:\\Program Files\\nodejs')
-    } else {
-      extras.push(
-        join(homedir(), '.local', 'bin'),
-        '/usr/local/bin',
-        '/opt/homebrew/bin',
-        '/opt/homebrew/sbin',
-        '/opt/local/bin',
-        '/usr/local/sbin'
-      )
-    }
+    const extras = this.platformAdapter.getExtraPathDirs()
 
     const merged = [...current.split(delimiter).filter(Boolean), ...extras]
     env[pathKey] = Array.from(new Set(merged)).join(delimiter)
     return env
-  }
-
-  private isCmdShell(shell: string): boolean {
-    const lower = shell.toLowerCase()
-    return lower.includes('cmd') && !lower.includes('powershell') && !lower.includes('pwsh')
-  }
-
-  private detectShellKind(command: string): PtyShellKind {
-    if (platform() !== 'win32') return 'posix'
-    const name = basename(command).toLowerCase()
-    if (name === 'pwsh' || name === 'pwsh.exe' || name === 'powershell' || name === 'powershell.exe') {
-      return 'powershell'
-    }
-    if (name === 'cmd' || name === 'cmd.exe') {
-      return 'cmd'
-    }
-    return 'unknown'
   }
 
   /**
@@ -1119,6 +1238,7 @@ export class PtyManager {
     for (const id of Array.from(this.instances.keys())) {
       this.dispose(id)
     }
+    this.platformAdapter.clearAllTerminals()
     this.cwdMap.clear()
   }
 
@@ -1138,20 +1258,8 @@ export class PtyManager {
 
   /**
    * Hang up every terminal, then force-kill only what refused the hangup.
-   *
-   * 1. Snapshot the foreground-group descendants BEFORE signalling (a shell
-   *    exiting reparents its jobs to PID 1, severing the ppid link). The
-   *    snapshot is local to this call — pids are never remembered across
-   *    calls, because a pid held past its process's death can be recycled.
-   * 2. SIGHUP the shells and the foreground groups (what a real terminal
-   *    hangup does). Background `nohup` / `disown` / `setsid` jobs are left to
-   *    the shell's own forwarding, which honours the user's intent.
-   * 3. After the grace, SIGKILL surviving shells, and surviving descendants
-   *    only after re-verifying pid + pgid + start time against a fresh table.
-   *    Any snapshot failure skips descendant escalation (fail-safe: never
-   *    kill what cannot be identified).
-   * Windows: node-pty's ConPTY kill terminates the console process list, so
-   * only the shell-level escalation applies there.
+   * Platform-specific snapshot / hangup / descendant-escalation logic lives in
+   * `PtyPlatformAdapter` (`pty-platform-posix.ts` / `pty-platform-win32.ts`).
    */
   async shutdownAll(graceMs: number = 300, escalateMs: number = 200): Promise<{
     total: number
@@ -1164,6 +1272,7 @@ export class PtyManager {
     const startUs = performanceTrace.nowUs()
     const records = Array.from(this.instances.entries())
     if (records.length === 0) {
+      await this.platformAdapter.drainPendingPaneCleanups(Math.max(0, graceMs))
       const empty = { total: 0, closed: 0, timedOut: 0, descendantTargets: 0, descendantEscalated: 0, descendantUnverified: 0 }
       performanceTrace.recordComplete('pty.shutdown_all', startUs, empty, 'pty')
       return empty
@@ -1171,105 +1280,43 @@ export class PtyManager {
 
     for (const [, record] of records) {
       record.disposed = true
+      if (record.altRepaintTimer !== null) {
+        clearTimeout(record.altRepaintTimer)
+        record.altRepaintTimer = null
+      }
       this.cancelInputWaits(record)
       this.disposeExternalListeners(record)
     }
+    this.platformAdapter.clearAllTerminals()
 
-    const shellPids = records
-      .map(([, record]) => record.pty.pid)
-      .filter((pid): pid is number => typeof pid === 'number' && pid > 0)
-    let targets: HangupEscalationTarget[] = []
-    let winDescendantTargets: ProcessTableRow[] = []
-    let hasWinProcessSnapshot = false
-    if (process.platform !== 'win32' && shellPids.length > 0) {
-      const table = await this.snapshotDetailedTable()
-      if (table) targets = selectHangupEscalationTargets(table, shellPids)
-    } else if (process.platform === 'win32' && shellPids.length > 0) {
-      const table = await this.snapshotProcessTable()
-      if (table) {
-        hasWinProcessSnapshot = true
-        for (const [, record] of records) {
-          const agent = (record.pty as unknown as {
-            _agent?: {
-              _innerPid?: number
-              _getConsoleProcessList?: () => Promise<number[]>
-              _flushDataAndCleanUp?: () => void
-              _cleanUpProcess?: () => void
-              _conoutSocketWorker?: {
-                _drainDataAndClose?: () => void
-                _destroySocket?: () => Promise<void>
-              }
-            }
-          })._agent
-          if (agent) {
-            if (typeof agent._getConsoleProcessList === 'function') {
-              const shellPid = typeof record.pty.pid === 'number' && record.pty.pid > 0
-                ? record.pty.pid
-                : (typeof agent._innerPid === 'number' && agent._innerPid > 0 ? agent._innerPid : 0)
-              agent._getConsoleProcessList = () => Promise.resolve(shellPid > 0 ? [shellPid] : [])
-            }
-            if (typeof agent._cleanUpProcess === 'function') {
-              agent._flushDataAndCleanUp = () => { agent._cleanUpProcess?.() }
-            }
-            if (agent._conoutSocketWorker && typeof agent._conoutSocketWorker._destroySocket === 'function') {
-              agent._conoutSocketWorker._drainDataAndClose = () => {
-                void agent._conoutSocketWorker?._destroySocket?.()
-              }
-            }
-          }
-        }
-        const byPid = new Map(table.map((row) => [row.pid, row]))
-        for (const pid of collectAllDescendantPids(table, shellPids)) {
-          const row = byPid.get(pid)
-          if (row) winDescendantTargets.push(row)
-        }
-      }
-    }
+    const shutdownCtx = await this.platformAdapter.prepareShutdown(records)
 
     for (const [, record] of records) {
       this.killRecord(record)
     }
-    for (const pgid of new Set(targets.map((target) => target.pgid))) {
-      try { process.kill(-pgid, 'SIGHUP') } catch { /* group already gone */ }
-    }
+    this.platformAdapter.signalShutdownDescendants(shutdownCtx)
 
     const graceDeadline = Date.now() + Math.max(0, graceMs)
-    const targetPids = process.platform === 'win32'
-      ? winDescendantTargets.map((target) => target.pid)
-      : targets.map((target) => target.pid)
     const firstPass = await Promise.all(
       records.map(([, record]) => this.waitForExit(record, Math.max(0, graceDeadline - Date.now())))
     )
-    const targetWaitBudgetMs = process.platform === 'win32'
-      ? Math.min(50, Math.max(0, graceDeadline - Date.now()))
-      : Math.max(0, graceDeadline - Date.now())
-    await this.waitForPidsExit(targetPids, targetWaitBudgetMs)
+    const targetWaitBudgetMs = this.platformAdapter.getShutdownGraceTargetWaitBudgetMs(
+      Math.max(0, graceDeadline - Date.now())
+    )
+    await this.waitForPidsExit(shutdownCtx.targetPids, targetWaitBudgetMs)
 
     const survivors = records.filter((_, idx) => !firstPass[idx] && !records[idx][1].exited)
-    const survivingTargets = targets.filter((target) => this.isPidAlive(target.pid))
-    const survivingWinTargets = winDescendantTargets.filter((target) => this.isPidAlive(target.pid))
+    const hasSurvivingTargets = shutdownCtx.targetPids.some((pid) => this.isPidAlive(pid))
+    let totalSurvivingTargets = 0
     let escalatedPids: number[] = []
-    if (survivors.length > 0 || survivingTargets.length > 0 || survivingWinTargets.length > 0) {
+    if (survivors.length > 0 || hasSurvivingTargets) {
       for (const [, record] of survivors) {
         this.killRecord(record, true)
       }
-      if (survivingTargets.length > 0) {
-        const fresh = await this.snapshotDetailedTable()
-        escalatedPids = fresh ? verifyEscalationTargets(survivingTargets, fresh) : []
-        for (const pid of escalatedPids) {
-          try { process.kill(pid, 'SIGKILL') } catch { /* exited after verification */ }
-        }
-      } else if (survivingWinTargets.length > 0) {
-        const fresh = await this.snapshotProcessTable()
-        if (fresh) {
-          const freshByPid = new Map(fresh.map((row) => [row.pid, row]))
-          escalatedPids = survivingWinTargets
-            .filter((target) => freshByPid.get(target.pid)?.name === target.name)
-            .map((target) => target.pid)
-        }
-        for (const pid of escalatedPids) {
-          try { process.kill(pid, 'SIGKILL') } catch { /* exited after verification */ }
-        }
+      if (hasSurvivingTargets) {
+        const escalated = await this.platformAdapter.escalateSurvivingDescendants(shutdownCtx)
+        totalSurvivingTargets = escalated.survivingCount
+        escalatedPids = escalated.escalatedPids
       }
       const escalateDeadline = Date.now() + Math.max(0, escalateMs)
       await Promise.all(
@@ -1278,13 +1325,11 @@ export class PtyManager {
       await this.waitForPidsExit(escalatedPids, Math.max(0, escalateDeadline - Date.now()))
     }
 
+    await this.platformAdapter.drainPendingPaneCleanups(Math.max(0, escalateMs))
+
     let closed = 0
     for (const [id, record] of records) {
-      const shellDeadOnWin = process.platform === 'win32'
-        && typeof record.pty.pid === 'number'
-        && record.pty.pid > 0
-        && !this.isPidAlive(record.pty.pid)
-      if (record.exited || shellDeadOnWin) {
+      if (this.platformAdapter.isRecordClosedAfterShutdown(record)) {
         record.exited = true
         closed += 1
       }
@@ -1294,52 +1339,16 @@ export class PtyManager {
     }
     this.cwdMap.clear()
 
-    const totalDescendantTargets = process.platform === 'win32' ? winDescendantTargets.length : targets.length
-    const totalSurvivingTargets = process.platform === 'win32' ? survivingWinTargets.length : survivingTargets.length
     const summary = {
       total: records.length,
       closed,
       timedOut: records.length - closed,
-      descendantTargets: totalDescendantTargets,
+      descendantTargets: shutdownCtx.descendantTargetCount,
       descendantEscalated: escalatedPids.length,
-      descendantUnverified: totalSurvivingTargets - escalatedPids.length
+      descendantUnverified: Math.max(0, totalSurvivingTargets - escalatedPids.length)
     }
     performanceTrace.recordComplete('pty.shutdown_all', startUs, summary, 'pty')
     return summary
-  }
-
-  private async snapshotProcessTable(budgetMs: number = 250): Promise<ProcessTableRow[] | null> {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    try {
-      return await Promise.race([
-        listProcessTable(),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), budgetMs)
-          timer.unref?.()
-        })
-      ])
-    } catch {
-      return null
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
-  }
-
-  private async snapshotDetailedTable(budgetMs: number = 250): Promise<DetailedProcessRow[] | null> {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    try {
-      return await Promise.race([
-        listProcessTableDetailed(),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), budgetMs)
-          timer.unref?.()
-        })
-      ])
-    } catch {
-      return null
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
   }
 
   private isPidAlive(pid: number): boolean {
@@ -1369,23 +1378,10 @@ export class PtyManager {
     record.externalDisposables = []
   }
 
-  private killRecord(record: PtyRecord, escalate = false): void {
-    const terminalId = this.findIdForRecord(record)
-    const pid = record.pty.pid
+  private killRecord(record: PtyRecord, escalate = false, terminalIdOverride?: string): void {
+    const terminalId = terminalIdOverride ?? this.findIdForRecord(record)
     try {
-      if (escalate && process.platform !== 'win32') {
-        if (typeof pid === 'number' && pid > 0) {
-          try { process.kill(-pid, 'SIGKILL') } catch { /* process may not be group leader */ }
-          try { process.kill(pid, 'SIGKILL') } catch { /* already exited */ }
-        }
-        try { record.pty.kill('SIGKILL') } catch { /* ignore */ }
-      } else if (escalate) {
-        if (typeof pid === 'number' && pid > 0) {
-          try { process.kill(pid, 'SIGKILL') } catch { /* already exited */ }
-        }
-      } else {
-        record.pty.kill()
-      }
+      this.platformAdapter.killRecord(record, escalate)
       performanceTrace.record(PERF_TRACE_EVENT.MAIN_PTY_KILL, {
         terminalId,
         shellKind: record.shellKind,

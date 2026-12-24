@@ -19,10 +19,12 @@ import { ZipFile } from 'yazl'
 import yauzl from 'yauzl'
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
-import { tmpdir } from 'os'
+import { release, tmpdir } from 'os'
 import { createHash } from 'crypto'
 import { inflateRawSync } from 'zlib'
 import { execFileSync } from 'child_process'
+import { resolveTerminalPlatformProfile } from '../shared/terminal-platform-profile.ts'
+import { getActiveWindowsConptyRuntimeInfo } from './windows-conpty-runtime-info.ts'
 
 export interface DiagnosticBundleAppInfo {
   version: string
@@ -661,7 +663,7 @@ function classifyWindowsCwdVolume(
   cwd: string,
   mappedDriveCache: Map<string, boolean>
 ): 'unc' | 'mapped-network' | 'local-or-unknown' {
-  if (/^\\\\/.test(cwd)) return 'unc'
+  if (/^(?:\\\\|\/\/)/.test(cwd)) return 'unc'
   const driveMatch = /^([A-Za-z]):[\\/]/.exec(cwd)
   if (!driveMatch) return 'local-or-unknown'
   const drive = driveMatch[1].toUpperCase()
@@ -695,6 +697,7 @@ function renderSystemInfo(ctx: SystemInfoContext): string {
   lines.push(`generatedAt=${ctx.isoTs}`)
   lines.push(`platform=${process.platform}`)
   lines.push(`arch=${process.arch}`)
+  lines.push(`osRelease=${release()}`)
   lines.push(`nodeVersion=${process.versions.node}`)
   lines.push(`v8Version=${process.versions.v8}`)
   lines.push(`electronVersion=${process.versions.electron ?? ctx.appInfo?.electronVersion ?? 'unknown'}`)
@@ -718,6 +721,25 @@ function renderSystemInfo(ctx: SystemInfoContext): string {
     }
   }
   if (process.platform === 'win32') {
+    const conptyProfile = resolveTerminalPlatformProfile({
+      platform: process.platform,
+      osRelease: release(),
+      env: process.env
+    })
+    const conptyStaged = conptyProfile.windowsUseConptyDll
+      ? getActiveWindowsConptyRuntimeInfo()
+      : null
+    lines.push('')
+    lines.push('# Windows ConPTY runtime (Onward-managed OpenConsole vs inbox conhost)')
+    lines.push(`conptyBackend=${conptyProfile.ptyBackend}`)
+    lines.push(`conptyRuntimeVersion=${conptyProfile.conptyRuntimeVersion ?? '(inbox)'}`)
+    lines.push(`windowsPtyBuildNumber=${conptyProfile.windowsPty?.buildNumber ?? '(unset)'}`)
+    if (conptyStaged) {
+      lines.push(`conptyStagedManagedBy=${conptyStaged.managedBy ?? '(unmanaged)'}`)
+      lines.push(`conptyStagedVersion=${conptyStaged.version ?? '(unknown)'}`)
+      lines.push(`conptyStagedBinariesPresent=${String(conptyStaged.binariesPresent)}`)
+    }
+
     // 2026-07 bundle-analysis P1: the shell-integration RC-1 diagnosis
     // needed the machine's script-policy environment and the cwd's volume
     // class (network drives drive the RC-2 timeout) — neither was captured.

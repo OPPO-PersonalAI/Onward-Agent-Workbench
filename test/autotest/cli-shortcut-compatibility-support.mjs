@@ -97,14 +97,25 @@ function terminalInstaller(globals) {
   return evaluate(`function install(terminal, navigator) { const ${adapter.getText(file)}; return inputAdapter; }`, 'install', globals)
 }
 
-function terminalOptions() {
+function terminalOptions(platform = 'win32', platformProfile) {
   const optionsFile = source(path.join(XTERM_ROOT, 'common/services/OptionsService.ts'))
   const defaults = one(optionsFile, node => ts.isVariableDeclaration(node) && node.name.getText(optionsFile) === 'DEFAULT_OPTIONS', 'xterm default options')
   const file = source('src/terminal/terminal-session-manager.ts')
   const expression = one(file, node => ts.isNewExpression(node) && node.expression.getText(file) === 'XTerm', 'terminal constructor')
-  const inherited = evaluate(`const defaults = ${defaults.initializer.getText(optionsFile)};`, 'defaults', { isMac: false })
+  const { resolveTerminalPlatformProfile } = loader(platform).load(path.join(ROOT, 'electron/shared/terminal-platform-profile.ts'))
+  const resolvedProfile = platformProfile ?? resolveTerminalPlatformProfile({
+    platform,
+    osRelease: platform === 'win32' ? '10.0.26100' : '',
+    env: {}
+  })
+  const inherited = evaluate(`const defaults = ${defaults.initializer.getText(optionsFile)};`, 'defaults', { isMac: platform === 'darwin' })
   const explicit = evaluate(`const explicit = ${expression.arguments[0].getText(file)};`, 'explicit', {
-    options: {}, buildTheme: () => ({}), resolveTerminalFontSize: () => 12, resolveTerminalFontFamily: () => 'monospace'
+    options: {},
+    buildTheme: () => ({}),
+    resolveTerminalFontSize: () => 12,
+    resolveTerminalFontFamily: () => 'monospace',
+    platformProfile: resolvedProfile,
+    window: { electronAPI: { platform, terminalPlatformProfile: resolvedProfile } }
   })
   return { ...inherited, ...explicit }
 }
@@ -189,7 +200,13 @@ export function createHarness(platform, options = {}) {
     performanceTrace: { record() {} }, PERF_TRACE_EVENT, IPC
   })
   setup(window)
-  const rawOptions = { ...terminalOptions(), macOptionIsMeta: options.macOptionIsMeta === true }
+  const { resolveTerminalPlatformProfile } = load(path.join(ROOT, 'electron/shared/terminal-platform-profile.ts'))
+  const platformProfile = resolveTerminalPlatformProfile({
+    platform,
+    osRelease: platform === 'win32' ? '10.0.26100' : '',
+    env: {}
+  })
+  const rawOptions = { ...terminalOptions(platform, platformProfile), macOptionIsMeta: options.macOptionIsMeta === true }
   const Keyboard = xtermKeyMethods({ evaluateKeyboardEvent, KeyboardResultType, C0 })
   const keyboard = new Keyboard()
   const coreService = {
@@ -232,9 +249,9 @@ export function createHarness(platform, options = {}) {
   const { terminalClipboardPayload } = load(path.join(ROOT, 'src/terminal/terminal-clipboard.ts'))
   const traces = []
   const inputAdapter = terminalInstaller({
-    TerminalInputAdapter, id: 'fixture-terminal', PERF_TRACE_EVENT,
+    TerminalInputAdapter, id: 'fixture-terminal', PERF_TRACE_EVENT, platformProfile,
     perfTraceDiagnostic: (name, detail) => traces.push({ name, ...detail }),
-    window: { electronAPI: { platform, clipboard: { async readTerminal() {
+    window: { electronAPI: { platform, terminalPlatformProfile: platformProfile, clipboard: { async readTerminal() {
       textReads.push(activeClipboard.formats.slice())
       return terminalClipboardPayload(activeClipboard.formats, () => activeClipboard.text)
     } } } }

@@ -102,6 +102,7 @@ export function Terminal({
   useEffect(() => {
     if (!containerRef.current || isInitialized.current) return
 
+    const windowsPty = window.electronAPI?.terminalPlatformProfile?.windowsPty
     const terminal = new XTerm({
       theme: getTheme(theme),
       fontSize,
@@ -111,7 +112,8 @@ export function Terminal({
       allowProposedApi: true,
       scrollback: 10000,
       tabStopWidth: 8,
-      rightClickSelectsWord: true
+      rightClickSelectsWord: true,
+      ...(windowsPty ? { windowsPty } : {})
     })
 
     const fitAddon = new FitAddon()

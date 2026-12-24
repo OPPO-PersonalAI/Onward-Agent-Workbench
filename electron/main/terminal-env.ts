@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { shouldUseWindowsConptyDll } from '../shared/terminal-platform-profile.ts'
+
+export { shouldUseWindowsConptyDll }
+
 export interface TerminalEnvVarEntry {
   key?: string
   value?: string
@@ -54,11 +58,6 @@ export function isolateWindowsShellArgsForAutotest(kind: string, args: string[])
   if (kind === 'powershell') return ['-NoProfile', '-NonInteractive', ...args]
   if (kind === 'cmd') return ['/d', ...args]
   return args.slice()
-}
-
-/** Windows ConPTY bundled DLL opt-in gate (ONWARD_WINDOWS_USE_CONPTY_DLL=1). */
-export function shouldUseWindowsConptyDll(runtimePlatform: string, env: NodeJS.ProcessEnv): boolean {
-  return runtimePlatform === 'win32' && env.ONWARD_WINDOWS_USE_CONPTY_DLL === '1'
 }
 
 function findEnvKey(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {

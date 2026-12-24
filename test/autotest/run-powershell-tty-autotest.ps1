@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 OPPO
+﻿# SPDX-FileCopyrightText: 2026 OPPO
 # SPDX-License-Identifier: Apache-2.0
 
 # Test suite: PowerShell TTY — default shell detection, Ctrl+C copy logic, context menu rendering
@@ -37,26 +37,28 @@ if (-not $pwshFound) {
 }
 
 # ────────────────────────────────────────
-# TC-2  pty-manager.ts contains resolveWindowsShell with correct priority
+# TC-2  pty-manager.ts + pty-platform-win32.ts contain resolveWindowsShell with correct priority
 # ────────────────────────────────────────
-Write-Host "`n[TC-2] pty-manager.ts: resolveWindowsShell priority order"
+Write-Host "`n[TC-2] pty-manager.ts + pty-platform-win32.ts: resolveWindowsShell priority order"
 $ptyFile = Get-Content (Join-Path $RootDir "electron\main\pty-manager.ts") -Raw
+$ptyWin32File = Get-Content (Join-Path $RootDir "electron\main\pty-platform-win32.ts") -Raw
+$ptyCombined = $ptyFile + "`n" + $ptyWin32File
 
-if ($ptyFile -match "resolveWindowsShell") {
-  Pass "TC-2a: resolveWindowsShell method exists"
+if ($ptyWin32File -match "resolveWindowsShell") {
+  Pass "TC-2a: resolveWindowsShell exists in pty-platform-win32.ts"
 } else {
-  Fail "TC-2a" "resolveWindowsShell method not found"
+  Fail "TC-2a" "resolveWindowsShell not found in pty-platform-win32.ts"
 }
 
-$pwshIdx = $ptyFile.IndexOf("pwsh.exe")
-$psIdx   = $ptyFile.IndexOf("powershell.exe")
+$pwshIdx = $ptyWin32File.IndexOf("pwsh.exe")
+$psIdx   = $ptyWin32File.IndexOf("powershell.exe")
 if ($pwshIdx -ge 0 -and $psIdx -ge 0 -and $pwshIdx -lt $psIdx) {
   Pass "TC-2b: pwsh.exe checked before powershell.exe"
 } else {
   Fail "TC-2b" "Priority order wrong or candidates missing"
 }
 
-if ($ptyFile -match "cmd\.exe") {
+if ($ptyWin32File -match "cmd\.exe") {
   Pass "TC-2c: cmd.exe fallback present"
 } else {
   Fail "TC-2c" "cmd.exe fallback missing"
@@ -112,7 +114,7 @@ if ($ptyFile -match "USERPROFILE") {
 }
 
 # TC-2k: cmd.exe PROMPT env var for OSC 9;9
-if ($ptyFile -match "shellIntegrationEnv" -and $ptyFile -match '\$e\]9;9;') {
+if ($ptyCombined -match "shellIntegrationEnv" -and $ptyWin32File -match '\$e\]9;9;') {
   Pass "TC-2k: cmd.exe PROMPT with OSC 9;9 CWD report"
 } else {
   Fail "TC-2k" "cmd.exe PROMPT OSC 9;9 integration missing"
