@@ -174,5 +174,8 @@ export class InputPriorityLane {
 export const inputPriorityLane = new InputPriorityLane()
 
 if (typeof window !== 'undefined') {
-  ;(window as unknown as { __onwardInputPriorityLane?: InputPriorityLane }).__onwardInputPriorityLane = inputPriorityLane
+  const debugAPI = (window as unknown as { electronAPI?: { debug?: { autotest?: boolean; enabled?: boolean } } }).electronAPI?.debug
+  if (debugAPI?.autotest || debugAPI?.enabled) {
+    ;(window as unknown as { __onwardInputPriorityLane?: InputPriorityLane }).__onwardInputPriorityLane = inputPriorityLane
+  }
 }

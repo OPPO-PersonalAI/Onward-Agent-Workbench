@@ -27,9 +27,18 @@ import { getTelemetryService } from './telemetry/telemetry-service'
 import { getTelemetryConsent, setTelemetryConsent } from './telemetry/telemetry-consent'
 import { applyTerminalUserEnvVars, sanitizeTerminalEnvWithReport } from './terminal-env'
 import { TerminalDataBuffer } from './terminal-data-buffer'
+import { planGlobalHiddenBudgetTrims } from '../shared/terminal-hidden-trim.ts'
 import { classifyAutomatedTerminalProtocolReply } from '../shared/terminal-protocol-reply'
 import { createScreenModeState, scanScreenMode, shouldBlockChangeWorkdirForTui, TerminalScreenModeState } from './terminal-screen-mode'
+import { rootCauseDiagRuntime } from './root-cause-diag-runtime'
 import {
+  canUseAutotestOnlyDebugIpc,
+  canUseGeneralDebugIpc,
+  canUseGitDiffDebugStatsIpc,
+  canUsePerfTraceControlIpc
+} from '../shared/release-debug-gates.ts'
+import {
+  clearGitMetaCache,
   getTerminalCwd,
   getTerminalGitInfo,
   setRepoProbeTimeoutOverrideForAutotest,
@@ -56,6 +65,7 @@ import {
   projectFilesExist,
 } from './project-editor-utils'
 import { projectFsWorkerClient } from './project-fs-worker-client'
+import { outlineWorkerClient } from './outline-worker-client'
 import { sqliteWorkerClient } from './sqlite-worker-client'
 import { getSettingsStorage, SettingsState, ShortcutConfig } from './settings-storage'
 import { registerThemeImportHandlers, cleanupThemeImportHandlers } from './theme-import-handlers'
@@ -90,7 +100,9 @@ import { ImageWatchManager } from './image-watch-manager'
 import { ProjectRootWatcherHub } from './project-root-watcher-hub'
 import { ProjectTreeWatchManager } from './project-tree-watch-manager'
 import { watcherService } from './watcher-service-client'
-import { gitDiffCacheInvalidator } from './git-diff-cache-invalidator'
+import { gitDiffCacheInvalidator, normaliseGitDiffInvalidationTargets } from './git-diff-cache-invalidator'
+import { discoverGitRepoFs } from './git-repo-discover-fs'
+import { toFileUrl } from './file-url-utils'
 import {
   fetchFileContentWithCache,
   gitDiffPrecomputeScheduler,
@@ -164,28 +176,65 @@ function invalidateGitDiffAfterKnownMutation(project: string | undefined | null,
   invalidateContentCacheForProject(project, 'invalidated-mutation')
 }
 
+async function invalidateGitDiffAfterGitMutation(
+  cwd: string,
+  repoRoot?: string,
+  files?: string[]
+): Promise<void> {
+  const primary = repoRoot || cwd
+  const candidateTargets: Array<string | null | undefined> = [primary]
+  try {
+    const discovered = await discoverGitRepoFs(primary)
+    if (discovered.ok && discovered.isRepo) {
+      candidateTargets.push(discovered.repoRoot)
+    }
+  } catch {
+    // Best-effort canonical repoRoot resolution; still invalidate `primary`.
+  }
+  for (const target of normaliseGitDiffInvalidationTargets(candidateTargets)) {
+    invalidateGitDiffAfterKnownMutation(target, files)
+  }
+}
+
 async function invalidateGitDiffAfterProjectFileSave(root: string, fullPath: string | null): Promise<void> {
-  const projects = new Set<string>([resolve(root)])
+  const projects = new Map<string, string | undefined>()
+  const addProject = (projectRoot: string, fileAbsPath: string | null): void => {
+    const normalizedProject = resolve(projectRoot)
+    if (projects.has(normalizedProject)) return
+    let relFile: string | undefined
+    if (fileAbsPath) {
+      const rel = relative(normalizedProject, fileAbsPath)
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+        relFile = rel.split(sep).join('/')
+      }
+    }
+    projects.set(normalizedProject, relFile)
+  }
+
+  addProject(root, fullPath)
+
   if (fullPath) {
     try {
-      const repoRoot = await gitIpcWorkerClient.resolveRepoRoot(dirname(fullPath))
-      if (repoRoot) projects.add(repoRoot)
+      // Discover directly on `fullPath` (not `dirname(fullPath)`) so file-level
+      // and directory `<linkfile>`s resolve to their owning `<project>` repo.
+      const discovered = await discoverGitRepoFs(fullPath)
+      if (discovered.ok && discovered.isRepo) {
+        const targetFilePath = discovered.smbLinkfileRemap?.remappedPath ?? fullPath
+        addProject(discovered.repoRoot, targetFilePath)
+      } else if (!discovered.ok) {
+        const repoRoot = await gitIpcWorkerClient.resolveRepoRoot(dirname(fullPath))
+        if (repoRoot) addProject(repoRoot, fullPath)
+      }
     } catch {
       // Non-git project saves still invalidate the editor root bucket.
     }
   }
-  for (const project of projects) {
+
+  for (const [project, relFile] of projects) {
     // A single editor save touches exactly one file — scope the invalidation
     // to it when the path sits under this project bucket (repo-relative,
     // git-style forward slashes). Anything else keeps the whole-bucket wipe.
-    let files: string[] | undefined
-    if (fullPath) {
-      const rel = relative(project, fullPath)
-      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-        files = [rel.split(sep).join('/')]
-      }
-    }
-    invalidateGitDiffAfterKnownMutation(project, files)
+    invalidateGitDiffAfterKnownMutation(project, relFile ? [relFile] : undefined)
   }
 }
 
@@ -210,7 +259,62 @@ function updateBracketedPasteMode(id: string, current: boolean, data: string): b
 
 // Active data buffers keyed by terminal ID
 const terminalDataBuffers = new Map<string, TerminalDataBuffer>()
+const terminalHiddenTrimLastTraceAt = new Map<string, number>()
+const GLOBAL_HIDDEN_BUFFER_MAX_BYTES = 16 * 1024 * 1024
+const HIDDEN_TRIM_TRACE_THROTTLE_MS = 500
 let focusedTerminalDataBufferId: string | null = null
+
+function enforceGlobalHiddenBufferBudget(): void {
+  let totalHiddenBytes = 0
+  let hiddenCount = 0
+  for (const buf of terminalDataBuffers.values()) {
+    if (!buf.isVisible()) {
+      totalHiddenBytes += buf.getBufferedBytes()
+      hiddenCount += 1
+    }
+  }
+  if (totalHiddenBytes <= GLOBAL_HIDDEN_BUFFER_MAX_BYTES || hiddenCount === 0) {
+    return
+  }
+
+  // Pass 1: attempt lossless full-clear compaction on hidden alt-screen buffers first.
+  for (const buf of terminalDataBuffers.values()) {
+    if (!buf.isVisible() && buf.isAltScreen() && buf.getBufferedBytes() > 0) {
+      totalHiddenBytes -= buf.compactHiddenAltScreen()
+      if (totalHiddenBytes <= GLOBAL_HIDDEN_BUFFER_MAX_BYTES) {
+        return
+      }
+    }
+  }
+
+  // Pass 2: trim largest / oldest hidden buffers to enforce the aggregate 16 MB ceiling.
+  const entries: Array<{ id: string; bytes: number; altScreen: boolean; lastActivityAt: number }> = []
+  for (const [tid, buf] of terminalDataBuffers) {
+    if (!buf.isVisible()) {
+      const bytes = buf.getBufferedBytes()
+      if (bytes > 0) {
+        entries.push({
+          id: tid,
+          bytes,
+          altScreen: buf.isAltScreen(),
+          lastActivityAt: buf.getLastHiddenActivityAt()
+        })
+      }
+    }
+  }
+
+  const trims = planGlobalHiddenBudgetTrims(
+    entries,
+    GLOBAL_HIDDEN_BUFFER_MAX_BYTES,
+    TerminalDataBuffer.HIDDEN_MAX_BYTES
+  )
+  for (const plan of trims) {
+    const buf = terminalDataBuffers.get(plan.id)
+    if (buf && !buf.isVisible()) {
+      buf.trimHiddenToBudget(plan.targetBytes, 'global-cap')
+    }
+  }
+}
 
 function notifyTerminalInteractiveInput(id: string): void {
   const buf = terminalDataBuffers.get(id)
@@ -436,9 +540,11 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
 
   performanceTrace.startGitRuntimeMonitor(() => gitRuntimeManager.getMetrics())
 
-  // --- Diagnostic counters (ONWARD_DEBUG=1 / ONWARD_PERF_TRACE=1) ---
+  // --- Diagnostic counters (ONWARD_DEBUG=1 / ELECTRON_ENABLE_LOGGING=1) ---
+  // `ipcDataCounters` is only populated when `shouldLog` is true; keep the 1 s
+  // interval off in normal production runs so it never wakes up on an empty Map.
   const ipcDataCounters = new Map<string, { messages: number; bytes: number }>()
-  if (shouldLog || performanceTrace.isEnabled()) {
+  if (shouldLog) {
     terminalIpcDiagTimer = setInterval(() => {
       for (const [tid, c] of ipcDataCounters) {
         if (c.messages > 0) {
@@ -551,7 +657,15 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     ),
     getWarmStatusPayload: (cwd) => {
       const state = gitStateMirrorRouter.getLatest(cwd)
-      if (!state || !state.repoRoot || !Array.isArray(state.files)) return null
+      if (
+        !state ||
+        !state.repoRoot ||
+        state.statusLoading ||
+        state.status === null ||
+        !Array.isArray(state.files)
+      ) {
+        return null
+      }
       return { files: state.files, capturedAt: state.capturedAt }
     },
     hasLiveSubscriber: (cwd) => gitWatchManager?.hasSubscribedCwd(cwd) ?? false,
@@ -621,14 +735,17 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   // about the change, so any reactive refetch the renderer kicks off lands
   // on a worker whose cache is already empty.
   gitDiffCacheInvalidator.addListener((cwd, reason, detail) => {
-    gitIpcWorkerClient.invalidateDiffCache(cwd, reason)
+    gitIpcWorkerClient.invalidateDiffCache(cwd, reason, { refsChanged: detail?.refsChanged })
     // G1 (Option A): a content-churn invalidation for a live-subscribed cwd
     // schedules a quiet-window re-warm so the next open reads warm caches
     // again. The coordinator ignores non-churn reasons and abandoned cwds.
-    if (!repoPrewarmDisabled) {
+    // `skipPrewarm` (e.g. remote SMB `.git/HEAD` split-brain quiet backoff)
+    // wipes stale caches & recycles daemons without spawning new git probes
+    // inside the 13 s SMB cache-expiry window.
+    if (!repoPrewarmDisabled && !detail?.skipPrewarm) {
       repoPrewarmCoordinator.onCwdInvalidated(cwd, reason)
     }
-    if (mainWindow.isDestroyed()) return
+    if (mainWindow.isDestroyed() || detail?.skipPrewarm) return
     // `detail.files` rides along so the renderer can keep every unaffected
     // file's warm state on a file-scoped known mutation (revert-scope fix).
     mainWindow.webContents.send(IPC.GIT_DIFF_CACHE_INVALIDATED, cwd, reason, detail)
@@ -773,6 +890,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   })
 
   ipcMain.handle(IPC.DEBUG_GET_APP_METRICS, () => {
+    if (!canUseGeneralDebugIpc(process.env)) return []
     return app.getAppMetrics()
   })
   // Autotest-only: drive the exact GPU-crash broadcast path the real
@@ -1002,6 +1120,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   // endpoint (file:// origin, CORS deliberately NOT enabled on the api
   // server) and the autotest layer must assert these transitions.
   ipcMain.handle(IPC.DEBUG_GET_INFRA_HEALTH, () => {
+    if (!canUseGeneralDebugIpc(process.env)) {
+      throw new Error('debug:get-infra-health requires ONWARD_AUTOTEST=1 or ONWARD_DEBUG=1')
+    }
     return {
       threadpool: getThreadpoolHealthSnapshot(),
       visibility: getVisibilityHealthSnapshot(),
@@ -1018,6 +1139,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     return { success: true, summary }
   })
   ipcMain.handle(IPC.DEBUG_FOCUS_WINDOW, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return false
     if (mainWindow.isDestroyed()) return false
 
     if (mainWindow.isMinimized()) {
@@ -1082,27 +1204,57 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     })
   })
   ipcMain.handle(IPC.DEBUG_GET_GIT_RUNTIME_METRICS, () => {
+    if (!canUseGeneralDebugIpc(process.env)) {
+      throw new Error('debug:get-git-runtime-metrics requires ONWARD_AUTOTEST=1 or ONWARD_DEBUG=1')
+    }
     return gitRuntimeManager.getMetrics()
   })
   ipcMain.handle(IPC.DEBUG_GET_MAIN_WORK_METRICS, () => {
+    if (!canUseGeneralDebugIpc(process.env)) {
+      throw new Error('debug:get-main-work-metrics requires ONWARD_AUTOTEST=1 or ONWARD_DEBUG=1')
+    }
     return mainWorkScheduler.getMetrics()
   })
   ipcMain.handle(IPC.DEBUG_GET_PERF_TRACE_INFO, () => {
+    if (!canUsePerfTraceControlIpc(process.env)) {
+      throw new Error('debug:get-perf-trace-info requires ONWARD_AUTOTEST=1, ONWARD_DEBUG=1, or ONWARD_PERF_TRACE=1')
+    }
     return performanceTrace.getInfo()
   })
+  ipcMain.handle(
+    IPC.DEBUG_GET_ROOT_CAUSE_DIAG_SNAPSHOT,
+    (_event, payload?: { resetTerminalId?: unknown }) => {
+      if (process.env.ONWARD_AUTOTEST !== '1') return null
+      const resetTerminalId = typeof payload?.resetTerminalId === 'string' && payload.resetTerminalId.length > 0
+        ? payload.resetTerminalId
+        : undefined
+      return rootCauseDiagRuntime.getAutotestSnapshot(resetTerminalId ? { resetTerminalId } : undefined)
+    }
+  )
   ipcMain.handle(IPC.DEBUG_GIT_DIFF_GET_DEBUG_STATS, async () => {
+    const perfDiagEnabled = getSettingsStorage().get().performanceDiagnosticsEnabled === true
+    if (!canUseGitDiffDebugStatsIpc(process.env, perfDiagEnabled)) {
+      throw new Error('debug:git-diff.get-debug-stats is disabled')
+    }
     return await inspectContentCacheStats()
   })
   ipcMain.handle(IPC.DEBUG_RESET_PERF_TRACE_METRICS, () => {
+    if (!canUseGeneralDebugIpc(process.env)) {
+      throw new Error('debug:reset-perf-trace-metrics requires ONWARD_AUTOTEST=1 or ONWARD_DEBUG=1')
+    }
     return performanceTrace.resetEventLoopMetrics()
   })
   ipcMain.handle('debug:get-api-server-port', () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return 0
     return options.getApiPort?.() ?? 0
   })
   ipcMain.handle('debug:post-api-terminal-write', async (
     _event,
     payload?: { terminalId?: unknown; text?: unknown; execute?: unknown }
   ): Promise<DebugApiTerminalWriteResult> => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) {
+      return { ok: false, status: 0, error: 'debug:post-api-terminal-write requires ONWARD_AUTOTEST=1' }
+    }
     const port = options.getApiPort?.() ?? 0
     const terminalId = typeof payload?.terminalId === 'string' ? payload.terminalId : ''
     const text = typeof payload?.text === 'string' ? payload.text : ''
@@ -1302,39 +1454,54 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     }
   })
   ipcMain.handle('performance-trace:record', (_event, payload) => {
+    if (!canUsePerfTraceControlIpc(process.env)) return
     performanceTrace.recordRendererEvent(payload)
   })
   ipcMain.handle('performance-trace:get-status', () => {
+    if (!canUsePerfTraceControlIpc(process.env)) {
+      throw new Error('performance-trace:get-status requires ONWARD_AUTOTEST=1, ONWARD_DEBUG=1, or ONWARD_PERF_TRACE=1')
+    }
     return performanceTrace.getStatus()
   })
   ipcMain.handle('performance-trace:flush', () => {
+    if (!canUsePerfTraceControlIpc(process.env)) {
+      throw new Error('performance-trace:flush requires ONWARD_AUTOTEST=1, ONWARD_DEBUG=1, or ONWARD_PERF_TRACE=1')
+    }
     return performanceTrace.flush('debug-ipc')
   })
   ipcMain.handle(IPC.DEBUG_FEEDBACK_RESET, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return
     feedbackDebugLastOpenedUrl = null
     getFeedbackStorage().debugReset()
   })
   ipcMain.handle(IPC.DEBUG_FEEDBACK_SET_MOCK_ISSUES, (_, issues) => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return
     getFeedbackStorage().debugSetMockIssues(Array.isArray(issues) ? issues : [])
   })
   ipcMain.handle(IPC.DEBUG_FEEDBACK_GET_LAST_OPENED_URL, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return null
     return feedbackDebugLastOpenedUrl
   })
   ipcMain.handle(IPC.DEBUG_SHELL_RESET, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return
     shellDebugLastOpenedPath = null
     shellDebugLastRevealedPath = null
     shellDebugLastExternalUrl = null
   })
   ipcMain.handle(IPC.DEBUG_SHELL_GET_LAST_OPENED_PATH, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return null
     return shellDebugLastOpenedPath
   })
   ipcMain.handle(IPC.DEBUG_SHELL_GET_LAST_EXTERNAL_URL, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return null
     return shellDebugLastExternalUrl
   })
   ipcMain.handle(IPC.DEBUG_SHELL_GET_LAST_REVEALED_PATH, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return null
     return shellDebugLastRevealedPath
   })
   ipcMain.handle(IPC.DEBUG_READ_TELEMETRY_LOG, () => {
+    if (!canUseAutotestOnlyDebugIpc(process.env)) return ''
     try {
       const logPath = getTelemetryService().logFilePath
       if (!logPath) return ''
@@ -1346,6 +1513,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     }
   })
   ipcMain.handle(IPC.DEBUG_QUIT, async () => {
+    if (!canUseGeneralDebugIpc(process.env)) return
     if (options.onGracefulQuitForDebug) {
       const result = await options.onGracefulQuitForDebug()
       if (!result.success) {
@@ -1441,6 +1609,22 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
               chunkCount: meta.chunkCount
             }, { terminalId: tid })
           }
+          if (
+            meta.flushReason === 'visibility' &&
+            meta.trimmedWhileHidden &&
+            terminalScreenModeStates.get(tid)?.altScreen
+          ) {
+            const repaint = ptyManager.requestAltScreenRepaint(tid)
+            performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_ALT_RESYNC_TRIGGERED, {
+              terminalId: tid,
+              triggered: repaint.triggered,
+              strategy: repaint.strategy,
+              reason: repaint.reason ?? null,
+              cols: repaint.cols ?? null,
+              rows: repaint.rows ?? null,
+              droppedBytesWhileHidden: meta.droppedBytesWhileHidden ?? 0
+            }, { terminalId: tid })
+          }
           performanceTrace.recordInstant('terminal.ipc.send', {
             terminalId: tid,
             bytes: mergedData.length,
@@ -1472,6 +1656,31 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
               heldMs: event.heldMs,
               bufferedBytes: event.bufferedBytes
             }, { terminalId: event.terminalId })
+          },
+          onHiddenTrim: (event) => {
+            const nowMs = Date.now()
+            const lastAt = terminalHiddenTrimLastTraceAt.get(event.terminalId) ?? 0
+            if (
+              event.reason === 'cap' &&
+              !event.compacted &&
+              lastAt > 0 &&
+              nowMs - lastAt < HIDDEN_TRIM_TRACE_THROTTLE_MS
+            ) {
+              return
+            }
+            terminalHiddenTrimLastTraceAt.set(event.terminalId, nowMs)
+            performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_DATA_HIDDEN_TRIMMED, {
+              terminalId: event.terminalId,
+              droppedBytes: event.droppedBytes,
+              compactedBytes: event.compactedBytes,
+              retainedBytes: event.retainedBytes,
+              capBytes: event.capBytes,
+              altScreen: event.altScreen,
+              compacted: event.compacted,
+              lossyDropped: event.lossyDropped,
+              cutKind: event.cutKind,
+              reason: event.reason
+            }, { terminalId: event.terminalId })
           }
         }
       )
@@ -1484,6 +1693,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
       terminalBracketedPasteState.set(id, false)
       terminalBracketedPasteCarry.delete(id)
       terminalScreenModeStates.set(id, createScreenModeState())
+      rootCauseDiagRuntime.onTerminalCreate(id)
 
       // Apply any fast-path state that arrived before the buffer was created
       // (e.g. setVisibility(id, false) sent before terminal:create completed).
@@ -1506,6 +1716,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
         const screenModeState = terminalScreenModeStates.get(id) ?? createScreenModeState()
         const screenModeScan = scanScreenMode(screenModeState, data)
         terminalScreenModeStates.set(id, screenModeScan.state)
+        dataBuffer.setAltScreen(screenModeScan.state.altScreen)
         for (const transition of screenModeScan.transitions) {
           performanceTrace.record(PERF_TRACE_EVENT.MAIN_TERMINAL_SCREEN_MODE_CHANGED, {
             terminalId: id,
@@ -1515,6 +1726,8 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
             bracketedPaste: bracketedPasteMode
           }, { terminalId: id })
         }
+        ptyManager.observeOutput(id, data, screenModeScan.state.altScreen)
+        rootCauseDiagRuntime.onTerminalOutput(id, data, screenModeScan.state.altScreen)
         performanceTrace.markTaskOutput(id, data.length)
         performanceTrace.recordInstant('pty.output', {
           terminalId: id,
@@ -1523,6 +1736,9 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
           flowId: performanceTrace.getTaskFlowId(id) ?? undefined
         }, 'pty')
         dataBuffer.push(data)
+        if (!dataBuffer.isVisible()) {
+          enforceGlobalHiddenBufferBudget()
+        }
 
         // PTY-output → git-activity nudge is no longer needed: the
         // GitStateMirror Worker reacts to parcel-watcher events directly,
@@ -1685,9 +1901,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
       ? join(process.resourcesPath, 'resources')
       : join(app.getAppPath(), 'resources')
     const viewerPath = join(basePath, 'pdfjs', 'app', 'viewer.html')
-    const segments = viewerPath.split(sep).join('/').split('/').map(seg => encodeURIComponent(seg))
-    const leading = viewerPath.startsWith(sep) || viewerPath.startsWith('/') ? '' : '/'
-    return `file://${leading}${segments.join('/')}`
+    return toFileUrl(viewerPath)
   })
 
   ipcMain.handle(IPC.UPDATER_GET_STATUS, () => {
@@ -1730,6 +1944,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     // (user keystrokes don't change git state; PTY output means command execution)
     if (typeof data === 'string') {
       maybeNotifyInteractiveInputForPayload(id, 'terminal:write', data)
+      rootCauseDiagRuntime.onTerminalWrite(id, data)
     }
     const flowId = traceContext?.traceFlowId
     const includesEnter = data.includes('\r') || data.includes('\n')
@@ -1840,7 +2055,12 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   ipcMain.on(IPC.TERMINAL_SET_OUTPUT_VISIBILITY, (_, id: string, visible: boolean) => {
     terminalOutputVisibilityState.set(id, visible)
     const buf = terminalDataBuffers.get(id)
-    if (buf) buf.setVisible(visible)
+    if (buf) {
+      buf.setVisible(visible)
+      if (!visible) {
+        enforceGlobalHiddenBufferBudget()
+      }
+    }
   })
 
   ipcMain.on(IPC.TERMINAL_NOTIFY_INTERACTIVE_INPUT, (_, id: string) => {
@@ -1851,6 +2071,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
 
   // Resize terminal
   ipcMain.handle(IPC.TERMINAL_RESIZE, (_, id: string, cols: number, rows: number) => {
+    rootCauseDiagRuntime.onTerminalResize(id, cols, rows)
     return performanceTrace.timeSync('ipc.invoke', {
       channel: 'terminal:resize',
       terminalId: id,
@@ -1873,11 +2094,13 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     }
     terminalFastPathState.delete(id)
     terminalOutputVisibilityState.delete(id)
+    terminalHiddenTrimLastTraceAt.delete(id)
     terminalBracketedPasteState.delete(id)
     terminalBracketedPasteCarry.delete(id)
     terminalOwners.delete(id)
     performanceTrace.record(PERF_TRACE_EVENT.MAIN_PROMPT_INPUT, { stage: 'terminal-released', terminalId: id.slice(0, 128) })
     terminalScreenModeStates.delete(id)
+    rootCauseDiagRuntime.onTerminalDispose(id)
     ipcDataCounters.delete(id)
     shellIntegrationLiveness.dispose(id)
     gitWatchManager?.unsubscribe(id)
@@ -2658,7 +2881,22 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     // branchOid; a ref-only move (push/fetch advancing origin/<branch> with HEAD
     // unchanged) moves refsDigest. Both structurally miss → fresh recompute, so a
     // prewarmed first page is a HIT and the `%D` decorations never go stale.
-    const snapshot = gitStateMirrorRouter.getLatest(cwd)
+    // Resolve canonical `repoRoot` via pure-FS discovery so `<linkfile>` aliases
+    // and subdirs look up the owning repository's mirror snapshot cleanly.
+    let snapshot = gitStateMirrorRouter.getLatest(cwd)
+    if (!snapshot || !snapshot.branchOid || !snapshot.refsDigest) {
+      try {
+        const discovered = await discoverGitRepoFs(cwd)
+        if (discovered.ok && discovered.isRepo) {
+          const canonicalSnap = gitStateMirrorRouter.getLatestForRepoRoot(discovered.repoRoot)
+          if (canonicalSnap && (!snapshot || canonicalSnap.capturedAt >= snapshot.capturedAt)) {
+            snapshot = canonicalSnap
+          }
+        }
+      } catch {
+        // Keep direct snapshot lookup on discovery failure.
+      }
+    }
     return await gitIpcWorkerClient.getHistory(cwd, options?.limit, options?.skip, snapshot?.branchOid, snapshot?.refsDigest)
   })
 
@@ -2723,19 +2961,19 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   // next click refetches fresh without waiting for the async mirror delta.
   ipcMain.handle(IPC.GIT_SAVE_FILE_CONTENT, async (_, cwd: string, filename: string, content: string) => {
     const result = await gitIpcWorkerClient.saveFileContent(cwd, filename, content)
-    if (result.success) invalidateGitDiffAfterKnownMutation(cwd, [filename])
+    if (result.success) await invalidateGitDiffAfterGitMutation(cwd, undefined, [filename])
     return result
   })
 
   ipcMain.handle(IPC.GIT_STAGE_FILE, async (_, cwd: string, filename: string, repoRoot?: string) => {
     const result = await gitIpcWorkerClient.stageFile(cwd, filename, repoRoot)
-    if (result.success) invalidateGitDiffAfterKnownMutation(repoRoot ?? cwd, [filename])
+    if (result.success) await invalidateGitDiffAfterGitMutation(cwd, repoRoot, [filename])
     return result
   })
 
   ipcMain.handle(IPC.GIT_UNSTAGE_FILE, async (_, cwd: string, filename: string, repoRoot?: string) => {
     const result = await gitIpcWorkerClient.unstageFile(cwd, filename, repoRoot)
-    if (result.success) invalidateGitDiffAfterKnownMutation(repoRoot ?? cwd, [filename])
+    if (result.success) await invalidateGitDiffAfterGitMutation(cwd, repoRoot, [filename])
     return result
   })
 
@@ -2744,7 +2982,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     // Submodule discards mutate a nested tree we cannot enumerate — keep the
     // conservative whole-bucket wipe for those.
     if (result.success) {
-      invalidateGitDiffAfterKnownMutation(repoRoot ?? cwd, file.isSubmoduleEntry ? undefined : [file.filename])
+      await invalidateGitDiffAfterGitMutation(cwd, repoRoot, file.isSubmoduleEntry ? undefined : [file.filename])
     }
     return result
   })
@@ -2755,7 +2993,16 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
 
   ipcMain.handle(IPC.GIT_UPDATE_INDEX_CONTENT, async (_, cwd: string, filename: string, content: string) => {
     const result = await gitIpcWorkerClient.updateIndexContent(cwd, filename, content)
-    if (result.success) invalidateGitDiffAfterKnownMutation(cwd, [filename])
+    if (result.success) await invalidateGitDiffAfterGitMutation(cwd, undefined, [filename])
+    return result
+  })
+
+  ipcMain.handle(IPC.GIT_TRUST_SAFE_DIRECTORY, async (_, target: string) => {
+    const result = await gitIpcWorkerClient.trustSafeDirectory(typeof target === 'string' ? target : '')
+    if (result.success && result.target) {
+      clearGitMetaCache()
+      gitStateMirrorRouter.revalidateTrustedTarget(result.target, 'safe-directory-trusted')
+    }
     return result
   })
 
@@ -2851,6 +3098,33 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
     if (result?.success && cwd) {
       gitDiffPrecomputeScheduler.onProjectInvalidated(cwd)
     }
+    return result
+  })
+
+  ipcMain.handle(IPC.OUTLINE_PARSE_SYMBOLS, async (
+    _,
+    filePath: string,
+    content: string,
+    options?: { requestKey?: string | null; maxSymbols?: number }
+  ) => {
+    const startedAt = performance.now()
+    const safePath = typeof filePath === 'string' ? filePath : ''
+    const safeContent = typeof content === 'string' ? content : ''
+    const result = await outlineWorkerClient.parseSymbols({
+      filePath: safePath,
+      content: safeContent,
+      requestKey: options?.requestKey,
+      maxSymbols: options?.maxSymbols
+    })
+    performanceTrace.record(PERF_TRACE_EVENT.MAIN_IPC_OUTLINE_PARSE, {
+      lang: result.language ?? 'unsupported',
+      supported: result.supported,
+      ok: !result.error,
+      symbolCount: result.keptCount,
+      truncated: result.truncated,
+      ...(result.superseded ? { superseded: true } : {}),
+      durationMs: +(performance.now() - startedAt).toFixed(1)
+    })
     return result
   })
 
@@ -3286,6 +3560,7 @@ export function abortBackgroundWorkForQuit(): { schedulerCancelled: number; gitQ
   })
   terminalFastPathState.clear()
   terminalOutputVisibilityState.clear()
+  terminalHiddenTrimLastTraceAt.clear()
   if (terminalIpcDiagTimer) {
     clearInterval(terminalIpcDiagTimer)
     terminalIpcDiagTimer = null
@@ -3307,6 +3582,7 @@ export function abortBackgroundWorkForQuit(): { schedulerCancelled: number; gitQ
   safeCleanupStep('git-ipc-worker', () => gitIpcWorkerClient.dispose())
   safeCleanupStep('sqlite-worker', () => sqliteWorkerClient.dispose())
   safeCleanupStep('project-fs-worker', () => projectFsWorkerClient.dispose())
+  safeCleanupStep('outline-worker', () => outlineWorkerClient.dispose())
   safeCleanupStep('ripgrep-search', () => ripgrepSearchManager?.dispose())
   ripgrepSearchManager = null
   safeCleanupStep('file-watch-manager', () => fileWatchManager?.dispose())
@@ -3484,6 +3760,7 @@ async function runCleanupIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(IPC.GIT_UNSTAGE_FILE)
   ipcMain.removeHandler(IPC.GIT_DISCARD_FILE)
   ipcMain.removeHandler(IPC.GIT_UPDATE_INDEX_CONTENT)
+  ipcMain.removeHandler(IPC.GIT_TRUST_SAFE_DIRECTORY)
   ipcMain.removeHandler(IPC.GIT_GET_TERMINAL_CWD)
   ipcMain.removeHandler(IPC.GIT_GET_TERMINAL_INFO)
   ipcMain.removeHandler(IPC.GIT_SUBSCRIBE_TERMINAL_INFO)
@@ -3496,6 +3773,7 @@ async function runCleanupIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(IPC.GIT_STATE_MIRROR_REVALIDATE)
   ipcMain.removeHandler(IPC.GIT_GET_SUBMODULES)
   ipcMain.removeHandler(IPC.GIT_WARM_DIFF_CACHE)
+  ipcMain.removeHandler(IPC.OUTLINE_PARSE_SYMBOLS)
   ipcMain.removeHandler(IPC.PROJECT_LIST_DIRECTORY)
   ipcMain.removeHandler(IPC.PROJECT_BUILD_FILE_INDEX)
   ipcMain.removeHandler(IPC.PROJECT_SEARCH_FILENAMES)
@@ -3549,6 +3827,7 @@ async function runCleanupIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(IPC.DEBUG_GET_GIT_RUNTIME_METRICS)
   ipcMain.removeHandler(IPC.DEBUG_GET_MAIN_WORK_METRICS)
   ipcMain.removeHandler(IPC.DEBUG_GET_PERF_TRACE_INFO)
+  ipcMain.removeHandler(IPC.DEBUG_GET_ROOT_CAUSE_DIAG_SNAPSHOT)
   ipcMain.removeHandler(IPC.DEBUG_RESET_PERF_TRACE_METRICS)
   ipcMain.removeHandler('debug:get-api-server-port')
   ipcMain.removeHandler('debug:post-api-terminal-write')

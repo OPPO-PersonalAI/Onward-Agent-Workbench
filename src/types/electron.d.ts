@@ -6,6 +6,8 @@
 import type { ThemeDefinition } from './theme'
 import type { PromptInputAPI, PromptInputResult } from '../utils/prompt-input'
 import type { AutotestInputFocusResult } from '../../electron/shared/autotest-input-focus'
+import type { RootCauseDiagSnapshot, RootCauseDiagState } from '../../electron/shared/root-cause-diag'
+import type { TerminalPlatformProfile } from '../../electron/shared/terminal-platform-profile'
 export type { PromptInputAPI } from '../utils/prompt-input'
 
 export interface ThemesAPI {
@@ -351,6 +353,20 @@ export interface GitFileStatus {
   }
 }
 
+export interface GitDubiousOwnershipInfo {
+  repoRoot: string
+  repoTarget: string
+  driveTarget: string | null
+  readOnlyFallback: boolean
+}
+
+export interface GitSafeDirectoryTrustResult {
+  success: boolean
+  target?: string
+  alreadyTrusted?: boolean
+  error?: string
+}
+
 // Git Diff results
 export interface GitDiffResult {
   success: boolean
@@ -367,7 +383,12 @@ export interface GitDiffResult {
    * probe was killed at the exec budget (slow/hanging volume): show the
    * "Git timed out here" state with retry, NOT "not a repo".
    */
-  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'error'
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  /** Set when read-only dubious-ownership fallback was used or a dubious-ownership error occurred. */
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  /** Set when a Linux-host `.git/objects/info/alternates` path is unreachable on Windows. */
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitDiffLoadOptions {
@@ -399,7 +420,12 @@ export interface GitHistoryResult {
   superprojectRoot?: string
   error?: string
   /** Probe outcome behind a failed load (RC-2 fix) — see GitDiffResult. */
-  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'error'
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  /** Set when read-only dubious-ownership fallback was used or a dubious-ownership error occurred. */
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  /** Set when a Linux-host `.git/objects/info/alternates` path is unreachable on Windows. */
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFile {
@@ -432,6 +458,10 @@ export interface GitHistoryDiffResult {
   patch: string
   files: GitHistoryFile[]
   error?: string
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFileContentOptions {
@@ -495,7 +525,7 @@ export interface TerminalGitInfo {
  * here so renderer code never reaches into electron/main.
  */
 /** Failure class a manual fetch reports back to the sync button. */
-export type GitFetchFailureKind = 'timeout' | 'auth' | 'no-remote' | 'network' | 'other'
+export type GitFetchFailureKind = 'timeout' | 'auth' | 'no-remote' | 'network' | 'dubious-ownership' | 'other'
 
 /** Result of `git.fetchNow` (the Task badge's sync button). */
 export interface GitFetchNowResult {
@@ -512,7 +542,10 @@ export interface GitStateMirrorSnapshot {
   cwd: string
   repoRoot: string | null
   repoName: string | null
+  /** Current branch name, 7-char short SHA on detached HEAD, or null on non-repo. */
   branch: string | null
+  /** True when HEAD is detached (pointing directly at a commit SHA rather than a branch ref). */
+  isDetached?: boolean
   /**
    * Full HEAD object id (`# branch.oid`). Third freshness signal — moves on
    * commit / amend / checkout. The renderer History view keys its list cache
@@ -554,7 +587,11 @@ export interface GitStateMirrorSnapshot {
    * forced). Drives the sync button's spinner for background fetches too.
    */
   fetchInFlight?: boolean
+  /** True when the mirror served read-only state via hardened safe.directory fallback. */
+  dubiousOwnershipReadOnly?: boolean
   status: TerminalGitStatus | null
+  /** True during Phase-1 fast-meta before full working-tree status completes. */
+  statusLoading?: boolean
   files: GitFileStatus[]
   repos?: GitRepoContext[]
   submodulesLoading?: boolean
@@ -637,6 +674,11 @@ export interface GitFileContentResult {
   largeFileSizeBytes?: number
   largeFileThresholdBytes?: number
   cacheInfo?: GitDiffContentCacheInfo
+  /** Set when a Linux-host `.git/objects/info/alternates` path is unreachable on Windows. */
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
+  /** True when `HEAD:` failed due to transient remote SMB `.git/HEAD` cache split-brain. */
+  staleHeadSplitBrain?: boolean
   error?: string
 }
 
@@ -655,6 +697,7 @@ export interface GitFileActionResult {
   success: boolean
   filename: string
   error?: string
+  dubiousOwnership?: GitDubiousOwnershipInfo
 }
 
 export type ProjectEntryType = 'file' | 'dir'
@@ -829,6 +872,7 @@ export interface ProjectSearchOptions {
   includeGlob?: string
   excludeGlob?: string
   maxResults?: number
+  timeoutMs?: number
 }
 
 export interface ProjectSearchMatch {
@@ -845,6 +889,8 @@ export interface ProjectSearchStats {
   fileCount: number
   durationMs: number
   cancelled: boolean
+  timedOut?: boolean
+  error?: string
 }
 
 // Git API
@@ -861,6 +907,7 @@ export interface GitAPI {
   discardFile: (cwd: string, file: Pick<GitFileStatus, 'filename' | 'changeType' | 'status' | 'isSubmoduleEntry'>, repoRoot?: string) => Promise<GitFileActionResult>
   getSubmodules: (cwd: string) => Promise<GitSubmoduleInfo[]>
   updateIndexContent: (cwd: string, filename: string, content: string) => Promise<GitFileActionResult>
+  trustSafeDirectory: (target: string) => Promise<GitSafeDirectoryTrustResult>
   checkInstalled: () => Promise<boolean>
   getTerminalCwd: (terminalId: string) => Promise<string | null>
   getTerminalInfo: (terminalId: string) => Promise<TerminalGitInfo>
@@ -1241,6 +1288,7 @@ export interface DebugAPI {
   autotestMutationTimingGroup: string
   getMirrorWatcherStatusHistory: () => GitStateMirrorWatcherStatus[]
   perfTraceCaptureContent: boolean
+  rootCauseDiag: RootCauseDiagState
   virtualCursorDisabled: boolean
   log: (message: string, data?: unknown) => void
   focusWindow: () => Promise<boolean>
@@ -1275,6 +1323,7 @@ export interface DebugAPI {
   getGitRuntimeMetrics: () => Promise<GitRuntimeMetrics>
   getMainWorkMetrics: () => Promise<Record<string, unknown>>
   getPerfTraceInfo: () => Promise<PerfTraceInfo>
+  getRootCauseDiagSnapshot: (options?: { resetTerminalId?: string }) => Promise<RootCauseDiagSnapshot | null>
   getGitDiffDebugStats: () => Promise<GitDiffDebugStats>
   resetPerfTraceMetrics: () => Promise<EventLoopStallMetrics>
   perfTrace: (event: string, data?: Record<string, unknown>, terminalId?: string) => void
@@ -1538,6 +1587,43 @@ export interface TelemetryAPI {
   setConsent: (consent: boolean) => Promise<{ instanceId: string | null }>
 }
 
+export interface OutlineSymbolNode {
+  name: string
+  detail?: string
+  kind: number
+  startLine: number
+  startColumn: number
+  endLine: number
+  endColumn: number
+  children: OutlineSymbolNode[]
+  depth: number
+}
+
+export interface OutlineParseSymbolsOptions {
+  requestKey?: string | null
+  maxSymbols?: number
+}
+
+export interface OutlineParseSymbolsResult {
+  supported: boolean
+  language: string | null
+  items: OutlineSymbolNode[]
+  totalCount: number
+  keptCount: number
+  truncated: boolean
+  superseded?: boolean
+  durationMs?: number
+  error?: string
+}
+
+export interface OutlineAPI {
+  parseSymbols: (
+    filePath: string,
+    content: string,
+    options?: OutlineParseSymbolsOptions
+  ) => Promise<OutlineParseSymbolsResult>
+}
+
 export interface ElectronAPI {
   terminal: TerminalAPI
   prompt: PromptAPI
@@ -1550,6 +1636,7 @@ export interface ElectronAPI {
   appState: AppStateAPI
   git: GitAPI
   project: ProjectAPI
+  outline: OutlineAPI
   settings: SettingsAPI
   themes: ThemesAPI
   appInfo: AppInfoAPI
@@ -1564,6 +1651,8 @@ export interface ElectronAPI {
   debug: DebugAPI
   system: SystemAPI
   platform: 'darwin' | 'win32' | 'linux'
+  /** Unified platform-specific terminal capability profile resolved once in preload. */
+  terminalPlatformProfile: TerminalPlatformProfile
 }
 
 declare global {

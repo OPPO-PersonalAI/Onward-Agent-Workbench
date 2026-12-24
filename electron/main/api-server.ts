@@ -14,6 +14,7 @@ import { getUpdateService } from './update-service'
 import { performanceTrace } from './performance-trace'
 import { getThreadpoolHealthSnapshot } from './threadpool-watchdog'
 import { getVisibilityHealthSnapshot } from './visibility-watchdog'
+import { canServeHttpDebugRoutes } from '../shared/release-debug-gates.ts'
 
 interface ApiServerOptions {
   onRestartToApplyUpdate?: () => Promise<{ success: boolean; error?: string }>
@@ -128,7 +129,7 @@ export async function startApiServer(mainWindow: BrowserWindow, options: ApiServ
           return
         }
 
-        if (process.env.ONWARD_DEBUG === '1') {
+        if (canServeHttpDebugRoutes(getAppInfo().buildChannel, process.env)) {
           if (method === 'GET' && pathname === '/api/debug/updater/status') {
             sendJson(res, 200, getUpdateService().getStatus())
             return

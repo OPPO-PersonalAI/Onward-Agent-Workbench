@@ -12,6 +12,7 @@ import { spawn } from 'child_process'
 import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import { getAppInfo, type ReleaseChannel, type ReleaseOs } from './app-info'
+import { canOverrideUpdateBaseUrl } from '../shared/release-debug-gates.ts'
 import { compareVersions, parseVersion } from './update-version'
 import { getTelemetryService } from './telemetry/telemetry-service'
 import { IPC } from '../shared/ipc-channels'
@@ -290,7 +291,13 @@ function parseRepositoryOwnerAndName(pkg: Record<string, unknown> | null): { own
 
 function resolveUpdateBaseUrl(pkg: Record<string, unknown> | null, repository: { owner: string; name: string } | null): string | null {
   const envBaseUrl = String(process.env.ONWARD_UPDATE_BASE_URL || '').trim()
-  if (envBaseUrl) return envBaseUrl.replace(/\/+$/, '')
+  let buildChannel = 'dev'
+  try {
+    buildChannel = getAppInfo().buildChannel
+  } catch {
+    // Plain Node unit tests may invoke this helper without Electron app init.
+  }
+  if (canOverrideUpdateBaseUrl(buildChannel, envBaseUrl)) return envBaseUrl.replace(/\/+$/, '')
 
   const onwardValue = pkg?.onward
   const onwardObject = typeof onwardValue === 'object' && onwardValue !== null

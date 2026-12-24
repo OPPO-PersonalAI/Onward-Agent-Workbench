@@ -131,5 +131,8 @@ export class RendererWorkScheduler {
 export const rendererWorkScheduler = new RendererWorkScheduler()
 
 if (typeof window !== 'undefined') {
-  ;(window as Window & { __onwardRendererWorkScheduler?: RendererWorkScheduler }).__onwardRendererWorkScheduler = rendererWorkScheduler
+  const debugAPI = (window as unknown as { electronAPI?: { debug?: { autotest?: boolean; enabled?: boolean } } }).electronAPI?.debug
+  if (debugAPI?.autotest || debugAPI?.enabled) {
+    ;(window as Window & { __onwardRendererWorkScheduler?: RendererWorkScheduler }).__onwardRendererWorkScheduler = rendererWorkScheduler
+  }
 }

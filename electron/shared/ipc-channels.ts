@@ -93,6 +93,9 @@ export const IPC = {
   DEBUG_GET_GIT_RUNTIME_METRICS: 'debug:get-git-runtime-metrics',
   DEBUG_GET_MAIN_WORK_METRICS: 'debug:get-main-work-metrics',
   DEBUG_GET_PERF_TRACE_INFO: 'debug:get-perf-trace-info',
+  // Autotest-only (ONWARD_AUTOTEST=1): inspect Root-Cause Diagnostic (RCD)
+  // counters and latest Windows console-mode probe results per terminal.
+  DEBUG_GET_ROOT_CAUSE_DIAG_SNAPSHOT: 'debug:get-root-cause-diag-snapshot',
   DEBUG_GIT_DIFF_GET_DEBUG_STATS: 'debug:git-diff.get-debug-stats',
   DEBUG_LOG: 'debug:log',
   DEBUG_PERF_TRACE: 'debug:perf-trace',
@@ -163,6 +166,7 @@ export const IPC = {
   GIT_STAGE_FILE: 'git:stage-file',
   GIT_SUBSCRIBE_TERMINAL_INFO: 'git:subscribe-terminal-info',
   GIT_TERMINAL_INFO: 'git:terminal-info',
+  GIT_TRUST_SAFE_DIRECTORY: 'git:trust-safe-directory',
   GIT_UNSTAGE_FILE: 'git:unstage-file',
   GIT_UNSUBSCRIBE_TERMINAL_INFO: 'git:unsubscribe-terminal-info',
   GIT_UPDATE_INDEX_CONTENT: 'git:update-index-content',
@@ -207,6 +211,9 @@ export const IPC = {
    * drives; before it existed the app had no manual fetch affordance at all.
    */
   GIT_FETCH_NOW: 'git:fetch-now',
+
+  // outline
+  OUTLINE_PARSE_SYMBOLS: 'outline:parse-symbols',
 
   // project
   PROJECT_BUILD_FILE_INDEX: 'project:build-file-index',

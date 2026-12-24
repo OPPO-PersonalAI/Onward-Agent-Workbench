@@ -51,6 +51,7 @@ import { getSettingsStorage } from './settings-storage'
 import { resolveTheme } from '../../src/themes/theme-engine'
 import { ThemeScheduleController } from './theme-schedule-controller'
 import { getTerminalCwdSync } from './git-utils'
+import { warmRemoteNetworkDriveCache } from './git-smb-compat'
 import { gitAutofetchManager } from './git-autofetch-manager'
 import { getWindowStateStorage } from './window-state-storage'
 import { getTelemetryService } from './telemetry/telemetry-service'
@@ -66,9 +67,15 @@ import { gitStateMirrorRouter } from './git-state-mirror-router'
 import { startVisibilityWatchdog, stopVisibilityWatchdog } from './visibility-watchdog'
 import { performanceTrace } from './performance-trace'
 import { traceStore, runRotationStressForAutotest } from './trace-store'
+import { rootCauseDiagRuntime } from './root-cause-diag-runtime'
 import { htmlPreviewProtocolManager } from './html-preview-protocol'
 import { browserViewManager } from './browser-view-manager'
 import { isAllowedOpenBrowserGuestUrl } from '../../src/utils/browser-url'
+import {
+  canLoadRendererUrlFromEnv,
+  resolveTraceRotationStressMb,
+  shouldEnableBrowserWindowDevTools
+} from '../shared/release-debug-gates.ts'
 
 // ONWARD_SMOKE_LAUNCH=1 makes the main process self-quit once the main window
 // renderer finishes loading, after writing a ready marker to the path in
@@ -421,6 +428,7 @@ const quitCoordinator = new QuitCoordinator({
     if (reason === 'relaunch-for-recovery') app.relaunch()
     stopThreadpoolWatchdog()
     stopVisibilityWatchdog()
+    rootCauseDiagRuntime.dispose()
     gitAutofetchManager.dispose()
     gitStateMirrorRouter.beginShutdown()
     watcherService.freeze()
@@ -600,7 +608,8 @@ function createWindow(displayName: string): void {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: false, // Required for node-pty
-      webviewTag: true
+      webviewTag: true,
+      devTools: shouldEnableBrowserWindowDevTools(app.isPackaged, process.env)
     }
   }
   if (savedWindowState.x !== undefined && savedWindowState.y !== undefined) {
@@ -609,6 +618,7 @@ function createWindow(displayName: string): void {
   }
 
   mainWindow = new BrowserWindow(windowOptions)
+  rootCauseDiagRuntime.attachWindow(mainWindow)
   const themedWindow = mainWindow
   const applyNativeWindowTheme = () => {
     if (themedWindow.isDestroyed()) {
@@ -953,8 +963,8 @@ function createWindow(displayName: string): void {
   setupWindowShortcuts(mainWindow)
 
   // Load the app
-  if (process.env.ELECTRON_RENDERER_URL) {
-    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  if (canLoadRendererUrlFromEnv(app.isPackaged, process.env.ELECTRON_RENDERER_URL)) {
+    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL!)
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
@@ -970,17 +980,19 @@ app.whenReady().then(async () => {
   if (gotTheSingleInstanceLock) initializeChangelogStartup(previousSessionVerdict)
   performanceTrace.startEventLoopMonitor()
   performanceTrace.initialize()
+  rootCauseDiagRuntime.initStartup(appInfo.version)
   // Post-ready on purpose — see registerSignalQuitHandlers' header: a
   // pre-ready registration loses the sigaction slot to Chromium.
   registerSignalQuitHandlers()
 
-  // Trace-rotation autotest hook: when ONWARD_TRACE_ROTATION_STRESS_MB is
-  // set, write that many MB of synthetic events through the store and quit
-  // cleanly. Used by run-perf-trace-rotation-autotest.sh; absent in
-  // production runs. Must happen AFTER the loggers initialize so the store
-  // has its directory + first chunk open. See trace-store.ts.
-  const stressMb = parseInt(process.env.ONWARD_TRACE_ROTATION_STRESS_MB || '', 10)
-  if (Number.isFinite(stressMb) && stressMb > 0) {
+  // Trace-rotation autotest hook: when ONWARD_AUTOTEST=1 and
+  // ONWARD_TRACE_ROTATION_STRESS_MB is set, write that many MB of synthetic
+  // events through the store and quit cleanly. Used by
+  // run-perf-trace-rotation-autotest.sh; absent in production runs. Must
+  // happen AFTER the loggers initialize so the store has its directory + first
+  // chunk open. See trace-store.ts.
+  const stressMb = resolveTraceRotationStressMb(process.env)
+  if (stressMb !== null) {
     const written = runRotationStressForAutotest(stressMb)
     console.log(`[TraceStore] autotest stress: ${written} events written for ${stressMb} MB target`)
     // Force a final-chunk close so Perfetto-side validators see a clean
@@ -1091,6 +1103,11 @@ app.whenReady().then(async () => {
   // Initialize telemetry (reads consent from settings; no-op if not consented)
   getTelemetryService().initialize()
   getTelemetryService().track('session/start')
+
+  // Prime the remote-filesystem mount/drive cache off the critical path so
+  // first-open macOS `/Volumes/<smb>` and Windows non-UNC `DRIVE_REMOTE` repos
+  // classify immediately instead of missing on a cold cache.
+  void warmRemoteNetworkDriveCache()
 
   // Prime the quit-activity process-table path off the startup critical path
   // (Windows PowerShell/CIM cold-start would otherwise eat the scan budget
@@ -1296,6 +1313,7 @@ app.on('will-quit', (event) => {
   }
   getUpdateService().stop()
   stopApiServer()
+  rootCauseDiagRuntime.dispose()
   performanceTrace.stop()
   // Close the shared trace store last so any final performanceTrace.stop()
   // events are written before we fsync + unlink the active chunk's stream.

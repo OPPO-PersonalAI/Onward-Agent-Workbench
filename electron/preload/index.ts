@@ -4,9 +4,18 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { release as osRelease } from 'os'
 import { installThemeBootstrap } from './theme-bootstrap'
 import { IPC } from '../shared/ipc-channels'
 import type { AutotestInputFocusResult } from '../shared/autotest-input-focus'
+import { resolveRootCauseDiag, type RootCauseDiagSnapshot, type RootCauseDiagState } from '../shared/root-cause-diag'
+import { resolveTerminalPlatformProfile, type TerminalPlatformProfile } from '../shared/terminal-platform-profile'
+import {
+  canEnableProfileAutomation,
+  canUseAutotestOnlyDebugIpc,
+  canUseGeneralDebugIpc,
+  canUsePerfTraceControlIpc
+} from '../shared/release-debug-gates'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
 import type { SettingsState } from '../../src/types/settings'
 import type { ThemeDefinition, ThemeScheduleClock } from '../../src/types/theme'
@@ -471,6 +480,20 @@ export interface GitFileStatus {
   isSubmoduleEntry?: boolean
 }
 
+export interface GitDubiousOwnershipInfo {
+  repoRoot: string
+  repoTarget: string
+  driveTarget: string | null
+  readOnlyFallback: boolean
+}
+
+export interface GitSafeDirectoryTrustResult {
+  success: boolean
+  target?: string
+  alreadyTrusted?: boolean
+  error?: string
+}
+
 // Git Diff results
 export interface GitDiffResult {
   success: boolean
@@ -482,6 +505,10 @@ export interface GitDiffResult {
   superprojectRoot?: string
   submodulesLoading?: boolean
   error?: string
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitDiffLoadOptions {
@@ -512,6 +539,10 @@ export interface GitHistoryResult {
   repos?: GitRepoContext[]
   superprojectRoot?: string
   error?: string
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFile {
@@ -542,6 +573,10 @@ export interface GitHistoryDiffResult {
   patch: string
   files: GitHistoryFile[]
   error?: string
+  repoProbe?: 'ok' | 'not-repo' | 'timeout' | 'dubious-ownership' | 'error'
+  dubiousOwnership?: GitDubiousOwnershipInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
 }
 
 export interface GitHistoryFileContentOptions {
@@ -616,6 +651,10 @@ export interface GitFileContentResult {
   largeFileSizeBytes?: number
   largeFileThresholdBytes?: number
   cacheInfo?: GitDiffContentCacheInfo
+  unreachableAlternates?: boolean
+  unreachableAlternatesPath?: string
+  /** True when `HEAD:` failed due to transient remote SMB `.git/HEAD` cache split-brain. */
+  staleHeadSplitBrain?: boolean
   error?: string
 }
 
@@ -634,6 +673,7 @@ export interface GitFileActionResult {
   success: boolean
   filename: string
   error?: string
+  dubiousOwnership?: GitDubiousOwnershipInfo
 }
 
 export type ProjectEntryType = 'file' | 'dir'
@@ -806,6 +846,7 @@ export interface ProjectSearchOptions {
   includeGlob?: string
   excludeGlob?: string
   maxResults?: number
+  timeoutMs?: number
 }
 
 export interface ProjectSearchMatch {
@@ -822,6 +863,8 @@ export interface ProjectSearchStats {
   fileCount: number
   durationMs: number
   cancelled: boolean
+  timedOut?: boolean
+  error?: string
 }
 
 // Git API
@@ -838,6 +881,7 @@ export interface GitAPI {
   discardFile: (cwd: string, file: Pick<GitFileStatus, 'filename' | 'changeType' | 'status' | 'isSubmoduleEntry'>, repoRoot?: string) => Promise<GitFileActionResult>
   getSubmodules: (cwd: string) => Promise<GitSubmoduleInfo[]>
   updateIndexContent: (cwd: string, filename: string, content: string) => Promise<GitFileActionResult>
+  trustSafeDirectory: (target: string) => Promise<GitSafeDirectoryTrustResult>
   checkInstalled: () => Promise<boolean>
   getTerminalCwd: (terminalId: string) => Promise<string | null>
   getTerminalInfo: (terminalId: string) => Promise<TerminalGitInfo>
@@ -858,7 +902,7 @@ export interface GitAPI {
   fetchNow: (repoRoot: string) => Promise<{
     ok: boolean
     joined?: boolean
-    failure?: 'timeout' | 'auth' | 'no-remote' | 'network' | 'other'
+    failure?: 'timeout' | 'auth' | 'no-remote' | 'network' | 'dubious-ownership' | 'other'
     fetchId?: number
   }>
   // Git Diff revalidate-on-open: re-check the cwd's mirror state (no generation
@@ -1315,6 +1359,7 @@ export interface DebugAPI {
   autotestMutationTimingGroup: string
   getMirrorWatcherStatusHistory: () => unknown[]
   perfTraceCaptureContent: boolean
+  rootCauseDiag: RootCauseDiagState
   // ONWARD_DISABLE_VIRTUAL_CURSOR=1 disables the Prompt textarea's
   // click-anywhere virtual-cursor feature and falls back to plain
   // line-by-line input. Emergency revert switch only.
@@ -1352,6 +1397,7 @@ export interface DebugAPI {
   getGitRuntimeMetrics: () => Promise<GitRuntimeMetrics>
   getMainWorkMetrics: () => Promise<Record<string, unknown>>
   getPerfTraceInfo: () => Promise<PerfTraceInfo>
+  getRootCauseDiagSnapshot: (options?: { resetTerminalId?: string }) => Promise<RootCauseDiagSnapshot | null>
   getGitDiffDebugStats: () => Promise<GitDiffDebugStats>
   resetPerfTraceMetrics: () => Promise<EventLoopStallMetrics>
   perfTrace: (event: string, data?: Record<string, unknown>, terminalId?: string) => void
@@ -1611,6 +1657,43 @@ export interface FeedbackAPI {
   ) => Promise<FeedbackDiagnosticBundleResult>
 }
 
+export interface OutlineSymbolNode {
+  name: string
+  detail?: string
+  kind: number
+  startLine: number
+  startColumn: number
+  endLine: number
+  endColumn: number
+  children: OutlineSymbolNode[]
+  depth: number
+}
+
+export interface OutlineParseSymbolsOptions {
+  requestKey?: string | null
+  maxSymbols?: number
+}
+
+export interface OutlineParseSymbolsResult {
+  supported: boolean
+  language: string | null
+  items: OutlineSymbolNode[]
+  totalCount: number
+  keptCount: number
+  truncated: boolean
+  superseded?: boolean
+  durationMs?: number
+  error?: string
+}
+
+export interface OutlineAPI {
+  parseSymbols: (
+    filePath: string,
+    content: string,
+    options?: OutlineParseSymbolsOptions
+  ) => Promise<OutlineParseSymbolsResult>
+}
+
 export interface ElectronAPI {
   terminal: TerminalAPI
   prompt: PromptAPI
@@ -1622,6 +1705,7 @@ export interface ElectronAPI {
   appState: AppStateAPI
   git: GitAPI
   project: ProjectAPI
+  outline: OutlineAPI
   settings: SettingsAPI
   themes: ThemesAPI
   appInfo: AppInfoAPI
@@ -1635,6 +1719,7 @@ export interface ElectronAPI {
   debug: DebugAPI
   system: SystemAPI
   platform: 'darwin' | 'win32' | 'linux'
+  terminalPlatformProfile: TerminalPlatformProfile
 }
 
 function tracePromptInputIpc(stage: string, data: Record<string, unknown> = {}): void {
@@ -1994,6 +2079,10 @@ const gitAPI: GitAPI = {
     return ipcRenderer.invoke(IPC.GIT_UPDATE_INDEX_CONTENT, cwd, filename, content)
   },
 
+  trustSafeDirectory: (target: string) => {
+    return ipcRenderer.invoke(IPC.GIT_TRUST_SAFE_DIRECTORY, target)
+  },
+
   checkInstalled: () => {
     return ipcRenderer.invoke(IPC.GIT_CHECK_INSTALLED)
   },
@@ -2034,7 +2123,7 @@ const gitAPI: GitAPI = {
     return ipcRenderer.invoke(IPC.GIT_FETCH_NOW, { repoRoot }) as Promise<{
       ok: boolean
       joined?: boolean
-      failure?: 'timeout' | 'auth' | 'no-remote' | 'network' | 'other'
+      failure?: 'timeout' | 'auth' | 'no-remote' | 'network' | 'dubious-ownership' | 'other'
       fetchId?: number
     }>
   },
@@ -2523,10 +2612,14 @@ const debugEnabled = process.env.ONWARD_DEBUG === '1' || process.env.ELECTRON_EN
 // is now strict opt-in (set ONWARD_PERF_TRACE=1 to enable); main-process
 // trace-store retains its own gate via `ONWARD_PERF_TRACE` so callers
 // keep one knob.
+const isReleaseBuild = typeof __ONWARD_INCLUDE_AUTOTEST__ !== 'undefined' && __ONWARD_INCLUDE_AUTOTEST__ === false
 const perfTraceEnabled = process.env.ONWARD_PERF_TRACE === '1'
-const debugProfileEnabled = process.env.ONWARD_PROFILE === '1'
-const debugProfileCwd = process.env.ONWARD_PROFILE_CWD || null
+const debugProfileEnabled = canEnableProfileAutomation(isReleaseBuild, process.env)
+const debugProfileCwd = debugProfileEnabled ? (process.env.ONWARD_PROFILE_CWD || null) : null
 const debugAutotestEnabled = process.env.ONWARD_AUTOTEST === '1'
+const debugGeneralIpcEnabled = canUseGeneralDebugIpc(process.env)
+const debugPerfTraceControlEnabled = canUsePerfTraceControlIpc(process.env)
+const debugAutotestOnlyIpcEnabled = canUseAutotestOnlyDebugIpc(process.env)
 const debugAutotestCwd = process.env.ONWARD_AUTOTEST_CWD || null
 const debugAutotestSuite = process.env.ONWARD_AUTOTEST_SUITE || null
 const debugAutotestExit = process.env.ONWARD_AUTOTEST_EXIT === '1'
@@ -2560,6 +2653,7 @@ const debugAutotestGdsGroup =
 const debugAutotestMutationTimingGroup =
   (debugAutotestEnabled && process.env.ONWARD_AUTOTEST_MT_GROUP) || ''
 const perfTraceCaptureContent = process.env.ONWARD_PERF_TRACE_CAPTURE_CONTENT === '1'
+const rootCauseDiagState = resolveRootCauseDiag()
 const virtualCursorDisabled = process.env.ONWARD_DISABLE_VIRTUAL_CURSOR === '1'
 const gitDiffPerformanceDiagnosticsEnabled =
   process.env.ONWARD_FEATURE_GIT_DIFF_PERFORMANCE_DIAGNOSTICS !== '0'
@@ -2596,12 +2690,14 @@ const debugAPI: DebugAPI = {
     return mirrorWatcherStatusHistory.slice()
   },
   perfTraceCaptureContent,
+  rootCauseDiag: rootCauseDiagState,
   virtualCursorDisabled,
   log: (message: string, data?: unknown) => {
     if (!debugEnabled) return
     ipcRenderer.send(IPC.DEBUG_LOG, { message, data })
   },
   focusWindow: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(false)
     return ipcRenderer.invoke(IPC.DEBUG_FOCUS_WINDOW)
   },
   hideWindow: () => {
@@ -2633,21 +2729,31 @@ const debugAPI: DebugAPI = {
     return ipcRenderer.invoke(IPC.DEBUG_RUN_GPU_WAKE_PARK_SOAK)
   },
   getAppMetrics: () => {
+    if (!debugGeneralIpcEnabled) return Promise.resolve([])
     return ipcRenderer.invoke(IPC.DEBUG_GET_APP_METRICS)
   },
   getGitRuntimeMetrics: () => {
+    if (!debugGeneralIpcEnabled) return Promise.reject(new Error('debug:get-git-runtime-metrics is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_GET_GIT_RUNTIME_METRICS)
   },
   getMainWorkMetrics: () => {
+    if (!debugGeneralIpcEnabled) return Promise.reject(new Error('debug:get-main-work-metrics is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_GET_MAIN_WORK_METRICS)
   },
   getPerfTraceInfo: () => {
+    if (!debugPerfTraceControlEnabled) return Promise.reject(new Error('debug:get-perf-trace-info is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_GET_PERF_TRACE_INFO)
   },
+  getRootCauseDiagSnapshot: (options?: { resetTerminalId?: string }) => {
+    if (!debugAutotestEnabled) return Promise.resolve(null)
+    return ipcRenderer.invoke(IPC.DEBUG_GET_ROOT_CAUSE_DIAG_SNAPSHOT, options) as Promise<RootCauseDiagSnapshot | null>
+  },
   getGitDiffDebugStats: () => {
+    if (!gitDiffPerformanceDiagnosticsEnabled) return Promise.reject(new Error('debug:git-diff.get-debug-stats is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_GIT_DIFF_GET_DEBUG_STATS)
   },
   resetPerfTraceMetrics: () => {
+    if (!debugGeneralIpcEnabled) return Promise.reject(new Error('debug:reset-perf-trace-metrics is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_RESET_PERF_TRACE_METRICS)
   },
   perfTrace: (event: string, data?: Record<string, unknown>, terminalId?: string) => {
@@ -2672,9 +2778,13 @@ const debugAPI: DebugAPI = {
     return ipcRenderer.invoke(IPC.GIT_STATE_MIRROR_DEBUG_INSPECT)
   },
   getApiServerPort: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(0)
     return ipcRenderer.invoke('debug:get-api-server-port') as Promise<number>
   },
   postApiTerminalWrite: (payload: { terminalId: string; text: string; execute: boolean }) => {
+    if (!debugAutotestOnlyIpcEnabled) {
+      return Promise.resolve({ ok: false, status: 0, error: 'debug:post-api-terminal-write requires ONWARD_AUTOTEST=1' })
+    }
     return ipcRenderer.invoke('debug:post-api-terminal-write', payload) as Promise<DebugApiTerminalWriteResult>
   },
   writeExternalFile: (payload: { root: string; relPath: string; content: string }) => {
@@ -2707,21 +2817,26 @@ const debugAPI: DebugAPI = {
     void ipcRenderer.invoke('performance-trace:record', event).catch(() => {})
   },
   getPerfTraceStatus: () => {
+    if (!debugPerfTraceControlEnabled) return Promise.reject(new Error('performance-trace:get-status is disabled'))
     return ipcRenderer.invoke('performance-trace:get-status') as Promise<PerformanceTraceStatus>
   },
   flushPerfTrace: () => {
+    if (!debugPerfTraceControlEnabled) return Promise.reject(new Error('performance-trace:flush is disabled'))
     return ipcRenderer.invoke('performance-trace:flush') as Promise<PerformanceTraceStatus>
   },
   feedbackReset: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve()
     return ipcRenderer.invoke(IPC.DEBUG_FEEDBACK_RESET)
   },
   feedbackSetMockIssues: (issues: FeedbackDebugRemoteIssue[]) => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve()
     return ipcRenderer.invoke(IPC.DEBUG_FEEDBACK_SET_MOCK_ISSUES, issues)
   },
   simulateThreadpoolStall: (stalled: boolean) => {
     return ipcRenderer.invoke(IPC.DEBUG_SIMULATE_THREADPOOL_STALL, stalled) as Promise<{ success: boolean; stalled?: boolean; error?: string }>
   },
   getInfraHealth: () => {
+    if (!debugGeneralIpcEnabled) return Promise.reject(new Error('debug:get-infra-health is disabled'))
     return ipcRenderer.invoke(IPC.DEBUG_GET_INFRA_HEALTH) as Promise<{
       threadpool: { status: 'ok' | 'suspect' | 'stalled'; stalledSince: number | null; recoveries: number }
       visibility: { status: 'ok' | 'nudging' | 'gave-up'; recoveries: number }
@@ -2741,21 +2856,27 @@ const debugAPI: DebugAPI = {
     }>
   },
   feedbackGetLastOpenedUrl: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(null)
     return ipcRenderer.invoke(IPC.DEBUG_FEEDBACK_GET_LAST_OPENED_URL)
   },
   shellReset: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve()
     return ipcRenderer.invoke(IPC.DEBUG_SHELL_RESET)
   },
   shellGetLastOpenedPath: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(null)
     return ipcRenderer.invoke(IPC.DEBUG_SHELL_GET_LAST_OPENED_PATH)
   },
   shellGetLastRevealedPath: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(null)
     return ipcRenderer.invoke(IPC.DEBUG_SHELL_GET_LAST_REVEALED_PATH)
   },
   shellGetLastExternalUrl: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve(null)
     return ipcRenderer.invoke(IPC.DEBUG_SHELL_GET_LAST_EXTERNAL_URL)
   },
   readTelemetryLog: () => {
+    if (!debugAutotestOnlyIpcEnabled) return Promise.resolve('')
     return ipcRenderer.invoke(IPC.DEBUG_READ_TELEMETRY_LOG) as Promise<string>
   },
   emitBundleMarker: (uuid: string, label?: string) => {
@@ -2766,6 +2887,7 @@ const debugAPI: DebugAPI = {
     }>
   },
   quit: () => {
+    if (!debugGeneralIpcEnabled) return Promise.resolve()
     return ipcRenderer.invoke(IPC.DEBUG_QUIT)
   }
 }
@@ -3135,6 +3257,25 @@ const systemAPI: SystemAPI = {
   }
 }
 
+const runtimeOsRelease = (() => {
+  try {
+    return osRelease()
+  } catch {
+    return ''
+  }
+})()
+const terminalPlatformProfile: TerminalPlatformProfile = resolveTerminalPlatformProfile({
+  platform: process.platform,
+  osRelease: runtimeOsRelease,
+  env: process.env
+})
+
+const outlineAPI: OutlineAPI = {
+  parseSymbols: (filePath: string, content: string, options?: OutlineParseSymbolsOptions) => {
+    return ipcRenderer.invoke(IPC.OUTLINE_PARSE_SYMBOLS, filePath, content, options)
+  }
+}
+
 contextBridge.exposeInMainWorld('electronAPI', {
   terminal: terminalAPI,
   prompt: promptAPI,
@@ -3147,6 +3288,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   appState: appStateAPI,
   git: gitAPI,
   project: projectAPI,
+  outline: outlineAPI,
   settings: settingsAPI,
   themes: themesAPI,
   appInfo: appInfoAPI,
@@ -3160,7 +3302,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   telemetry: telemetryAPI,
   debug: debugAPI,
   system: systemAPI,
-  platform: process.platform as 'darwin' | 'win32' | 'linux'
+  platform: process.platform as 'darwin' | 'win32' | 'linux',
+  terminalPlatformProfile
 })
 
 installThemeBootstrap()

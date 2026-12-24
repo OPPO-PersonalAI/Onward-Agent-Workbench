@@ -983,30 +983,32 @@ export function Settings({ terminals, onClose, width, onWidthChange }: SettingsP
             </div>
           </div>
         </div>
-        {/* Diagnostics Section */}
-        <div className="settings-section" data-settings-target="diagnostics" tabIndex={-1}>
-          <div className="settings-section-title">{t('settings.section.diagnostics')}</div>
-          <div className="settings-section-content">
-            <div className="settings-group">
-              <div className="settings-row">
-                <div className="settings-diagnostics-info">
-                  <label className="settings-diagnostics-toggle">
-                    <input
-                      type="checkbox"
-                      checked={settings?.performanceDiagnosticsEnabled === true}
-                      onChange={handlePerformanceDiagnosticsToggle}
-                      data-testid="settings-performance-diagnostics-toggle"
-                    />
-                    <span>{t('settings.diagnostics.performanceToggle')}</span>
-                  </label>
-                  <p className="settings-diagnostics-description">
-                    {t('settings.diagnostics.performanceDescription')}
-                  </p>
+        {/* Diagnostics Section (gated on ONWARD_FEATURE_GIT_DIFF_PERFORMANCE_DIAGNOSTICS) */}
+        {window.electronAPI?.debug?.featureFlags?.gitDiffPerformanceDiagnostics !== false && (
+          <div className="settings-section" data-settings-target="diagnostics" tabIndex={-1}>
+            <div className="settings-section-title">{t('settings.section.diagnostics')}</div>
+            <div className="settings-section-content">
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div className="settings-diagnostics-info">
+                    <label className="settings-diagnostics-toggle">
+                      <input
+                        type="checkbox"
+                        checked={settings?.performanceDiagnosticsEnabled === true}
+                        onChange={handlePerformanceDiagnosticsToggle}
+                        data-testid="settings-performance-diagnostics-toggle"
+                      />
+                      <span>{t('settings.diagnostics.performanceToggle')}</span>
+                    </label>
+                    <p className="settings-diagnostics-description">
+                      {t('settings.diagnostics.performanceDescription')}
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
+        )}
 
         {/* Language Section */}
         <div className="settings-section" data-settings-target="language" tabIndex={-1}>
