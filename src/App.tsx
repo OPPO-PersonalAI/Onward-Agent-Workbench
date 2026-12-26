@@ -56,7 +56,12 @@ import {
 import { useI18n } from './i18n/useI18n'
 import { ConsentDialog } from './components/ConsentDialog/ConsentDialog'
 import { terminalSessionManager } from './terminal/terminal-session-manager'
-import { focusCoordinator, type TerminalFocusRestoreReason } from './terminal/focus-coordinator'
+import {
+  focusCoordinator,
+  isEditableOrPromptFocusElement,
+  shouldRestoreTerminalFocusOnOverlayClose,
+  type TerminalFocusRestoreReason
+} from './terminal/focus-coordinator'
 import { registerTerminalFocusDebugApi } from './terminal/focus-debug-api'
 import { buildChangeDirectoryCommand, type TerminalShellKind } from './utils/terminal-command'
 import { performanceTrace } from './utils/performance-trace'
@@ -1382,6 +1387,10 @@ function AppContent({
   const panelBeforeSettingsByTabRef = useRef<Record<string, 'prompt' | null>>({})
   const showSettingsRef = useRef(false)
   showSettingsRef.current = showSettings
+  const showChangeLogRef = useRef(false)
+  showChangeLogRef.current = showChangeLog
+  const showFeedbackModalRef = useRef(false)
+  showFeedbackModalRef.current = showFeedbackModal
   const activePanelRef = useRef<'prompt' | null>(activeTab?.activePanel ?? null)
   activePanelRef.current = activeTab?.activePanel ?? null
   const activeTabIdRef = useRef<string | null>(activeTab?.id ?? null)
@@ -1868,40 +1877,59 @@ function AppContent({
   useEffect(() => {
     const wasOpen = prevShowSettingsRef.current
     prevShowSettingsRef.current = showSettings
-    if (wasOpen && !showSettings) {
-      const terminalId = activeTab?.activeTerminalId
-      if (terminalId) {
-        requestAnimationFrame(() => {
-          terminalSessionManager.focusIfNeeded(terminalId)
-        })
+    if (!wasOpen || showSettings) return
+    if (activePanelRef.current === 'prompt') return
+    const terminalId = activeTab?.activeTerminalId
+    if (!terminalId) return
+    const rafId = requestAnimationFrame(() => {
+      if (!shouldRestoreTerminalFocusOnOverlayClose({
+        overlayStillOpen: showSettingsRef.current,
+        switchedToPromptPanel: activePanelRef.current === 'prompt',
+        activeElementIsEditableOrPrompt: isEditableOrPromptFocusElement(document.activeElement)
+      })) {
+        return
       }
-    }
+      terminalSessionManager.focusIfNeeded(terminalId)
+    })
+    return () => cancelAnimationFrame(rafId)
   }, [showSettings, activeTab?.activeTerminalId])
 
   useEffect(() => {
     const wasOpen = prevShowChangeLogRef.current
     prevShowChangeLogRef.current = showChangeLog
-    if (wasOpen && !showChangeLog) {
-      const terminalId = activeTab?.activeTerminalId
-      if (terminalId) {
-        requestAnimationFrame(() => {
-          terminalSessionManager.focusIfNeeded(terminalId)
-        })
+    if (!wasOpen || showChangeLog) return
+    const terminalId = activeTab?.activeTerminalId
+    if (!terminalId) return
+    const rafId = requestAnimationFrame(() => {
+      if (!shouldRestoreTerminalFocusOnOverlayClose({
+        overlayStillOpen: showChangeLogRef.current,
+        switchedToPromptPanel: false,
+        activeElementIsEditableOrPrompt: isEditableOrPromptFocusElement(document.activeElement)
+      })) {
+        return
       }
-    }
+      terminalSessionManager.focusIfNeeded(terminalId)
+    })
+    return () => cancelAnimationFrame(rafId)
   }, [showChangeLog, activeTab?.activeTerminalId])
 
   useEffect(() => {
     const wasOpen = prevShowFeedbackModalRef.current
     prevShowFeedbackModalRef.current = showFeedbackModal
-    if (wasOpen && !showFeedbackModal) {
-      const terminalId = activeTab?.activeTerminalId
-      if (terminalId) {
-        requestAnimationFrame(() => {
-          terminalSessionManager.focusIfNeeded(terminalId)
-        })
+    if (!wasOpen || showFeedbackModal) return
+    const terminalId = activeTab?.activeTerminalId
+    if (!terminalId) return
+    const rafId = requestAnimationFrame(() => {
+      if (!shouldRestoreTerminalFocusOnOverlayClose({
+        overlayStillOpen: showFeedbackModalRef.current,
+        switchedToPromptPanel: false,
+        activeElementIsEditableOrPrompt: isEditableOrPromptFocusElement(document.activeElement)
+      })) {
+        return
       }
-    }
+      terminalSessionManager.focusIfNeeded(terminalId)
+    })
+    return () => cancelAnimationFrame(rafId)
   }, [showFeedbackModal, activeTab?.activeTerminalId])
 
   // Change working directory

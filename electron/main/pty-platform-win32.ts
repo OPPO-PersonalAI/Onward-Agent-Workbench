@@ -17,7 +17,7 @@
 
 import { execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { basename, join } from 'path'
+import { win32 } from 'path'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names.ts'
 import { resolveWindowsCmdUncSpawn } from '../../src/utils/terminal-command.ts'
 import { resolveTerminalPlatformProfile } from '../shared/terminal-platform-profile.ts'
@@ -245,7 +245,7 @@ export function createWindowsPtyPlatformAdapter(deps: PtyPlatformAdapterDeps): P
     },
 
     detectShellKind(command: string): PtyShellKind {
-      const name = basename(command).toLowerCase()
+      const name = win32.basename(command).toLowerCase()
       if (name === 'pwsh' || name === 'pwsh.exe' || name === 'powershell' || name === 'powershell.exe') {
         return 'powershell'
       }
@@ -258,7 +258,7 @@ export function createWindowsPtyPlatformAdapter(deps: PtyPlatformAdapterDeps): P
     getExtraPathDirs(): string[] {
       const extras: string[] = []
       const appData = env.APPDATA || ''
-      if (appData) extras.push(join(appData, 'npm'))
+      if (appData) extras.push(win32.join(appData, 'npm'))
       extras.push('C:\\Program Files\\nodejs')
       return extras
     },

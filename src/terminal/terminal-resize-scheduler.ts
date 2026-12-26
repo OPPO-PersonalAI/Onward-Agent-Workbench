@@ -12,9 +12,9 @@
  *      PTY `SIGWINCH` sync immediately on the next frame.
  *   2. Continuous pointer drags (outer Prompt or Settings resizer): keep
  *      visual xterm fit live per-frame (skipping sub-cell pixel deltas that do
- *      not change `(cols, rows)`), while throttling PTY `SIGWINCH` IPC to avoid
- *      flooding interactive TUIs (Claude Code / vim / zsh) with dozens of
- *      back-to-back redraws, then flushing immediately on drag end.
+ *      not change `(cols, rows)`), while deferring PTY `SIGWINCH` IPC until
+ *      `PANEL_RESIZE_END_EVENT` (`drag-end`) so interactive shells/TUIs never
+ *      emit stacked stale-width redraws while the viewport is actively moving.
  *   3. Post-visibility-restore settle window (right after `document` becomes
  *      visible from hidden/minimized): keep visual xterm fit live immediately,
  *      while deferring PTY `SIGWINCH` sync across the short OS work-area settle
@@ -89,7 +89,8 @@ export function getRemainingVisibilityRestoreSettleMs(
 
 /**
  * Decide whether a container resize pass should sync PTY size immediately or
- * defer it behind the post-visibility-restore settle window or drag throttle.
+ * defer it behind the post-visibility-restore settle window or an active panel
+ * drag (which flushes once on `PANEL_RESIZE_END_EVENT`).
  */
 export function decideResizePtySync(params: {
   isPanelDrag: boolean
@@ -111,18 +112,10 @@ export function decideResizePtySync(params: {
     }
   }
 
-  const throttleMs = params.throttleMs ?? DRAG_PTY_SYNC_INTERVAL_MS
-  if (!params.isPanelDrag) {
-    return { deferPtySync: false, scheduleTrailingPtyFlushMs: null }
+  if (params.isPanelDrag) {
+    return { deferPtySync: true, scheduleTrailingPtyFlushMs: null }
   }
-  const elapsed = params.nowMs - params.lastPtySyncAtMs
-  if (params.lastPtySyncAtMs <= 0 || elapsed >= throttleMs) {
-    return { deferPtySync: false, scheduleTrailingPtyFlushMs: null }
-  }
-  return {
-    deferPtySync: true,
-    scheduleTrailingPtyFlushMs: Math.max(1, Math.ceil(throttleMs - elapsed))
-  }
+  return { deferPtySync: false, scheduleTrailingPtyFlushMs: null }
 }
 
 /**

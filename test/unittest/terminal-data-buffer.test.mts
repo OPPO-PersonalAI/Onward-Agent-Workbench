@@ -560,3 +560,50 @@ test('TDB-U-11 external global-cap budget trimming and mode-change cap tightenin
   assert.equal(deliveries.length, 1)
   assert.ok(deliveries[0].data.startsWith(HIDDEN_TRIM_SAFE_RESET_PREFIX))
 })
+
+test('TDB-U-12 flushBeforeResize drains visible buffered output with reason resize and keeps hidden output gated', () => {
+  const clock = createVirtualClock()
+  const deliveries: Array<{ data: string; meta: TerminalDataSendMeta }> = []
+
+  const buf = new TerminalDataBuffer(
+    'resize-drain-term',
+    (_id, data, meta) => deliveries.push({ data, meta }),
+    {
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      focusedFlushIntervalMs: 8,
+      unfocusedVisibleFlushIntervalMs: 16
+    }
+  )
+
+  // Unfocused visible terminal buffers small chunks for 16ms instead of fast-pathing.
+  buf.setFocused(false)
+  buf.push('\r\r\x1b[A\x1b[Jprompt % ')
+  assert.equal(deliveries.length, 0)
+  assert.ok(buf.getBufferedBytes() > 0)
+
+  // Resizing drains prior-width buffered output immediately before SIGWINCH.
+  buf.flushBeforeResize()
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].meta.flushReason, 'resize')
+  assert.equal(deliveries[0].data, '\r\r\x1b[A\x1b[Jprompt % ')
+  assert.equal(buf.getBufferedBytes(), 0)
+
+  // No-op when empty.
+  buf.flushBeforeResize()
+  assert.equal(deliveries.length, 1)
+
+  // Hidden terminal must NOT flush on resize.
+  buf.setVisible(false)
+  buf.push('HIDDEN_OUTPUT')
+  buf.flushBeforeResize()
+  assert.equal(deliveries.length, 1)
+  assert.ok(buf.getBufferedBytes() > 0)
+
+  // Restoring visibility still delivers the retained hidden output.
+  buf.setVisible(true)
+  assert.equal(deliveries.length, 2)
+  assert.equal(deliveries[1].meta.flushReason, 'visibility')
+  assert.equal(deliveries[1].data, 'HIDDEN_OUTPUT')
+})

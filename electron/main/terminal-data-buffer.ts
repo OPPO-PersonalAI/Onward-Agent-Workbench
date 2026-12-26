@@ -21,6 +21,7 @@ export type TerminalDataFlushReason =
   | 'force-bytes'
   | 'sync-timeout'
   | 'visibility'
+  | 'resize'
   | 'exit'
   | 'dispose'
 
@@ -577,6 +578,17 @@ export class TerminalDataBuffer {
       flushReason: reason,
       syncOutput
     })
+  }
+
+  /**
+   * Drain buffered output produced at the previous terminal geometry right
+   * before forwarding `pty.resize` so stale-width redraws cannot merge into
+   * the same IPC batch as post-resize redraws. Hidden terminals keep their
+   * buffered output gated until visibility returns.
+   */
+  flushBeforeResize(): void {
+    if (this.disposed || !this.visible || this.chunks.length === 0) return
+    this.flush('resize', this.inSyncOutput)
   }
 
   dispose(options?: { discardPending?: boolean }): void {

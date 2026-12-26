@@ -2072,6 +2072,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow, options: Register
   // Resize terminal
   ipcMain.handle(IPC.TERMINAL_RESIZE, (_, id: string, cols: number, rows: number) => {
     rootCauseDiagRuntime.onTerminalResize(id, cols, rows)
+    terminalDataBuffers.get(id)?.flushBeforeResize()
     return performanceTrace.timeSync('ipc.invoke', {
       channel: 'terminal:resize',
       terminalId: id,

@@ -24,6 +24,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync
@@ -510,6 +511,9 @@ test('RML-U05: Windows SMB linkfile resolver respects strict platform/SMB gate, 
     //    - camLinkDir resolves to camSrcRoot (NOT appsRoot!)
     //    - metaCamLinkDir resolves to camSrcRoot (NOT metaRoot!)
     //    - sysuiDir still resolves to appsRoot!
+    const expectedCamSrcRoot = realpathSync(camSrcRoot).replace(/\\/g, '/').toLowerCase()
+    const expectedAppsRoot = realpathSync(appsRoot).replace(/\\/g, '/').toLowerCase()
+
     const discoverCam = await discoverGitRepoFs(camLinkDir, {
       env: GIT_TEST_ENV,
       platform: 'win32',
@@ -517,7 +521,7 @@ test('RML-U05: Windows SMB linkfile resolver respects strict platform/SMB gate, 
     })
     assert.equal(discoverCam.ok && discoverCam.isRepo, true)
     if (discoverCam.ok && discoverCam.isRepo) {
-      assert.equal(discoverCam.repoRoot.toLowerCase(), camSrcRoot.replace(/\\/g, '/').toLowerCase())
+      assert.equal(discoverCam.repoRoot.toLowerCase(), expectedCamSrcRoot)
       assert.ok(discoverCam.smbLinkfileRemap)
       assert.equal(discoverCam.smbLinkfileRemap?.projectPath, 'vendor/acme/apps/cam_src')
     }
@@ -529,7 +533,7 @@ test('RML-U05: Windows SMB linkfile resolver respects strict platform/SMB gate, 
     })
     assert.equal(discoverMetaCam.ok && discoverMetaCam.isRepo, true)
     if (discoverMetaCam.ok && discoverMetaCam.isRepo) {
-      assert.equal(discoverMetaCam.repoRoot.toLowerCase(), camSrcRoot.replace(/\\/g, '/').toLowerCase())
+      assert.equal(discoverMetaCam.repoRoot.toLowerCase(), expectedCamSrcRoot)
     }
 
     const discoverSysui = await discoverGitRepoFs(sysuiDir, {
@@ -539,7 +543,7 @@ test('RML-U05: Windows SMB linkfile resolver respects strict platform/SMB gate, 
     })
     assert.equal(discoverSysui.ok && discoverSysui.isRepo, true)
     if (discoverSysui.ok && discoverSysui.isRepo) {
-      assert.equal(discoverSysui.repoRoot.toLowerCase(), appsRoot.replace(/\\/g, '/').toLowerCase())
+      assert.equal(discoverSysui.repoRoot.toLowerCase(), expectedAppsRoot)
       assert.equal(discoverSysui.smbLinkfileRemap, undefined)
     }
 

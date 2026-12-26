@@ -21,6 +21,7 @@ import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { buildCacheKey, cacheKeyMatchesFiles } from '../../electron/main/git-diff-content-cache-state.ts'
 import {
+  expandGitDiffInvalidationTargets,
   gitDiffCacheInvalidator,
   normaliseGitDiffInvalidationTargets,
   type GitDiffInvalidationDetail,
@@ -92,4 +93,55 @@ test('IVS-07 empty and duplicate targets are removed without losing cwd', () => 
   const cwd = resolve('test', 'autotest', 'fixtures', 'ivs-repo')
 
   assert.deepEqual(normaliseGitDiffInvalidationTargets([null, undefined, '', cwd, cwd]), [cwd])
+})
+
+test('IVS-08 expandGitDiffInvalidationTargets includes caller path, meta repoRoot, and local realpath', () => {
+  const symlinkSubdir = resolve('test', 'autotest', 'fixtures', 'symlink-repo', 'sub')
+  const canonicalSubdir = resolve('test', 'autotest', 'fixtures', 'real-repo', 'sub')
+  const canonicalRoot = resolve('test', 'autotest', 'fixtures', 'real-repo')
+  let realpathCalls = 0
+
+  const targets = expandGitDiffInvalidationTargets(symlinkSubdir, {
+    resolveMetaRepoRoot: (p) => (p === canonicalSubdir ? canonicalRoot : null),
+    isRemotePath: () => false,
+    realpath: (p) => {
+      realpathCalls += 1
+      assert.equal(p, symlinkSubdir)
+      return canonicalSubdir
+    }
+  })
+
+  assert.equal(realpathCalls, 1)
+  assert.deepEqual(targets, [symlinkSubdir, canonicalSubdir, canonicalRoot])
+})
+
+test('IVS-09 expandGitDiffInvalidationTargets skips realpath for remote network paths while keeping metaRepoRoot', () => {
+  const remoteSubdir = resolve('test', 'autotest', 'fixtures', 'smb-share', 'repo', 'sub')
+  const remoteRoot = resolve('test', 'autotest', 'fixtures', 'smb-share', 'repo')
+  let realpathCalls = 0
+
+  const targets = expandGitDiffInvalidationTargets(remoteSubdir, {
+    resolveMetaRepoRoot: (p) => (p === remoteSubdir ? remoteRoot : null),
+    isRemotePath: () => true,
+    realpath: () => {
+      realpathCalls += 1
+      return '/unexpected'
+    }
+  })
+
+  assert.equal(realpathCalls, 0)
+  assert.deepEqual(targets, [remoteSubdir, remoteRoot])
+})
+
+test('IVS-10 expandGitDiffInvalidationTargets tolerates realpath errors on deleted local paths', () => {
+  const missingRepo = resolve('test', 'autotest', 'fixtures', 'deleted-repo')
+
+  const targets = expandGitDiffInvalidationTargets(missingRepo, {
+    isRemotePath: () => false,
+    realpath: () => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    }
+  })
+
+  assert.deepEqual(targets, [missingRepo])
 })

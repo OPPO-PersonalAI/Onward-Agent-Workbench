@@ -30,8 +30,26 @@ function stripWin32ExtendedLengthPrefix(rawPath: string): string {
   return rawPath
 }
 
+type PathToFileUrlWithOptions = (
+  path: string,
+  options?: { windows?: boolean }
+) => URL
+
+const SUPPORTS_PATH_TO_FILE_URL_WINDOWS_OPT = (() => {
+  try {
+    return (pathToFileURL as PathToFileUrlWithOptions)('C:\\a', { windows: true }).href === 'file:///C:/a'
+  } catch {
+    return false
+  }
+})()
+
 function encodeUrlPathSegment(segment: string): string {
-  return encodeURIComponent(segment)
+  // Preserve RFC 3986 path-safe sub-delims (`$`, `&`, `+`, `,`, `:`, `;`, `=`, `@`)
+  // so the manual fallback matches Node's `pathToFileURL` / WHATWG URL path encoding.
+  return encodeURIComponent(segment).replace(
+    /%(24|26|2B|2C|3A|3B|3D|40)/gi,
+    (match) => decodeURIComponent(match)
+  )
 }
 
 /**
@@ -57,7 +75,13 @@ export function toFileUrl(
     return pathToFileURL(cleaned).href
   }
 
-  // Deterministic cross-platform simulation when unit tests target another OS.
+  if (SUPPORTS_PATH_TO_FILE_URL_WINDOWS_OPT) {
+    return (pathToFileURL as PathToFileUrlWithOptions)(cleaned, {
+      windows: platform === 'win32'
+    }).href
+  }
+
+  // Deterministic fallback for runtimes without `pathToFileURL(..., { windows })`.
   if (platform === 'win32') {
     const slash = cleaned.replace(/\\/g, '/')
     if (slash.startsWith('//')) {

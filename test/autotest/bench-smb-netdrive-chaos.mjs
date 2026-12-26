@@ -4120,8 +4120,9 @@ ${projectPaths.map((p, i) => `  <project name="acme/p${i}" path="${p}">${i < 5 ?
       if (!disc.ok || !disc.isRepo || !disc.isWorktree || disc.dotGitKind !== 'file') {
         gaps.push(`Linked worktree discoverGitRepoFs mismatch: ${JSON.stringify(disc)}`)
       }
-      if (!disc.commonDir || disc.commonDir.replace(/\\/g, '/').toLowerCase() !== mainGitDir.replace(/\\/g, '/').toLowerCase()) {
-        gaps.push(`Linked worktree commonDir mismatch: got ${disc.commonDir}, expected ${mainGitDir}`)
+      const expectedMainGitDir = canonicalSafeDirectoryPath(mainGitDir)
+      if (!disc.commonDir || disc.commonDir.replace(/\\/g, '/').toLowerCase() !== expectedMainGitDir.toLowerCase()) {
+        gaps.push(`Linked worktree commonDir mismatch: got ${disc.commonDir}, expected ${expectedMainGitDir}`)
       }
 
       // 2. stat-gate + refs-digest + readGitRefsFs on linked worktree
@@ -4938,12 +4939,15 @@ ${projectPaths.map((p, i) => `  <project name="acme/p${i}" path="${p}">${i < 5 ?
           resolveSmbLinkfileFn: resolveLinkfileFn
         })
         stats += 4
+        const expectedLibRepo = resolve(canonicalSafeDirectoryPath(libRepo))
+        const expectedLibModPath = resolve(canonicalSafeDirectoryPath(join(libRepo, 'src', 'mod.ts')))
+        const expectedParentRepo = resolve(canonicalSafeDirectoryPath(parentRepo))
         if (
           !discoveredLink.ok ||
           !discoveredLink.isRepo ||
-          resolve(discoveredLink.repoRoot).toLowerCase() !== resolve(libRepo).toLowerCase() ||
+          resolve(discoveredLink.repoRoot).toLowerCase() !== expectedLibRepo.toLowerCase() ||
           !discoveredLink.smbLinkfileRemap ||
-          resolve(discoveredLink.smbLinkfileRemap.remappedPath).toLowerCase() !== resolve(join(libRepo, 'src', 'mod.ts')).toLowerCase()
+          resolve(discoveredLink.smbLinkfileRemap.remappedPath).toLowerCase() !== expectedLibModPath.toLowerCase()
         ) {
           gaps.push(`<linkfile> discovery failed to resolve owning <project> repo: ${JSON.stringify(discoveredLink)}`)
         } else {
@@ -4965,8 +4969,8 @@ ${projectPaths.map((p, i) => `  <project name="acme/p${i}" path="${p}">${i < 5 ?
           } finally {
             offInv()
           }
-          const touchedLib = invalidatedTargets.some((x) => x.cwd.toLowerCase() === resolve(libRepo).toLowerCase())
-          const touchedParent = invalidatedTargets.some((x) => x.cwd.toLowerCase() === resolve(parentRepo).toLowerCase())
+          const touchedLib = invalidatedTargets.some((x) => x.cwd.toLowerCase() === expectedLibRepo.toLowerCase())
+          const touchedParent = invalidatedTargets.some((x) => x.cwd.toLowerCase() === expectedParentRepo.toLowerCase())
           if (!touchedLib || touchedParent) {
             gaps.push(`<linkfile> save invalidation leaked across repos (touchedLib=${touchedLib}, touchedParent=${touchedParent})`)
           }

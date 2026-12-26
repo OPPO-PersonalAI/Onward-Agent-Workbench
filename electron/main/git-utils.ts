@@ -8,14 +8,17 @@ import { createHash } from 'crypto'
 import { promisify } from 'util'
 import { platform, tmpdir } from 'os'
 import { readFile, stat, writeFile, mkdir, access, mkdtemp, rm } from 'fs/promises'
-import { constants } from 'fs'
+import { constants, realpathSync } from 'fs'
 import { resolve, relative, sep, isAbsolute, dirname, delimiter, basename, join } from 'path'
 import { fileURLToPath } from 'url'
 import { gitRuntimeManager, type GitTaskKind, type GitTaskPriority } from './git-runtime-manager'
 import { bufferToImageDataUrl, isSupportedImageFile } from './image-utils'
 import { performanceTrace } from './performance-trace'
 import { PERF_TRACE_EVENT } from '../../src/utils/perf-trace-names'
-import { gitDiffCacheInvalidator } from './git-diff-cache-invalidator'
+import {
+  expandGitDiffInvalidationTargets,
+  gitDiffCacheInvalidator
+} from './git-diff-cache-invalidator'
 import { GitDiffRequestCacheController } from './git-diff-request-cache'
 import { shouldReuseWarmStatus, WARM_STATUS_REUSE_MAX_AGE_MS } from './git-diff-warm-status-gate'
 import { isMetaCacheEntryFresh, classifyRepoProbeError, type RepoProbeState } from './git-meta-cache-policy'
@@ -813,38 +816,43 @@ export function invalidateGitDiffCache(
   options?: { refsChanged?: boolean }
 ): number {
   const normalized = resolve(cwd)
-  // Mutation-grade invalidations fence warm-status reuse: a presupplied
-  // status captured at or before this moment must not seed a re-warm (see
-  // git-diff-warm-status-gate.ts for the GDS-07 permanent-staleness chain).
-  // 'mirror' is exempt — the status accompanying a mirror update IS the
-  // fresh truth that caused the invalidation.
-  if (reason === 'manual' || reason === 'force' || reason === 'watcher-error') {
-    stampDiffMutationInvalidation(normalized)
-  }
+  const targets = expandGitDiffInvalidationTargets(normalized, {
+    resolveMetaRepoRoot: (pathKey) => gitMetaCache.get(pathKey)?.value.repoRoot,
+    isRemotePath: isRemoteNetworkPath,
+    realpath: realpathSync
+  })
+  const isMutationGrade = reason === 'manual' || reason === 'force' || reason === 'watcher-error'
   let cleared = 0
-  for (const scope of ['root-only', 'full'] as const) {
-    if (invalidateGitDiffRequestKey(`${normalized}::${scope}`)) {
-      cleared += 1
+  for (const target of targets) {
+    // Mutation-grade invalidations fence warm-status reuse: a presupplied
+    // status captured at or before this moment must not seed a re-warm (see
+    // git-diff-warm-status-gate.ts for the GDS-07 permanent-staleness chain).
+    // 'mirror' is exempt — the status accompanying a mirror update IS the
+    // fresh truth that caused the invalidation.
+    if (isMutationGrade) {
+      stampDiffMutationInvalidation(target)
     }
+    for (const scope of ['root-only', 'full'] as const) {
+      if (invalidateGitDiffRequestKey(`${target}::${scope}`)) {
+        cleared += 1
+      }
+    }
+    clearSingleRepoDiffCache(target)
+    // On remote network drives (SMB/UNC/NFS/SSHFS), recycle persistent
+    // `cat-file --batch` daemons whenever refs/HEAD moved or an explicit
+    // refresh/recovery invalidation fires so stale daemons never pin handles or
+    // serve pre-commit HEAD views after remote-host commits.
+    if ((options?.refsChanged || isMutationGrade) && isRemoteNetworkPath(target)) {
+      gitCatFileBatch.disposeForRepo(target)
+    }
+    // Structural snapshot invalidation is reason-aware: content-churn
+    // reasons ('mirror'/'watcher') only arm the snapshot's revalidate flag —
+    // its per-get structural stat token owns freshness — so an agent-churned
+    // repo no longer pays a `git ls-files` respawn on every diff open.
+    // Force/manual/lru still drop outright. Ordered AFTER the diff caches so a
+    // throwing snapshot service can't leave those stale.
+    gitRepositorySnapshotService.invalidate(target, reason)
   }
-  clearSingleRepoDiffCache(normalized)
-  // On remote network drives (SMB/UNC/NFS/SSHFS), recycle persistent
-  // `cat-file --batch` daemons whenever refs/HEAD moved or an explicit
-  // refresh/recovery invalidation fires so stale daemons never pin handles or
-  // serve pre-commit HEAD views after remote-host commits.
-  if (
-    (options?.refsChanged || reason === 'manual' || reason === 'force' || reason === 'watcher-error') &&
-    isRemoteNetworkPath(normalized)
-  ) {
-    gitCatFileBatch.disposeForRepo(normalized)
-  }
-  // Structural snapshot invalidation is reason-aware: content-churn
-  // reasons ('mirror'/'watcher') only arm the snapshot's revalidate flag —
-  // its per-get structural stat token owns freshness — so an agent-churned
-  // repo no longer pays a `git ls-files` respawn (~5 s under EDR) on every
-  // diff open. Force/manual/lru still drop outright. Ordered AFTER the
-  // diff caches so a throwing snapshot service can't leave those stale.
-  gitRepositorySnapshotService.invalidate(normalized, reason)
   performanceTrace.record(PERF_TRACE_EVENT.MAIN_GIT_DIFF_CACHE_INVALIDATE, {
     cwd: normalized,
     reason,
@@ -1491,8 +1499,14 @@ function isRepoProbeTimeoutForced(normalizedCwd: string): boolean {
 
 export function clearGitMetaCache(cwd?: string): void {
   if (cwd) {
-    gitMetaCache.delete(resolve(cwd))
-    gitMetaInFlight.delete(resolve(cwd))
+    const targets = expandGitDiffInvalidationTargets(cwd, {
+      isRemotePath: isRemoteNetworkPath,
+      realpath: realpathSync
+    })
+    for (const target of targets) {
+      gitMetaCache.delete(target)
+      gitMetaInFlight.delete(target)
+    }
   } else {
     gitMetaCache.clear()
     gitMetaInFlight.clear()

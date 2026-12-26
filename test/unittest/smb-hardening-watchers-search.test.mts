@@ -158,6 +158,11 @@ test('P0-5: toFileUrl produces RFC 8089 file:// URLs for UNC, extended UNC, driv
     toFileUrl('\\\\?\\C:\\dir with space\\a.png', 'win32'),
     'file:///C:/dir%20with%20space/a.png'
   )
+  // Cross-platform RFC 8089 metacharacter parity (preserve path-safe `$` and `&`, encode `%`, `#`, spaces)
+  assert.equal(
+    toFileUrl('\\\\fileserver\\share$\\dev (1) & 100% #2\\repo\\docs\\index.html', 'win32'),
+    'file://fileserver/share$/dev%20(1)%20&%20100%25%20%232/repo/docs/index.html'
+  )
   // POSIX path on POSIX platform
   assert.equal(
     toFileUrl('/tmp/my docs/readme.pdf', 'linux'),

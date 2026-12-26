@@ -18,6 +18,49 @@ type PointerTargetKind = 'terminal' | 'input' | 'other'
 
 const POINTER_SUPPRESS_MS = 450
 
+const EDITABLE_OR_PROMPT_FOCUS_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable]:not([contenteditable="false"])',
+  '.prompt-notebook',
+  '.monaco-editor',
+  '.project-editor'
+].join(', ')
+
+export interface OverlayCloseFocusRestoreInput {
+  overlayStillOpen: boolean
+  switchedToPromptPanel: boolean
+  activeElementIsEditableOrPrompt: boolean
+}
+
+/**
+ * Decide whether closing an overlay (Settings, ChangeLog, FeedbackModal)
+ * should restore focus to the active terminal on the next animation frame.
+ *
+ * Returning false prevents a delayed rAF from stealing focus after the overlay
+ * reopened, after closing Settings directly into the Prompt panel, or after
+ * focus has already moved into an editable control or the Prompt notebook.
+ */
+export function shouldRestoreTerminalFocusOnOverlayClose(
+  input: OverlayCloseFocusRestoreInput
+): boolean {
+  if (input.overlayStillOpen) return false
+  if (input.switchedToPromptPanel) return false
+  if (input.activeElementIsEditableOrPrompt) return false
+  return true
+}
+
+export function isEditableOrPromptFocusElement(element: Element | null): boolean {
+  if (!element) return false
+  if ((element as HTMLElement).isContentEditable === true) return true
+  if (typeof element.closest === 'function') {
+    return Boolean(element.closest(EDITABLE_OR_PROMPT_FOCUS_SELECTOR))
+  }
+  const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : ''
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
 function classifyPointerTarget(target: EventTarget | null): PointerTargetKind {
   if (!(target instanceof Element)) return 'other'
 
@@ -25,7 +68,7 @@ function classifyPointerTarget(target: EventTarget | null): PointerTargetKind {
     return 'terminal'
   }
 
-  if (target.closest('input, textarea, select, [contenteditable="true"], .monaco-editor, .project-editor')) {
+  if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .project-editor')) {
     return 'input'
   }
 

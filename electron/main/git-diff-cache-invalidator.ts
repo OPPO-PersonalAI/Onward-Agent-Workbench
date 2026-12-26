@@ -42,6 +42,49 @@ export function normaliseGitDiffInvalidationTargets(
 }
 
 /**
+ * Expand a caller-supplied path into the deduplicated set of normalized cache
+ * keys that must be invalidated together:
+ *   1. `resolve(cwd)` (caller's spelling)
+ *   2. Any known `metaRepoRoot` (handles subdirs and remapped roots)
+ *   3. For local paths only (`!isRemotePath(normalized)`), `realpath(normalized)`
+ *      so symlinked paths (e.g. `/var` -> `/private/var`, `/tmp` -> `/private/tmp`,
+ *      user symlinks, Windows junctions) still hit canonical cache keys even
+ *      when repo metadata has already been cleared.
+ *
+ * Remote network paths (SMB/UNC/NFS/SSHFS) skip `realpath` to guarantee zero
+ * extra network filesystem I/O during invalidation.
+ */
+export function expandGitDiffInvalidationTargets(
+  cwd: string,
+  options?: {
+    metaRepoRoot?: string | null
+    resolveMetaRepoRoot?: (normalizedPath: string) => string | null | undefined
+    isRemotePath?: (normalizedPath: string) => boolean
+    realpath?: (normalizedPath: string) => string
+  }
+): string[] {
+  const normalized = resolve(cwd)
+  const candidates: Array<string | null | undefined> = [
+    normalized,
+    options?.metaRepoRoot,
+    options?.resolveMetaRepoRoot?.(normalized)
+  ]
+  const remote = options?.isRemotePath ? options.isRemotePath(normalized) : false
+  if (!remote && options?.realpath) {
+    try {
+      const real = resolve(options.realpath(normalized))
+      candidates.push(real)
+      if (real !== normalized) {
+        candidates.push(options.resolveMetaRepoRoot?.(real))
+      }
+    } catch {
+      // Ignore missing or unreadable paths (e.g. deleted directory); caller target still clears.
+    }
+  }
+  return normaliseGitDiffInvalidationTargets(candidates)
+}
+
+/**
  * Optional scope refinement carried with an invalidation. When `files` is a
  * non-empty list of repo-relative paths, the caller asserts the mutation
  * touched ONLY those files (single-file stage/discard/save), so downstream

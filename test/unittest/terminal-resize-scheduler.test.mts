@@ -31,28 +31,27 @@ test('TRS-U01: discrete layout change syncs PTY immediately without deferral', (
   assert.deepEqual(decision, { deferPtySync: false, scheduleTrailingPtyFlushMs: null })
 })
 
-test('TRS-U02: active panel drag sends leading PTY sync then throttles within window', () => {
+test('TRS-U02: active panel drag defers PTY sync until drag end without intermediate trailing timers', () => {
   const leading = decideResizePtySync({
     isPanelDrag: true,
     nowMs: 1000,
     lastPtySyncAtMs: 0
   })
-  assert.deepEqual(leading, { deferPtySync: false, scheduleTrailingPtyFlushMs: null })
+  assert.deepEqual(leading, { deferPtySync: true, scheduleTrailingPtyFlushMs: null })
 
   const insideWindow = decideResizePtySync({
     isPanelDrag: true,
     nowMs: 1025,
     lastPtySyncAtMs: 1000
   })
-  assert.equal(insideWindow.deferPtySync, true)
-  assert.equal(insideWindow.scheduleTrailingPtyFlushMs, DRAG_PTY_SYNC_INTERVAL_MS - 25)
+  assert.deepEqual(insideWindow, { deferPtySync: true, scheduleTrailingPtyFlushMs: null })
 
   const afterWindow = decideResizePtySync({
     isPanelDrag: true,
-    nowMs: 1000 + DRAG_PTY_SYNC_INTERVAL_MS,
+    nowMs: 1000 + DRAG_PTY_SYNC_INTERVAL_MS * 5,
     lastPtySyncAtMs: 1000
   })
-  assert.deepEqual(afterWindow, { deferPtySync: false, scheduleTrailingPtyFlushMs: null })
+  assert.deepEqual(afterWindow, { deferPtySync: true, scheduleTrailingPtyFlushMs: null })
 })
 
 test('TRS-U03: shouldSkipSubCellFit skips only non-forced identical cols/rows', () => {

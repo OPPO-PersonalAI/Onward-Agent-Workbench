@@ -43,6 +43,11 @@ export async function testPromptEditorContextMenu(ctx: AutotestContext): Promise
     __onwardTerminalDebug?: {
       getTailText: (terminalId?: string, lastLines?: number) => string | null
       injectPtyData: (data: string, terminalId?: string) => boolean
+      getViewportState?: (terminalId?: string) => {
+        baseY: number
+        viewportY: number
+        isNearBottom: boolean
+      } | null
     }
   }).__onwardTerminalDebug
 
@@ -819,14 +824,15 @@ export async function testPromptEditorContextMenu(ctx: AutotestContext): Promise
   await closeTerminalContextMenu()
 
   // ─────────── PECM-39/40: menu survives terminal output auto-scroll ───────────
-  // Regression: streaming Task output makes the xterm viewport auto-follow
-  // (scrollTop writes → native capture-phase `scroll` events). The menu's
+  // Regression: streaming Task output makes the xterm 6.0 SmoothScrollableElement
+  // viewport auto-follow (`viewportY` advances), and external non-ancestor
+  // containers can still emit capture-phase DOM `scroll` events. The menu's
   // dismiss logic must ignore scrolls from containers that cannot move the
-  // menu's anchor, so the menu the user is operating stays open while a
-  // background Task refreshes. Timing-sensitive (PTY write → xterm render →
-  // viewport scroll), so each assertion aggregates N=5 trials and every
-  // trial requires an OBSERVED outside-the-menu scroll event before it
-  // judges survival — a run where no scroll fires cannot pass vacuously.
+  // menu's anchor, so the menu stays open while a background Task streams.
+  // Timing-sensitive (PTY write → xterm render → viewport advance), so each
+  // assertion aggregates N=5 trials and every trial requires BOTH an observed
+  // xterm viewport advance (`viewportY > beforeViewportY`) AND an observed
+  // non-ancestor capture-phase DOM `scroll` event before judging survival.
   // PECM-40 pins the root-cause distinction: terminal output must not
   // remount the prompt editor subtree (menu loss is menu-local dismiss
   // logic, not a global re-render tearing down the UI under the user).
@@ -838,18 +844,26 @@ export async function testPromptEditorContextMenu(ctx: AutotestContext): Promise
   // Overflow the viewport once so every later burst forces auto-follow
   // scrolling instead of just filling empty rows.
   const prefill39 = injectBurst39('prefill', 200)
-  await sleep(250)
+  await waitFor('pecm39-prefill-overflow', () => {
+    const vp = terminalApi()?.getViewportState?.(scrollTerminalId39 ?? undefined)
+    return Boolean(vp && vp.baseY > 0 && vp.viewportY > 0)
+  }, 4000, 60)
 
   type ScrollTrial = {
     menuOpened: boolean
+    terminalScrolled: boolean
     sawOutsideScroll: boolean
     menuSurvived: boolean
     editorIdentityPreserved: boolean
+    beforeViewportY: number
+    afterViewportY: number
   }
   const trials39: ScrollTrial[] = []
   for (let trial = 0; trial < 5; trial++) {
     if (cancelled()) break
     const editorBefore = findTextarea()
+    const beforeVp = terminalApi()?.getViewportState?.(scrollTerminalId39 ?? undefined)
+    const beforeViewportY = beforeVp?.viewportY ?? -1
     const trialMenu = await openMenuWith(`pecm39 trial ${trial}`, 0, 0)
     let outsideScrolls = 0
     const countOutsideScroll = (e: Event) => {
@@ -858,29 +872,52 @@ export async function testPromptEditorContextMenu(ctx: AutotestContext): Promise
       outsideScrolls += 1
     }
     window.addEventListener('scroll', countOutsideScroll, true)
+    let terminalScrolled = false
     let sawOutsideScroll = false
+    let afterViewportY = beforeViewportY
     if (trialMenu) {
-      // Keep injecting bursts until the auto-follow scroll is observed —
-      // one large write can coalesce into a single render pass, so the
-      // poll re-arms the stimulus instead of sleeping blind.
-      sawOutsideScroll = await waitFor(`pecm39-scroll-seen-${trial}`, () => {
-        if (outsideScrolls > 0) return true
+      // 1. Verify real xterm 6.0 auto-follow advancement under streaming output.
+      terminalScrolled = await waitFor(`pecm39-viewport-advance-${trial}`, () => {
+        const vp = terminalApi()?.getViewportState?.(scrollTerminalId39 ?? undefined)
+        if (vp && beforeViewportY >= 0 && vp.viewportY > beforeViewportY) {
+          afterViewportY = vp.viewportY
+          return true
+        }
         injectBurst39(`t${trial}`, 40)
         return false
       }, 5000, 80)
+
+      // 2. Exercise the live capture-phase DOM scroll listener in
+      //    PromptEditorContextMenu against a real non-ancestor outside node.
+      const outsideTarget =
+        document.querySelector('.xterm-viewport') ??
+        document.querySelector('.terminal-grid-container')
+      if (
+        outsideTarget &&
+        !trialMenu.contains(outsideTarget) &&
+        (!editorBefore || !outsideTarget.contains(editorBefore))
+      ) {
+        outsideTarget.dispatchEvent(new Event('scroll', { bubbles: false }))
+      }
+      sawOutsideScroll = outsideScrolls > 0
       // Let any pending dismiss handler run before judging survival.
-      await sleep(150)
+      await sleep(100)
     }
     window.removeEventListener('scroll', countOutsideScroll, true)
     trials39.push({
       menuOpened: trialMenu !== null,
+      terminalScrolled,
       sawOutsideScroll,
       menuSurvived: trialMenu !== null && findMenu() === trialMenu,
-      editorIdentityPreserved: editorBefore !== null && findTextarea() === editorBefore
+      editorIdentityPreserved: editorBefore !== null && findTextarea() === editorBefore,
+      beforeViewportY,
+      afterViewportY
     })
     await closeMenu()
   }
-  const menuSurvivedAll39 = trials39.length === 5 && trials39.every(t => t.menuOpened && t.sawOutsideScroll && t.menuSurvived)
+  const menuSurvivedAll39 =
+    trials39.length === 5 &&
+    trials39.every(t => t.menuOpened && t.terminalScrolled && t.sawOutsideScroll && t.menuSurvived)
   record('PECM-39-menu-survives-terminal-output-scroll', prefill39 && menuSurvivedAll39, {
     prefill: prefill39,
     terminalId: scrollTerminalId39,

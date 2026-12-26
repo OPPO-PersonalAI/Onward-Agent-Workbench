@@ -25,6 +25,7 @@ import { perfTraceDiagnostic } from '../../utils/perf-trace'
 import { PERF_TRACE_EVENT } from '../../utils/perf-trace-names'
 import { SETTINGS_PAGES, PAGE_LABELS, searchSettings, nextSettingsTab, type SettingsPage } from './settings-navigation'
 import { resizedSettingsWidth } from './settings-panel-width'
+import { PANEL_RESIZE_END_EVENT } from '../../terminal/terminal-resize-scheduler'
 import { normalizePromptPanelPosition, PROMPT_PANEL_POSITIONS, type PromptPanelPosition } from '../../utils/prompt-panel-layout'
 import {
   clampTabBarRows,
@@ -644,6 +645,7 @@ export function Settings({ terminals, onClose, width, onWidthChange }: SettingsP
   const handleDragStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
     dragStartRef.current = { x: e.clientX, width: containerRef.current?.getBoundingClientRect().width ?? width, started: performance.now() }
+    document.body.classList.add('resizing-settings-panel')
     perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_SETTINGS_RESIZE, { stage: 'start', width: dragStartRef.current.width })
     setIsDragging(true)
   }, [width])
@@ -778,6 +780,7 @@ export function Settings({ terminals, onClose, width, onWidthChange }: SettingsP
 
   useEffect(() => {
     if (!isDragging) return
+    document.body.classList.add('resizing-settings-panel')
 
     const handleMouseMove = (e: MouseEvent) => {
       const start = dragStartRef.current
@@ -788,7 +791,9 @@ export function Settings({ terminals, onClose, width, onWidthChange }: SettingsP
       const start = dragStartRef.current
       if (start) perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_SETTINGS_RESIZE, { stage: 'end', width: containerRef.current?.getBoundingClientRect().width, durationMs: performance.now() - start.started })
       dragStartRef.current = null
+      document.body.classList.remove('resizing-settings-panel')
       setIsDragging(false)
+      window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT, { detail: { source: 'settings-panel' } }))
     }
 
     document.addEventListener('mousemove', handleMouseMove)
@@ -797,9 +802,11 @@ export function Settings({ terminals, onClose, width, onWidthChange }: SettingsP
     return () => {
       document.removeEventListener('mousemove', handleMouseMove)
       document.removeEventListener('mouseup', handleMouseUp)
+      document.body.classList.remove('resizing-settings-panel')
       if (dragStartRef.current) {
         perfTraceDiagnostic(PERF_TRACE_EVENT.RENDERER_SETTINGS_RESIZE, { stage: 'dispose', durationMs: performance.now() - dragStartRef.current.started })
         dragStartRef.current = null
+        window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT, { detail: { source: 'settings-panel' } }))
       }
     }
   }, [isDragging, onWidthChange])

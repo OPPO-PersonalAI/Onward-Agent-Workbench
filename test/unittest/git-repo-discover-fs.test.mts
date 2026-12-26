@@ -555,28 +555,32 @@ test('GRD-U11: C14 extended-length UNC (\\\\?\\UNC\\ / //?/UNC/) strips to canon
     'C:/Work/Repo'
   )
 
-  const base = mkdtempSync(join(tmpdir(), 'onward-discover-extunc-'))
-  try {
-    const repoDir = join(base, 'repo')
-    initCommitRepo(repoDir)
-    const normalizedReal = normalizeGitFsPath(realpathSync(repoDir), 'win32')
-    const discovered = await discoverGitRepoFs(repoDir, {
-      env: GIT_TEST_ENV,
-      platform: 'win32',
-      realpathFn: async (p) => {
-        if (p === repoDir) {
-          return `\\\\?\\${realpathSync(repoDir)}`
+  // Real-FS `\\?\` extended-length probing requires a Windows drive-letter path;
+  // on POSIX `realpathSync` begins with `/` so `\\?\` + realpath is not a valid Win32 path.
+  if (process.platform === 'win32') {
+    const base = mkdtempSync(join(tmpdir(), 'onward-discover-extunc-'))
+    try {
+      const repoDir = join(base, 'repo')
+      initCommitRepo(repoDir)
+      const normalizedReal = normalizeGitFsPath(realpathSync(repoDir), 'win32')
+      const discovered = await discoverGitRepoFs(repoDir, {
+        env: GIT_TEST_ENV,
+        platform: 'win32',
+        realpathFn: async (p) => {
+          if (p === repoDir) {
+            return `\\\\?\\${realpathSync(repoDir)}`
+          }
+          return realpathSync(p)
         }
-        return realpathSync(p)
+      })
+      assert.equal(discovered.ok && discovered.isRepo, true)
+      if (discovered.ok && discovered.isRepo) {
+        assert.equal(discovered.repoRoot.startsWith('//?/'), false)
+        assert.equal(discovered.repoRoot.toLowerCase(), normalizedReal.toLowerCase())
       }
-    })
-    assert.equal(discovered.ok && discovered.isRepo, true)
-    if (discovered.ok && discovered.isRepo) {
-      assert.equal(discovered.repoRoot.startsWith('//?/'), false)
-      assert.equal(discovered.repoRoot.toLowerCase(), normalizedReal.toLowerCase())
+    } finally {
+      rmSync(base, { recursive: true, force: true })
     }
-  } finally {
-    rmSync(base, { recursive: true, force: true })
   }
 })
 
