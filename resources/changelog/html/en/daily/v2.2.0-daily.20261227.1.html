@@ -1,0 +1,326 @@
+<!-- onward-rich-release-note -->
+<div class="rn-showcase" data-release-note-showcase="true">
+  <style>
+    .rn-showcase { display: flex; flex-direction: column; }
+    .rn-showcase svg { display: block; width: 100%; height: auto; }
+    .rn-showcase svg text { font-family: 'IBM Plex Mono', monospace; }
+
+    /* Farewell letter */
+    .change-log-markdown .rn-letter {
+      position: relative;
+      overflow: hidden;
+      margin: 0 0 20px;
+      border-radius: 12px;
+      border: 1px solid color-mix(in srgb, #f59e0b 42%, var(--border));
+      background:
+        radial-gradient(circle at 50% 0%, color-mix(in srgb, #f59e0b 13%, transparent), transparent 60%),
+        var(--bg-2);
+    }
+    .rn-letter-body { padding: 4px 30px 26px; max-width: 64ch; margin: 0 auto; }
+    .change-log-markdown .rn-letter h2 {
+      margin: 0 0 14px;
+      padding: 0;
+      border: none;
+      font-size: 20px;
+      text-align: center;
+    }
+    .change-log-markdown .rn-letter p { margin: 0 0 12px; font-size: 14.5px; line-height: 1.85; color: var(--text-1); }
+    .change-log-markdown .rn-letter .rn-wish { color: #f59e0b; font-size: 16px; font-weight: 600; text-align: center; margin: 20px 0; }
+    .change-log-markdown .rn-letter .rn-sign { margin: 0; text-align: right; line-height: 1.6; }
+    .rn-sign strong { font-size: 16px; }
+    .rn-sign span { color: var(--text-3); font-size: 12.5px; }
+
+    .rn-spark { transform-box: fill-box; transform-origin: center; animation: rnSpark 3.6s ease-out infinite; }
+    .rn-spark.is-b { animation-delay: 1.2s; }
+    .rn-spark.is-c { animation-delay: 2.2s; }
+    .rn-horizon { stroke-dasharray: 6 8; animation: rnFlow 1.6s linear infinite; }
+    .rn-ship { animation: rnSail 7s ease-in-out infinite; }
+
+    /* Outline filter tabs */
+    .rn-radio { position: absolute; opacity: 0; pointer-events: none; }
+    .rn-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .rn-tab {
+      padding: 5px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      color: var(--text-2);
+      font: 600 12px 'IBM Plex Mono', monospace;
+      cursor: pointer;
+      user-select: none;
+    }
+    .rn-tab:hover { color: var(--text-1); }
+    #rn-ol-all:checked ~ .rn-tabs label[for="rn-ol-all"],
+    #rn-ol-types:checked ~ .rn-tabs label[for="rn-ol-types"],
+    #rn-ol-funcs:checked ~ .rn-tabs label[for="rn-ol-funcs"],
+    #rn-ol-vars:checked ~ .rn-tabs label[for="rn-ol-vars"] {
+      color: var(--accent);
+      border-color: var(--accent);
+      background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+    }
+    .rn-tree { display: grid; gap: 5px; min-height: 206px; align-content: start; }
+    .rn-sym {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-color: var(--bg-2);
+      color: var(--text-1);
+      font: 12px 'IBM Plex Mono', monospace;
+    }
+    .rn-sym.is-d1 { margin-left: 22px; }
+    .rn-sym.is-d2 { margin-left: 44px; }
+    .rn-sym i { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; background: var(--accent); }
+    .rn-sym[data-k="func"] i { background: #a855f7; }
+    .rn-sym[data-k="var"] i { background: #22c55e; }
+    .rn-sym small { margin-left: auto; color: var(--text-3); font-size: 10.5px; }
+    .rn-sym.is-cursor { animation: rnGlow 2.6s ease-in-out infinite; }
+    #rn-ol-types:checked ~ .rn-tree .rn-sym:not([data-k="type"]),
+    #rn-ol-funcs:checked ~ .rn-tree .rn-sym:not([data-k="func"]),
+    #rn-ol-vars:checked ~ .rn-tree .rn-sym:not([data-k="var"]) { display: none; }
+
+    .rn-flow { stroke-dasharray: 7 7; animation: rnFlow 1s linear infinite; }
+    .rn-ring { animation: rnFade 2.4s ease-in-out infinite; }
+    .rn-line-in { animation: rnLine 4.8s ease-in-out infinite; }
+    .rn-line-in.is-2 { animation-delay: 0.25s; }
+    .rn-line-in.is-3 { animation-delay: 0.5s; }
+    .rn-line-in.is-4 { animation-delay: 0.75s; }
+
+    .change-log-markdown .rn-thanks {
+      margin: 0;
+      padding: 24px;
+      text-align: center;
+      border-radius: 12px;
+      border: 1px solid color-mix(in srgb, #ec4899 34%, var(--border));
+      background: radial-gradient(circle at 50% 100%, color-mix(in srgb, #ec4899 12%, transparent), transparent 65%), var(--bg-2);
+    }
+    .rn-thanks svg { width: 34px; margin: 0 auto 8px; transform-origin: center; animation: rnBeat 1.8s ease-in-out infinite; }
+    .change-log-markdown .rn-thanks h2 { margin: 0 0 8px; padding: 0; border: none; }
+    .change-log-markdown .rn-thanks p { margin: 0 auto; max-width: 62ch; }
+
+    @keyframes rnFlow { to { stroke-dashoffset: -14; } }
+    @keyframes rnFade { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    @keyframes rnGlow {
+      0%, 100% { border-color: var(--border); }
+      50% { border-color: var(--accent); background-color: color-mix(in srgb, var(--accent) 14%, var(--bg-2)); }
+    }
+    @keyframes rnSpark {
+      0% { transform: scale(0.15); opacity: 0; }
+      25% { opacity: 1; }
+      70% { transform: scale(1); opacity: 0.85; }
+      100% { transform: scale(1.12); opacity: 0; }
+    }
+    @keyframes rnSail {
+      0%, 100% { transform: translate(-14px, 0); }
+      50% { transform: translate(14px, -3px); }
+    }
+    @keyframes rnLine { 0% { opacity: 0.15; } 20%, 100% { opacity: 1; } }
+    @keyframes rnBeat { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.13); } }
+    @media (prefers-reduced-motion: reduce) {
+      .rn-showcase *, .rn-showcase *::before, .rn-showcase *::after { animation: none !important; }
+    }
+    @media (max-width: 680px) {
+      .change-log-markdown .rn-grid-2 { grid-template-columns: 1fr; }
+      .rn-letter-body { padding: 4px 18px 22px; }
+    }
+  </style>
+
+  <header class="rn-hero">
+    <div class="rn-hero-kicker">v2.2.0-daily.20261227.1</div>
+    <h1 data-lang="zh-CN">Onward 2.2.0：更清晰的代码大纲，更可靠的 Git 与终端</h1>
+    <h1 data-lang="en">Onward 2.2.0: Clearer Outlines, Sturdier Git &amp; Terminals</h1>
+    <p data-lang="zh-CN">这个版本重做了代码大纲，改善了网络共享盘上的 Git 体验，并修复了一批终端显示和输入问题。这也是一个特别的版本，请先读一读下面这封信。</p>
+    <p data-lang="en">This release rebuilds the code outline, improves Git on network shares, and fixes a range of terminal display and input issues. It is also a special one, so please start with the letter below.</p>
+    <div class="rn-hero-pills">
+      <span class="rn-pill" data-lang="zh-CN">Tree-sitter 代码大纲</span><span class="rn-pill" data-lang="en">Tree-sitter outline</span>
+      <span class="rn-pill" data-lang="zh-CN">一键信任仓库</span><span class="rn-pill" data-lang="en">One-click repository trust</span>
+      <span class="rn-pill" data-lang="zh-CN">终端稳定性</span><span class="rn-pill" data-lang="en">Terminal stability</span>
+    </div>
+  </header>
+
+  <section class="rn-letter" data-release-note-section="farewell">
+    <svg viewBox="0 0 800 150" aria-hidden="true">
+      <g fill="none" stroke-width="2.5" stroke-linecap="round">
+        <path class="rn-spark" stroke="#f59e0b" d="M180 26v14M180 72v14M150 56h14M196 56h14M159 35l10 10M191 67l10 10M201 35l-10 10M169 67l-10 10" />
+        <path class="rn-spark is-b" stroke="#ec4899" d="M610 14v16M610 66v16M576 48h16M628 48h16M586 24l11 11M623 61l11 11M634 24l-11 11M597 61l-11 11" />
+        <path class="rn-spark is-c" stroke="var(--accent)" d="M400 8v10M400 40v10M379 29h10M411 29h10M385 14l7 7M408 37l7 7M415 14l-7 7M392 37l-7 7" />
+      </g>
+      <g class="rn-ship">
+        <path d="M364 112h72l-13 18h-46z" fill="#f59e0b" />
+        <path d="M398 66v42h-30z" fill="var(--text-1)" opacity="0.85" />
+        <path d="M403 74v34h25z" fill="var(--text-2)" opacity="0.7" />
+      </g>
+      <path class="rn-horizon" d="M90 134H710" stroke="var(--accent)" stroke-width="2" fill="none" />
+    </svg>
+    <div class="rn-letter-body">
+      <div data-lang="zh-CN">
+        <h2>来自维护者的一封信</h2>
+        <p>各位 Onward 的朋友：</p>
+        <p>感谢大家的使用。</p>
+        <p>由于工作上的变动，这个版本将会是我作为维护者的<strong>最后一个 Onward 更新版本</strong>。对我来说，这既是一次告别，也是一个阶段性的里程碑。</p>
+        <p class="rn-wish">祝大家新年快乐，身体健康！</p>
+        <p class="rn-sign"><strong>Onward 维护者</strong><br><span>2026 年 12 月 27 日</span></p>
+      </div>
+      <div data-lang="en">
+        <h2>A Letter from the Maintainer</h2>
+        <p>Dear friends of Onward,</p>
+        <p>Thank you all for using Onward.</p>
+        <p>Due to a change in my work, this release will be <strong>my last Onward update as its maintainer</strong>. For me it is both a farewell and a milestone.</p>
+        <p class="rn-wish">Happy New Year, and the very best of health to you all!</p>
+        <p class="rn-sign"><strong>Onward maintainer</strong><br><span>December 27, 2026</span></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="rn-card">
+    <div class="rn-card-header">
+      <h2 data-lang="zh-CN">重做的代码大纲：层级完整，可筛选、可排序</h2>
+      <h2 data-lang="en">A Rebuilt Code Outline You Can Filter and Sort</h2>
+      <span class="rn-badge" data-lang="zh-CN">项目编辑器</span><span class="rn-badge" data-lang="en">Project Editor</span>
+    </div>
+    <p data-lang="zh-CN">大纲改用 Tree-sitter 语法解析，能完整展示命名空间、类、方法、字段和宏的嵌套关系。解析在界面线程之外进行，不影响输入。你可以按类别筛选，按位置、名称或类型排序，也可以全部折叠或展开。</p>
+    <p data-lang="en">The outline now uses Tree-sitter parsing to show how namespaces, classes, methods, fields, and macros nest. Parsing runs off the UI thread, so typing is unaffected. Filter by category, sort by position, name, or kind, and collapse or expand everything at once.</p>
+    <div class="rn-cues">
+      <span class="rn-cue">C</span><span class="rn-cue">C++</span><span class="rn-cue">Python</span><span class="rn-cue">Rust</span><span class="rn-cue">Go</span><span class="rn-cue">Java</span><span class="rn-cue">Bash</span>
+    </div>
+    <div class="rn-stage">
+      <input class="rn-radio" type="radio" name="rn-outline" id="rn-ol-all" checked>
+      <input class="rn-radio" type="radio" name="rn-outline" id="rn-ol-types">
+      <input class="rn-radio" type="radio" name="rn-outline" id="rn-ol-funcs">
+      <input class="rn-radio" type="radio" name="rn-outline" id="rn-ol-vars">
+      <div class="rn-tabs">
+        <label class="rn-tab" for="rn-ol-all"><span data-lang="zh-CN">全部</span><span data-lang="en">All</span></label>
+        <label class="rn-tab" for="rn-ol-types"><span data-lang="zh-CN">类型</span><span data-lang="en">Types</span></label>
+        <label class="rn-tab" for="rn-ol-funcs"><span data-lang="zh-CN">函数</span><span data-lang="en">Funcs</span></label>
+        <label class="rn-tab" for="rn-ol-vars"><span data-lang="zh-CN">变量</span><span data-lang="en">Vars</span></label>
+      </div>
+      <div class="rn-tree">
+        <div class="rn-sym" data-k="type"><i></i>render<small>namespace</small></div>
+        <div class="rn-sym is-d1" data-k="type"><i></i>Canvas<small>class</small></div>
+        <div class="rn-sym is-d2" data-k="func"><i></i>Canvas()<small>constructor</small></div>
+        <div class="rn-sym is-d2 is-cursor" data-k="func"><i></i>draw()<small>method</small></div>
+        <div class="rn-sym is-d2" data-k="var"><i></i>width_<small>field</small></div>
+        <div class="rn-sym is-d1" data-k="var"><i></i>kMaxLayers<small>constant</small></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="rn-card">
+    <div class="rn-card-header">
+      <h2 data-lang="zh-CN">网络共享盘上的 Git：先能看，再一键信任</h2>
+      <h2 data-lang="en">Git on Network Shares: Browse First, Trust in One Click</h2>
+      <span class="rn-badge">Git</span>
+    </div>
+    <p data-lang="zh-CN">映射网络驱动器上的仓库常因所有权校验被 Git 拒绝访问。现在可以先以只读方式查看变更，确认后再点击横幅信任该仓库或整个驱动器，暂存、放弃更改和拉取随即可用。</p>
+    <p data-lang="en">Git often blocks repositories on mapped network drives because of ownership checks. You can now browse changes read-only, then use the banner to trust the repository or the whole drive and enable staging, discarding, and fetching.</p>
+    <div class="rn-stage">
+      <svg viewBox="0 0 760 150" role="img" aria-label="Blocked, read-only, trusted">
+        <g fill="none" stroke-width="2">
+          <path class="rn-flow" d="M218 70H282" stroke="#f59e0b" />
+          <path class="rn-flow" d="M478 70H542" stroke="#22c55e" />
+          <rect x="20" y="30" width="196" height="80" rx="10" fill="var(--bg-2)" stroke="#ef4444" />
+          <rect x="284" y="30" width="192" height="80" rx="10" fill="var(--bg-2)" stroke="#f59e0b" />
+          <rect class="rn-ring" x="544" y="30" width="196" height="80" rx="10" fill="var(--bg-2)" stroke="#22c55e" />
+        </g>
+        <g text-anchor="middle" font-size="14" font-weight="600" fill="var(--text-1)">
+          <g data-lang="zh-CN"><text x="118" y="66">所有权校验未通过</text><text x="380" y="66">只读查看</text><text x="642" y="66">已信任</text></g>
+          <g data-lang="en"><text x="118" y="66">Ownership check</text><text x="380" y="66">Read-only view</text><text x="642" y="66">Trusted</text></g>
+        </g>
+        <g text-anchor="middle" font-size="11.5" fill="var(--text-3)">
+          <g data-lang="zh-CN"><text x="118" y="90">Git 拒绝访问</text><text x="380" y="90">可以先浏览变更</text><text x="642" y="90">暂存 / 放弃 / 拉取</text></g>
+          <g data-lang="en"><text x="118" y="90">Blocked by Git</text><text x="380" y="90">Browse changes first</text><text x="642" y="90">Stage / discard / fetch</text></g>
+        </g>
+      </svg>
+    </div>
+    <div class="rn-grid-2">
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">先显示分支，再补全状态</h3><h3 data-lang="en">Branch First, Status Next</h3>
+        <p data-lang="zh-CN">在 Windows 网络共享上，仓库名和分支会先显示，文件状态随后补全。共享盘变慢或短暂断开时，会自动降低重试频率。</p>
+        <p data-lang="en">On Windows network shares, the repository and branch appear first while file status loads. Retries back off when a share is slow or briefly disconnected.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">出错时有说明，也能重试</h3><h3 data-lang="en">Clear Errors with Retry</h3>
+        <p data-lang="zh-CN">Git 差异或 Git 历史加载失败时会说明原因，并提供重试按钮。完整结果返回之前，Git 差异会先列出实际变更的文件。</p>
+        <p data-lang="en">Git Diff and Git History now explain load failures and offer Retry. Git Diff also lists the real changed files before the full result arrives.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="rn-card">
+    <div class="rn-card-header">
+      <h2 data-lang="zh-CN">终端：长时间运行、多任务并行时更稳定</h2>
+      <h2 data-lang="en">Terminals That Stay Stable in Long, Busy Sessions</h2>
+      <span class="rn-badge" data-lang="zh-CN">终端</span><span class="rn-badge" data-lang="en">Terminal</span>
+    </div>
+    <p data-lang="zh-CN">修复了多个 Task 长时间运行后文字变成乱码的问题，以及从隐藏状态切回时全屏程序画面错乱的问题。</p>
+    <p data-lang="en">Fixed text turning into garbled glyphs after several Tasks run for a long time, and full-screen programs rendering incorrectly after you return to a hidden Task.</p>
+    <div class="rn-stage">
+      <svg viewBox="0 0 760 170" role="img" aria-label="Terminal rendering before and after">
+        <g stroke-width="1.5" fill="var(--bg-2)">
+          <rect x="20" y="14" width="330" height="142" rx="10" stroke="#ef4444" />
+          <rect x="410" y="14" width="330" height="142" rx="10" stroke="#22c55e" />
+        </g>
+        <path class="rn-flow" d="M354 85H406" stroke="var(--accent)" stroke-width="2.5" fill="none" />
+        <g font-size="12" font-weight="600">
+          <g data-lang="zh-CN"><text x="38" y="38" fill="#ef4444">修复前</text><text x="428" y="38" fill="#22c55e">修复后</text></g>
+          <g data-lang="en"><text x="38" y="38" fill="#ef4444">Before</text><text x="428" y="38" fill="#22c55e">After</text></g>
+        </g>
+        <g font-size="13" fill="var(--text-3)">
+          <text x="38" y="68">$ p#pm t&amp;st</text><text x="38" y="92">▒▚ 12▞ te░ts pa▚s</text><text x="38" y="116">░▒ bu▞ld co▒pl▚te</text><text x="38" y="140">$ ▚</text>
+        </g>
+        <g font-size="13" fill="var(--text-1)">
+          <text class="rn-line-in" x="428" y="68">$ pnpm test</text><text class="rn-line-in is-2" x="428" y="92">✓ 128 tests passed</text><text class="rn-line-in is-3" x="428" y="116">✓ build complete</text><text class="rn-line-in is-4" x="428" y="140">$ _</text>
+        </g>
+      </svg>
+    </div>
+    <div class="rn-grid-2">
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">Windows 滚轮与方向键恢复</h3><h3 data-lang="en">Windows Wheel &amp; Arrow Recovery</h3>
+        <p data-lang="zh-CN">应用自带固定版本的 ConPTY 运行时。如果子进程异常退出导致滚轮或方向键失灵，终端会自动恢复输入。</p>
+        <p data-lang="en">Onward bundles a version-locked ConPTY runtime and restores input when a child process exits abnormally and breaks the wheel or arrow keys.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">拖拽和焦点更可靠</h3><h3 data-lang="en">Reliable Resizing &amp; Focus</h3>
+        <p data-lang="zh-CN">拖动面板调整大小时不再擦除终端输出。关闭设置、更新说明或反馈窗口后，Prompt 编辑器不会再丢失焦点和光标位置。</p>
+        <p data-lang="en">Dragging panels no longer erases terminal output, and the Prompt editor keeps its focus and caret after you close Settings, Release Notes, or Feedback.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="rn-card">
+    <div class="rn-card-header">
+      <h2 data-lang="zh-CN">其他改进</h2><h2 data-lang="en">More Improvements</h2>
+    </div>
+    <div class="rn-grid-2">
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">搜索不再无限等待</h3><h3 data-lang="en">Search That Always Finishes</h3>
+        <p data-lang="zh-CN">全局搜索最长运行 30 秒，超时或出错会明确提示。在超大目录或循环链接的目录中，快速打开也能保持响应。</p>
+        <p data-lang="en">Global search stops after 30 seconds with a clear timeout or error message, and Quick Open stays responsive in huge or cyclic directory trees.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">网络路径上的预览与 SQLite</h3><h3 data-lang="en">Previews &amp; SQLite on Network Paths</h3>
+        <p data-lang="zh-CN">修复了网络路径上的文件预览。SQLite 只读查询会以只读方式打开数据库，在只读共享盘上也能使用。</p>
+        <p data-lang="en">Fixed previews for files on network paths. Read-only SQLite queries open the database read-only, so they work on read-only shares too.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">窄窗格也能看清仓库名</h3><h3 data-lang="en">Repository Names in Narrow Panes</h3>
+        <p data-lang="zh-CN">空间不足时，Task 标题栏会先收起工作目录，再缩短标题和分支，尽量保留仓库名。</p>
+        <p data-lang="en">When space is tight, Task headers collapse the working directory, then shorten the title and branch, keeping the repository name readable for longer.</p>
+      </div>
+      <div class="rn-mini-card">
+        <h3 data-lang="zh-CN">可选的深度诊断模式</h3><h3 data-lang="en">Opt-In Deep Diagnostics</h3>
+        <p data-lang="zh-CN">遇到难以复现的终端问题时，可以设置 <code>ONWARD_ROOT_CAUSE_DIAG=1</code> 记录更详细的诊断信息，默认关闭。</p>
+        <p data-lang="en">For hard-to-reproduce terminal issues, set <code>ONWARD_ROOT_CAUSE_DIAG=1</code> to record more detailed diagnostics. It is off by default.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="rn-thanks" data-release-note-section="acknowledgements">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#ec4899" d="M12 21S3 14.6 3 8.6A4.6 4.6 0 0 1 12 6.900a4.600 4.600 0 0 1 9 1.700C21 14.600 12 21 12 21z" /></svg>
+    <h2 data-lang="zh-CN">鸣谢</h2><h2 data-lang="en">Acknowledgements</h2>
+    <p data-lang="zh-CN">感谢各位朋友们提出的宝贵建议。在响应和实现各位伙伴建议的过程中，Onward 的每一次迭代更新都是一件非常快乐的事情。</p>
+    <p data-lang="en">Thank you to every friend who shared such valuable suggestions. Responding to your ideas and bringing them to life made every iteration of Onward a truly joyful thing to do.</p>
+  </section>
+</div>
